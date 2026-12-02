@@ -159,7 +159,7 @@ public sealed class TcpLink : IDisposable
     private void Disconnect(string reason)
     {
         if (_isConnected)
-            Console.WriteLine($"TcpLink {RemoteEndPoint}: disconnected ({reason})");
+            MirrorConsole.WriteLine($"TcpLink {RemoteEndPoint}: disconnected ({reason})");
         _isConnected = false;
     }
 }
@@ -201,7 +201,7 @@ public sealed class TcpLinkConnector(int listenPort, string[] ipWhitelist, strin
                 IPAddress peerAddress = ((IPEndPoint)tcpClient.Client.RemoteEndPoint!).Address;
                 if (!Array.Exists(ipNetworks, ipNetwork => ipNetwork.Contains(peerAddress)))
                 {
-                    Console.WriteLine($"TcpLinkConnector: refused {peerAddress}, not in IPWhitelist");
+                    MirrorConsole.WriteLine($"TcpLinkConnector: refused {peerAddress}, not in IPWhitelist");
                     tcpClient.Dispose();
                     continue;
                 }
@@ -209,7 +209,7 @@ public sealed class TcpLinkConnector(int listenPort, string[] ipWhitelist, strin
             }
             catch (Exception exception)
             {
-                Console.WriteLine($"TcpLinkConnector: accept failed ({exception.Message})");
+                MirrorConsole.WriteLine($"TcpLinkConnector: accept failed ({exception.Message})");
             }
         }
     }
@@ -234,7 +234,7 @@ public sealed class TcpLinkConnector(int listenPort, string[] ipWhitelist, strin
                 catch (Exception exception)
                 {
                     if (!_isFailureLogged[addressIndex])
-                        Console.WriteLine($"TcpLinkConnector: {connectAddress} unreachable ({exception.Message}); retrying every second");
+                        MirrorConsole.WriteLine($"TcpLinkConnector: {connectAddress} unreachable ({exception.Message}); retrying every second");
                     _isFailureLogged[addressIndex] = true;
                 }
             }

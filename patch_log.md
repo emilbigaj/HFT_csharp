@@ -4,6 +4,237 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-02 — A trade moves the book: one Trade with levels, applied by the server and by each client
+
+- `Data/Tick.cs` — `Trade` is `[ TickHeader | Direction | LevelsCount | levels ]`: one matching event in one packet,
+  one level per price (`SizeOf`, `SizeOfDelta`, `LevelsAsSpan`). The one-price 64-byte Trade, `Tick.AsTrade` and its
+  `SizeOf` case are gone; `IsTick` no longer names Trade.
+- `Data/MarketByPrice.cs` — new `MarketByPrice64.OnTrade(in trade, src, deltaSpan)`: the traded prices the book holds,
+  less the traded lots, as one book message applied with `TrySetAsDeltas`.
+- `Provider/Server.cs` — `OnTrade(in Trade, src)` applies the trade to the server's book under the row's lock and
+  broadcasts only the trade. `Provider/Client.cs` — `OnTrade` raises `TradeChanged`, applies the same trade to the
+  client's own book and marks it changed. `Data/Instrument.cs` — `TradeEvent` and `OnTrade` carry the message's bytes.
+- `Data/TickHistory.cs`, `Data/TickQueue.cs` — `WriteTrade` / `ReadTrade`, `DeltaTrade` / `RestoreTrade` over the
+  levels, a Trade branch in `MoveNext` and in the file queue's fill. `TickMergeKey`: the merge puts a trade first at one
+  exchange time.
+- `Simulator/ServerSimulator.cs`, `Simulator/OrderManager.cs`, `Simulator/DataSimulator.cs`, `Simulator/Program.cs` —
+  one Trade per aggressor per recorded message (`AddTradeLevel`, `PublishTrade`), printed lots, `StateTraded`,
+  `_isPickingOff` renamed `_isTradeOpen`, a Trade-file trade through `OnTrade(in Trade, src)`, `OrderManager.OnTrade`
+  takes a header and a `Level`; the dead `OrderManager.ServerSimlator` is deleted. `TryPeekNext` uses the merge's key.
+  The opened files are sorted by path.
+- `Data/Program.cs` — the one-price Trade tools are deleted (the Trade branch of `Pipe`, the trade half of `Write`,
+  `ReadTrades`, `Merge`).
+- Why: a strategy saw a traded level change a median 11.6 µs after the trade (NQ 2025-11-25); it now sees it with the
+  trade. The user's design (2026-12-02): the server publishes only the trade and each client applies it itself.
+- Fixed on the way: a backtest opened its files in an order that changed from run to run (a hash map keyed by path), so
+  the Trade-file route gave 159,236 or 159,486 lots from the same files; the files are now sorted and the look-ahead
+  follows the merge.
+- Changed for a reader: a `TradeChanged` handler gets `(in Trade, ReadOnlySpan<byte>)` and reads `trade.LevelsAsSpan(bytes)`.
+  A Trade file in the one-price form cannot be read any more. A backtest's fills differ from before (order file, with
+  the test strategy: 171,796 lots before, 164,190 now).
+- **Tested** on the full NQ Dec25 day 2025-11-25 in scratch copies: every trade and traded price accounted for with and
+  without orders, order-file and Trade-file routes, a pick-off stress, the strategy called right after each trade
+  alone, all six file orders; 1,062,414 trades of three days written and read back byte for byte; the repo's own files
+  built and run for the day on both routes (Spec.md "A trade moves the book").
+- Not tested: live. Not benchmarked: the server's and client's trade handlers (no allocation).
+- Lines: +379 −288 over 12 files (`Tick.cs` +31 −17, `MarketByPrice.cs` +29, `Instrument.cs` +3 −3, `Data/Program.cs`
+  −153, `TickHistory.cs` +52 −21, `TickQueue.cs` +34 −5, `Server.cs` +13 −2, `Client.cs` +18 −4, `DataSimulator.cs`
+  +13 −2, `OrderManager.cs` +19 −20, `Simulator/Program.cs` +4 −4, `ServerSimulator.cs` +163 −57). C++:
+  `cpp_alignment_report_2026-10-12.md` P53.
+
+## 2026-11-30 — Markouts widget: an R2 column says which markout predicts the trade's profit
+
+- `Widget/MarkoutsWidget.axaml.cs` — new `MarkoutFill`: a fill with the realized profit of the round turns its contracts
+  closed in. `AddFills` keeps each symbol's fills in exchange order and closes them first in, first out from the first
+  fill on every batch (the history is read newest first, so fills do not arrive in order); a pair's profit is shared
+  half to each of its two fills, which is profit per side. A line read twice is one fill.
+- `WidgetMarkoutGroup` — keeps each counted fill with its markout (`MarkoutObservation`) and works out `RSquared` when
+  the grid reads it: the squared correlation of markout and realized profit per side, in price, weighted by closed
+  contracts; NaN under three fills or with no variation. `Add` takes the fill instead of its time and quantity.
+- `Widget/MarkoutsWidget.axaml` — new column R2, three decimals, last.
+- Why: there is a row per markout duration and nothing said which one tracks what the trades make. On the gold
+  strategy's files (MGC Feb27, 1,019 fills) R2 runs from 0.007 at -20 µs to 0.057 at 15 minutes.
+- Changed for a reader: none of the other columns. R2 is not to be read in a fast backtest, where the `.fill` file
+  loses fills (an open residual since 2026-11-23); live the file is complete.
+- **Tested**: a hand-worked example; the two classes on a snapshot of the gold strategy's files against an independent
+  working (27 figures equal); the real widget off-screen on a held scratch NQ simulation, every grouping, a live fill,
+  a late older fill and a fill read twice (Spec.md "R2: which markout predicts the trade's profit").
+- Cost: a new fill walks its symbol again, 0.24 ms at 1,000 fills, 2.2 ms at 10,000, 12 ms at 100,000.
+- Lines: `MarkoutsWidget.axaml.cs` +123 −11 (of code +93 −6), `MarkoutsWidget.axaml` +1. GUI only: no C++ change.
+
+## 2026-11-30 — Markouts widget: USD is the average per contract; Ticks Total and USD Total columns
+
+- `Widget/MarkoutsWidget.axaml.cs`, `WidgetMarkoutGroup` — `Usd` was the row's total and is now the quantity-weighted
+  average per contract, as `Ticks` is: both are `GetQuantityWeightedAverage` of a sum. The sums are the new `TicksTotal`
+  (it replaces the `_ticksTimesQuantity` field) and `UsdTotal`.
+- `Widget/MarkoutsWidget.axaml` — USD shows three decimals like Ticks; new columns Ticks Total and USD Total (two
+  decimals) after it, hidden by default and ticked in the grid's menu.
+- `Widget/MarkoutHistogram.cs` — the readout shows USD to three decimals. Its USD bars read the same `Usd`, so they are
+  per contract too.
+- Why: the user wants USD read like Ticks. A row of 1,005 fills and 1,021 contracts showed -1.121 ticks beside
+  -1,145.00 USD; it now shows -1.121 beside -1.121, with the two sums a tick of the menu away.
+- Changed for a reader: a row with no counted fill shows NaN in USD (before: 0.00); the histogram no longer shows total
+  dollars; in a workspace saved before this the two new columns sit at the right end once ticked.
+- **Tested** off-screen on the real widget's grid: the figures, the columns hidden as it opens, each column sorting by
+  its own figure, a layout saved before this loading with its order kept (Spec.md "USD per contract, and the two totals").
+- Lines: `MarkoutsWidget.axaml.cs` +13 −9, `MarkoutsWidget.axaml` +3 −1, `MarkoutHistogram.cs` +3 −3; of code +11 −7.
+  GUI only: no C++ change.
+
+## 2026-11-30 — Simulator: our own live orders taken out of the recorded MBO
+
+- New `Data/OwnOrderFilter.cs` and `Simulator/OwnOrderAudit.cs`. With `DataSimulator.OwnOrderAuditDirectoryPaths` set
+  (live strategies' folders, or one above several), each MBO file gets a filter at the clock's start: our orders'
+  exchange events are read from the audit trails and matched to the records they caused by exchange time, side,
+  price and quantity. `DataSimulator.OnTickTock` passes its own copy of every MBO message through it: our Adds, Reduces
+  and Cancels go, a print that filled our resting orders becomes `OwnMakerTrade` with those lots, a print of our own
+  aggression `OwnTakerTrade` (`Data/Tick.cs`: the two in-memory actions, `Order.IsPrint`, `OwnFillQuantity`,
+  `NewOwnMakerTrade`, `NewOwnTakerTrade`; `Data/MarketByOrder.cs`: both appliers ignore any print). An event with no
+  record throws: the run does not start. The file-reading code is untouched.
+- `Simulator/ServerSimulator.cs` — `InstrumentSimulator` notes the recorded best bid and ask when the exchange timestamp
+  changes; a print carrying our lots whose price was better than that best is kept or cut by
+  `ExchangeSimulator.IsOwnInsideTradeKept` (default true); an `OwnTakerTrade` only releases the mask (`ReleaseMask`, now
+  the one place `OnTrade` does it too) and fills nobody; pass 2 skips prints.
+- `Simulator/OrderManager.cs` — `QueueManager.OnTrade` takes the print's own lots: it expects that many fewer
+  fill-removals, and market queue the print took beyond what the recording removes goes to `_tradedAhead`, squared only
+  by a removal ahead of our orders.
+- Why: a backtest of a day we traded live queued behind its own live self; and deleting our orders alone miscounts the
+  queue (the print still says 4 lots traded, the removals now say 3).
+- **Found while building it:** one exchange event is several messages, its prints usually in an earlier one than its
+  removals, so a fill's print is looked for across the event; rarely a print follows the event's first removals (13
+  messages in 1,475,808 trade events), so "the best price" is the best from before the event; one order can be filled
+  twice in an event the recording removes once; a fill can be booked with no ack of its order in any trail (a manual
+  order from a phone).
+- **Tested** (scratch; nothing of it is in the repo). The real `OrderManager.cs` against a stand-in book: eight cases,
+  MaskMade on and off, 66 checks, all pass; the file as it was fails 13 of them when our orders are only deleted.
+  Recorded data, 16 to 27 November, five products: all 3,376,051 of our order events found, and the lots the prints
+  carry are our live maker fills less those a print with no aggressor filled. The MGC ladder on 2026-11-24: no folders given 230 fills, the same as
+  before the change, fill for fill; switch on 246 fills, +1,118 ticks x lots at the last mid; switch off 244, +1,066
+  (live 248, +1,374). A sweep's last fill, staged as ours on the recording, is not the best price and is kept.
+- **Per event:** with no folders given, one timestamp compare per MBO message and nothing else; with them, a hash
+  lookup per record of each message. No allocation after the clock's start.
+- Lines: `OwnOrderFilter.cs` +454 (346 of code), `OwnOrderAudit.cs` +126 (99), `ServerSimulator.cs` +56 −13,
+  `OrderManager.cs` +35 −11, `DataSimulator.cs` +29, `Tick.cs` +18 −1, `MarketByOrder.cs` +2 −2. The simulator is C#
+  only and no file or wire layout changes: no C++ change. Accepted limits are in Spec.md "Own orders".
+
+## 2026-11-28 — Simulator: a pick-off taker driven by another instrument's book
+
+- `Simulator/ServerSimulator.cs` — `InstrumentSimulator` gains `event QuoteHandler? ExchangeQuote` (recorded best changed,
+  at exchange time), `SetPickOffFairValue(price)`, `PickOffEdgeTicks` (default 1) and the private `PickOff`: user orders
+  a tick or more through the fair value and strictly inside the recorded book are filled by a synthetic trade that
+  prints only what filled. Checked on a new fair value, after each recorded update's cross step, and when an order
+  rests (`Enqueue`). `UpdateMarketByPrice` waits while `_isPickingOff`; PickOff republishes once.
+- Why: quoting inside a wide spread (MNK) off a tight related book (NKD) was never picked off in a backtest.
+- **Tested** on a scratch one-day MNK Dec25 backtest quoting one tick inside: P&L at the last mid +1,030 ticks x lots with
+  the taker off, -972 with it on; 2,653 of 3,180 lots picked off; every picked-off maker fill in the fill file kept the
+  rule (Simulator/spec.txt "Pick-off").
+- **Per event:** with no fair value set, `PickOff` returns at its first check; no allocation anywhere.
+- Lines: +63 −1 (code: +45 −1). The simulator is C# only: no C++ change. Nothing changes for a scenario that sets no
+  fair value.
+
+## 2026-11-27 — Markouts histogram: ctrl+wheel zooms the y axis
+
+- `Widget/MarkoutHistogram.cs` — `OnPointerWheelChanged`: with Ctrl, each notch multiplies or divides `_zoom` by 1.25
+  (never below 1); `NewValueAxis` divides the bars' range by it before choosing round steps, so the axis labels follow;
+  `Render` clips the bars to the plot, so the tall ones are cut at its edge. The header hint says how to zoom, or how far
+  it is zoomed. Why: one or two spikes (+580, -690 ticks) flattened every other bar.
+- **Tested** off-screen through the window's wheel input: -800..600 to -80..80 after ten notches, a plain wheel ignored,
+  back to -800..600 on the way down (Spec.md "Zoom").
+- Lines: +22 −4. GUI only: no C++ change.
+
+## 2026-11-27 — Tick history lock: the Databento update and backtests stop blocking each other
+
+- New `Data/TickHistoryLock.cs`: per product folder, `Update.lock` (the gate) and `Backtests.lock` (the room), held as
+  open handles. `EnterBacktest` (all folders or none, retry every second, one line when it waits), `TryCloseGate`,
+  `TryEnterUpdate`, `Dispose`. The Databento pipeline is to use the last three (its change, in its own session).
+- `Simulator/DataSimulator.cs` — `ClockStarted` decides the files, locks the folders with a file that is not ReadOnly,
+  then opens; new `ClockStopped` closes every reader and lets go. Before, the files stayed open until the process
+  exited.
+- `Data/TickQueue.cs` — `TickQueueManager.Stop`: the file workers leave and it returns once none is reading, so the
+  files can be closed safely.
+- `Data/TickHistory.cs` — the reader opens with `FileShare.Delete` (the update can rename a delisted file a backtest
+  of the past reads); the writer registers its exit action after its open (a refused open left an exit action that
+  failed at exit).
+- **Tested** on a scratch simulation over a copy of one NKD contract with a fake updater (Spec.md "Tick history
+  lock"): waits while the gate is closed and starts by itself after; the updater is kept out while it runs and gets
+  in, with the writer's open succeeding, once its clock stops and the process is still alive; a backtest of ReadOnly
+  files never waits.
+- **Hot path:** unchanged; `OnTickTock` and the readers' per-event code are untouched. The new code runs once before
+  the clock starts and once after it stops.
+- Lines: `TickHistoryLock.cs` +91 (68 of code), `DataSimulator.cs` +27 (20), `TickQueue.cs` +16 (14),
+  `TickHistory.cs` +4 −2 (2 −2). The simulator and tick history are C# only: no C++ change.
+
+## 2026-11-27 — Every DataGrid: the horizontal scrollbar no longer hides the last row
+
+- New `Widget/DataGridStyles.axaml`: Avalonia's Fluent DataGrid styles plus one style that sets the template's
+  `PART_RowsPresenter` to `Grid.RowSpan` 1 (the theme has 2, laying the rows under the horizontal scrollbar). Scrolled
+  to the end, the last row was 16 px under the bar; it is now above it.
+- The nine grid widgets (AuditTrail, Fills, InstrumentHeaders, Markouts, MessageEfficiency, Orders, Positions,
+  RateLimit, RiskLimits) include that file instead of the Fluent one: one line each, changed in place.
+- **Tested** off-screen on a 30-row, 9-column grid scrolled to the end, with the Fluent styles and with the new file
+  built from the repo: hidden by 16.0 px before, clear after.
+- Lines: one new 9-line file (4 of style), nine lines changed. GUI only: no C++ change.
+
+## 2026-11-25 — Mirror: every console line starts with the time
+
+- New `Mirror/MirrorConsole.cs` — `MirrorConsole.WriteLine(message)` writes `Clock.Now`, a space, then the message
+  (UTC, `2026-11-25 09:34:43.752_265_200 TcpLinkConnector: ...`). All 20 `Console.WriteLine` calls in the Mirror now
+  go through it: `Program.cs` 5, `MirrorRunner.cs` 4, `TcpLink.cs` 4, `RemoteMirror.cs` 3, `FileSync.cs` 3,
+  `LocalMirror.cs` 1. The message texts are unchanged. Console and `Mirror.log` alike.
+- `Mirror/Program.cs` — `Clock.Mode = ClockMode.Realtime` moves to the first statement, so the opening lines (which
+  end this is, the config) carry the real time; it sat after them. Nothing between the two places reads the clock.
+- **Left as it is:** lines that shared code prints inside the Mirror's process have no time (`Starting background
+  thread: ...`, a context opening, the exit actions); a message of several lines has the time on its first line only.
+  The risk desk guide quotes "RemoteMirror: copy complete, Workspaces may start": the console now shows the time
+  before it.
+- **Tested** on a scratch build run as a Remote dialling a port nothing listens on, console visible and console left:
+  the opening lines and the `unreachable` line carry the time, in `Mirror.log` too.
+- Lines: one new 13-line file (7 of code, one of them the method), 20 calls renamed in place, one line moved.
+  The Mirror is C# only: no C++ change.
+
+## 2026-11-25 — Markouts widget: the Instrument box also offers each root, which combines its contracts
+
+- `Widget/MarkoutsWidget.axaml.cs` — the Instrument box lists each root above its contracts (`NQ`, `NQ Dec25`,
+  `NQ Mar26`). A root selects every instrument whose `Instrument.Root` equals it and the rows total their fills
+  together; a contract selects itself, as before. One condition in `AddToGroups` and the root joining the choices in
+  `AddMarkouts`; `_shortSymbols` is renamed `_instrumentChoices`. No new box, no new state.
+- Each fill is converted with its own instrument's tick size and USD multiplier. USD is exact for any mix; Ticks mixes
+  tick sizes only when a spread on the root ticks finer than its outrights.
+- **Changed by it:** a new widget starts on the root of the first symbol whose markouts arrive, not on that contract
+  (the same rows when a root has one contract). A saved workspace opens on what it saved: the state's `ShortSymbol`
+  keeps its name and now holds a contract or a root.
+- **Left as it is:** an expired contract's markouts are still not shown (the context no longer lists it), so a root
+  does not reach back across a roll. Grouped by Fill under a root, a row does not name its contract.
+- **Tested** off-screen on the real widget against a scratch one-day simulation trading NQ Dec25 and NQ Mar26 beside
+  four other roots, 20 checks, all pass (Spec.md "A root in the Instrument box"); the 14 checks of the Fill grouping
+  pass on the same code. Example at -20 µs: 920 fills 5,985.00 USD and 195 fills 5,462.50 USD, root 1,115 fills
+  11,447.50 USD.
+- Lines: `MarkoutsWidget.axaml.cs` +16 −13 for this change (code only: 10 added, 7 removed). GUI only: no C++ change.
+
+## 2026-11-25 — Markouts widget: Group by Fill shows every fill on its own
+
+- `Widget/MarkoutsWidget.axaml.cs` — `MarkoutGrouping` gains `Fill`: one row per fill and markout duration, the Group
+  column naming the fill (exchange time, side, price, fill type). The time is first so the rows sort in time order.
+  No fill id in the name (the user's choice), so fills of one instant, side, price and type share a row, with Fills
+  counting them: 79 of 1,048 fills in the test. The table opens newest fill first, like Day
+  (`OnGroupingSelectionChanged`). Pick one duration for one row per fill; click USD for the worst fill first.
+- **The rows reach the grid once per batch, not once per row.** `Rows` is a plain `List` (was `AvaloniaList`): a batch
+  adds its new rows, sorts the list (`CompareRows`) and has the grid sort afresh; `ShowGroups` tells the grid when it
+  clears. `InsertRow` is gone. Why: a row per fill is thousands of rows, and telling the grid of each cost about 65 µs:
+  87,466 rows took 5.7 s to show, now 0.7 s; 9,869 rows 1.1 s, now under 0.1 s. `Rows` is public and nothing else in
+  the repo reads it.
+- `Widget/MarkoutHistogram.cs` — `Render` draws nothing while the control is hidden. Avalonia calls a hidden control's
+  `Render` once it has been shown and its rows change; with thousands of groups that cost about 0.25 s per batch of
+  lines on the UI thread while the table was the view on show.
+- **Left as it is:** with very many rows on show each batch of lines that makes a row has the grid sort them all again
+  (0.2 to 0.3 s at 87,000 rows), and the histogram as the view on show takes about 0.25 s to redraw at 10,000 fills.
+  A fill missing from the strategy's fill file has no row (counted as unmatched, as before); in the first scratch
+  backtest, on a machine busy with other simulations, the fill file held 759 of the 2,313 fills that had markouts.
+- **Tested** off-screen on the real widget against a scratch two-day simulation, 14 checks, all pass (Spec.md
+  "Every fill on its own"). The 2026-11-23 harness for the other groupings prints the same lines on the old and the
+  new code.
+- Lines: `MarkoutsWidget.axaml.cs` +18 −19 (code only: 9 added, 11 removed), `MarkoutHistogram.cs` +4 (2 of code).
+  GUI only: no C++ change. Enums are saved by name, so a saved workspace is unaffected.
+
 ## 2026-11-24 — Logging keeps a writer's last records: a closed link is read to its end, a dead writer's rings are ended, a restart is read
 
 - **Bug: every restart of the production server lost the day's message-efficiency counts.** The rows were not empty

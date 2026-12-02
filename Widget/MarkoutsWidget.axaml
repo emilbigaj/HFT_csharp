@@ -5,7 +5,7 @@
              x:DataType="local:WidgetMarkoutGroup">
 
 	<UserControl.Styles>
-		<StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
+		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
 	</UserControl.Styles>
 
 	<DockPanel>
@@ -47,11 +47,14 @@
 					<DataGridTextColumn Header="Fills" Binding="{Binding Fills}" SortMemberPath="Fills" Width="Auto"/>
 					<DataGridTextColumn Header="Quantity" Binding="{Binding Quantity}" SortMemberPath="Quantity" Width="Auto"/>
 					<DataGridTextColumn Header="Ticks" Binding="{Binding Ticks, StringFormat={}{0:N3}}" SortMemberPath="Ticks" Width="Auto"/>
-					<DataGridTextColumn Header="USD" Binding="{Binding Usd, StringFormat={}{0:N2}}" SortMemberPath="Usd" Width="Auto"/>
+					<DataGridTextColumn Header="USD" Binding="{Binding Usd, StringFormat={}{0:N3}}" SortMemberPath="Usd" Width="Auto"/>
+					<DataGridTextColumn Header="Ticks Total" Binding="{Binding TicksTotal, StringFormat={}{0:N2}}" SortMemberPath="TicksTotal" Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="USD Total" Binding="{Binding UsdTotal, StringFormat={}{0:N2}}" SortMemberPath="UsdTotal" Width="Auto" IsVisible="False"/>
 					<DataGridTextColumn Header="Mean" Binding="{Binding Mean, StringFormat={}{0:N3}}" SortMemberPath="Mean" Width="Auto" IsVisible="False"/>
 					<DataGridTextColumn Header="StdDev" Binding="{Binding StdDev, StringFormat={}{0:N3}}" SortMemberPath="StdDev" Width="Auto" IsVisible="False"/>
 					<DataGridTextColumn Header="T-test" Binding="{Binding TStatistic, StringFormat={}{0:N2}}" SortMemberPath="TStatistic" Width="Auto"/>
 					<DataGridTextColumn Header="Samples" Binding="{Binding Samples}" SortMemberPath="Samples" Width="Auto"/>
+					<DataGridTextColumn Header="R2" Binding="{Binding RSquared, StringFormat={}{0:N3}}" SortMemberPath="RSquared" Width="Auto"/>
 				</DataGrid.Columns>
 			</DataGrid>
 

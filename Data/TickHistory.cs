@@ -185,9 +185,10 @@ public class TickHistoryWriter : IDisposable
     {
         TickHistory = tickHistory;
         _ = tickHistory.Compressor; // init compressor
-        _exitAction = Application.AddExitAction($"Dispose {this}", Dispose);
         Directory.CreateDirectory(Path.GetDirectoryName(tickHistory.FilePath)!);
         _fileStream = new FileStream(tickHistory.FilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.SequentialScan);
+        // Why after the open: a file another process holds throws there, and an exit action already registered would then dispose a writer with no file
+        _exitAction = Application.AddExitAction($"Dispose {this}", Dispose);
         SetHeaders();
     }
     // Everytime a chunk
@@ -248,9 +249,6 @@ public class TickHistoryWriter : IDisposable
         EnsureHeader(copy.TickHeader.ExchangeTimestamp);
         switch (copy.TickHeader.TickType)
         {
-            case TickType.Trade:
-                TickHistory.DeltaTrade(ref _tomorrow, ref Unsafe.As<Tick, Trade>(ref copy));
-                break;
             case TickType.Settlement:
             case TickType.TradingStatus:
                 TickHistory.DeltaHeader(ref _tomorrow, ref copy.TickHeader);   // header-only: their other fields are stored as they are
@@ -259,6 +257,21 @@ public class TickHistoryWriter : IDisposable
                 throw new NotSupportedException($"WriteTick does not support TickType {copy.TickHeader.TickType}");
         }
         _compressionStream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref copy, 1)));
+        Count++;
+    }
+
+    // [ Trade | levels[] ] must be in this format
+    public void WriteTrade(Span<byte> bytes)
+    {
+        ref Trade trade = ref MemoryMarshal.AsRef<Trade>(bytes);
+
+        Span<byte> copy = stackalloc byte[trade.SizeOf()];
+        bytes.Slice(0, copy.Length).CopyTo(copy);
+
+        EnsureHeader(trade.TickHeader.ExchangeTimestamp);
+
+        TickHistory.DeltaTrade(ref _tomorrow, copy);
+        _compressionStream.Write(copy);
         Count++;
     }
 
@@ -438,7 +451,8 @@ public class TickHistoryReader : IDisposable
         TickHistory = tickHistory;
         Begin = begin ?? Timestamp.MinValue;
         End = end ?? Timestamp.MaxValue;
-        _fileStream = new FileStream(TickHistory.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+        // Why Delete: the update may rename a delisted file a backtest of the past is reading, which holds no lock (see Spec.md "Tick history lock")
+        _fileStream = new FileStream(TickHistory.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, FileOptions.SequentialScan);
         TickHistory.Navigate(_fileStream, ref _today, Begin);
         _limitedStream = new LimitedStream(_fileStream, _today.Length);
         _decompressionStream = new DecompressionStream(_limitedStream, TickHistory.Decompressor);
@@ -478,6 +492,7 @@ public class TickHistoryReader : IDisposable
 
     public ref Tick ReadTick(Span<byte> dst) => ref TickHistory.ReadTick(ref _today, dst);
     public ref MarketByPrice ReadMarketByPrice(Span<byte> dst) => ref TickHistory.ReadMarketByPrice(_decompressionStream, ref _today, dst);
+    public ref Trade ReadTrade(Span<byte> dst) => ref TickHistory.ReadTrade(_decompressionStream, ref _today, dst);
     public ref MarketByOrder ReadMarketByOrder(Span<byte> dst) => ref TickHistory.ReadMarketByOrder(_decompressionStream, ref _today, dst);
 
 
@@ -619,18 +634,6 @@ public class TickHistory
         level.Quantity = qtyDelta;
     }
 
-    internal static void RestoreTrade(ref TickHistoryHeader tickHistoryHeader, ref Trade trade)
-    {
-        RestoreTickHeader(ref tickHistoryHeader, ref trade.TickHeader);
-        RestoreLevel(ref tickHistoryHeader, ref trade.Level);
-    }
-
-    internal static void DeltaTrade(ref TickHistoryHeader tickHistoryHeader, ref Trade trade)
-    {
-        DeltaHeader(ref tickHistoryHeader, ref trade.TickHeader);
-        DeltaLevel(ref tickHistoryHeader, ref trade.Level);
-    }
-
     // 48 bits: PriorityId occupies bytes 2-7 of Order's packed word (byte 0 side, byte 1 action)
     private const ulong PriorityId48Mask = (1UL << 48) - 1;
 
@@ -649,6 +652,16 @@ public class TickHistory
         ulong delta = (priorityId - tickHistoryHeader.PriorityId) & PriorityId48Mask;
         tickHistoryHeader.PriorityId = priorityId;
         packed = (delta << 16) | (packed & 0xFFFF);
+    }
+
+    internal static void DeltaTrade(ref TickHistoryHeader tickHistoryHeader, Span<byte> bytes)
+    {
+        ref Trade trade = ref MemoryMarshal.AsRef<Trade>(bytes);
+
+        DeltaHeader(ref tickHistoryHeader, ref trade.TickHeader);
+
+        foreach (ref Level level in trade.LevelsAsSpan(bytes))
+            DeltaLevel(ref tickHistoryHeader, ref level);
     }
 
     internal static void DeltaMarketByPrice(ref TickHistoryHeader tickHistoryHeader, Span<byte> bytes)
@@ -708,12 +721,7 @@ public class TickHistory
     internal ref Tick ReadTick(ref TickHistoryHeader dayHeader, Span<byte> dst)
     {
         ref Tick tick = ref MemoryMarshal.AsRef<Tick>(dst);
-        if (tick.TickHeader.TickType == TickType.Trade)
-        {
-            ref Trade trade = ref MemoryMarshal.AsRef<Trade>(dst);
-            RestoreTrade(ref dayHeader, ref trade);
-        }
-        else if (tick.TickHeader.TickType == TickType.Settlement || tick.TickHeader.TickType == TickType.TradingStatus)
+        if (tick.TickHeader.TickType == TickType.Settlement || tick.TickHeader.TickType == TickType.TradingStatus)
         {
             RestoreTickHeader(ref dayHeader, ref tick.TickHeader);   // header-only, as WriteTick stored them
         }
@@ -723,6 +731,14 @@ public class TickHistory
         }
         return ref tick;
     }
+    internal ref Trade ReadTrade(DecompressionStream decompressionStream, ref TickHistoryHeader dayHeader, Span<byte> dst)
+    {
+        ref Trade trade = ref MemoryMarshal.AsRef<Trade>(dst);
+        TickHistory.ReadExact(decompressionStream, MemoryMarshal.AsBytes(trade.LevelsAsSpan(dst)));
+        TickHistory.RestoreTrade(ref dayHeader, dst);
+        return ref trade;
+    }
+
     internal ref MarketByPrice ReadMarketByPrice(DecompressionStream decompressionStream, ref TickHistoryHeader dayHeader, Span<byte> dst)
     {
         ref MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(dst);
@@ -737,6 +753,16 @@ public class TickHistory
         TickHistory.ReadExact(decompressionStream, dst.Slice(Unsafe.SizeOf<MarketByOrder>(), mbo.SizeOfOrders()));
         TickHistory.RestoreMarketByOrder(ref dayHeader, dst);
         return ref mbo;
+    }
+
+    internal static void RestoreTrade(ref TickHistoryHeader tickHistoryHeader, Span<byte> bytes)
+    {
+        ref Trade trade = ref MemoryMarshal.AsRef<Trade>(bytes);
+
+        RestoreTickHeader(ref tickHistoryHeader, ref trade.TickHeader);
+
+        foreach (ref Level level in trade.LevelsAsSpan(bytes))
+            RestoreLevel(ref tickHistoryHeader, ref level);
     }
 
     internal static void RestoreMarketByPrice(ref TickHistoryHeader tickHistoryHeader, Span<byte> bytes)
@@ -831,6 +857,13 @@ public class TickHistory
             int sizeOfTick = Unsafe.SizeOf<Tick>();
             bytesRead = ReadExact(decompressionStream, dst.Slice(sizeOfTickHeader, sizeOfTick - sizeOfTickHeader));
             return sizeOfTick;
+        }
+        else if (tickHeader.TickType == TickType.Trade)
+        {
+            int sizeOfTrade = Unsafe.SizeOf<Trade>();
+            bytesRead = ReadExact(decompressionStream, dst.Slice(sizeOfTickHeader, sizeOfTrade - sizeOfTickHeader));
+            ref Trade trade = ref MemoryMarshal.AsRef<Trade>(dst);
+            return trade.SizeOf();
         }
         else if (tickHeader.TickType == TickType.MarketByPriceUpdate || tickHeader.TickType == TickType.MarketByPriceSnapshot)
         {

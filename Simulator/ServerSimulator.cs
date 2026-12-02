@@ -16,6 +16,8 @@ using System.Collections.Generic;
 
 namespace Simulator;
 
+public delegate void QuoteHandler(in Quote quote);
+
 public class InstrumentSimulator
 {
     public ExchangeSimulator ExchangeSimulator { get; }
@@ -38,6 +40,14 @@ public class InstrumentSimulator
     private readonly MarketByPriceByOrder _marketByPriceByOrder = new MarketByPriceByOrder();
     private readonly ArrayList<Level> _marketByPriceByOrderBidsChanged = new ArrayList<Level>(64);
     private readonly ArrayList<Level> _marketByPriceByOrderAsksChanged = new ArrayList<Level>(64);
+    private Timestamp _exchangeEventTimestamp;   // the exchange time of the recorded event being applied: every message with it is one aggressor's doing
+    private int _exchangeEventBestBidTicks, _exchangeEventBestAskTicks;   // the recorded best just before that event; int.MinValue and int.MaxValue for an empty side
+    private readonly ArrayList<Level> _printedBids = new ArrayList<Level>(8);   // lots an exchange event's recorded prints took at each bid price that the recording's book has not told of yet
+    private readonly ArrayList<Level> _printedAsks = new ArrayList<Level>(8);   // the same at each ask price
+    private Timestamp _printedExchangeTimestamp;   // the exchange event they belong to
+    private readonly ArrayList<Level> _tradeLevels = new ArrayList<Level>(SideByPrice64.Capacity);   // the trade being matched: the lots at each price, one level per price
+    private readonly ArrayList<int> _tradedBidTicks = new ArrayList<int>(8);   // bid prices named by the trades published since the last book message: that message states each of them
+    private readonly ArrayList<int> _tradedAskTicks = new ArrayList<int>(8);   // the same for asks
     public ref MarketByPrice64 MarketByPrice64 => ref _marketByPrice64;
 
     public Quote GetQuote()
@@ -191,8 +201,18 @@ public class InstrumentSimulator
         {
             // Trades from both arrays before any queue delta: a trade rides its aggressor's array, its fill-removals the resting side's (see spec.txt).
             // The level update publishes last so AddGhost reads pre-trade totals.
+            // Why the best is kept: one exchange event is every message with its exchange time, and a later one can hold a trade after the
+            // event's first removals; what its aggressor saw is the best from before it (see Spec.md "Own orders")
+            if (mbo.TickHeader.ExchangeTimestamp != _exchangeEventTimestamp)
+            {
+                _exchangeEventTimestamp = mbo.TickHeader.ExchangeTimestamp;
+                _exchangeEventBestBidTicks = _marketByPrice64.BidsCount > 0 ? _marketByPrice64.BestBid.Ticks : int.MinValue;
+                _exchangeEventBestAskTicks = _marketByPrice64.AsksCount > 0 ? _marketByPrice64.BestAsk.Ticks : int.MaxValue;
+            }
             OnMarketByOrderTrades(in mbo, mbo.BidsAsSpan(src));
+            PublishTrade(in mbo.TickHeader, direction: +1);
             OnMarketByOrderTrades(in mbo, mbo.AsksAsSpan(src));
+            PublishTrade(in mbo.TickHeader, direction: -1);
             OnMarketByOrder(mbo.BidsAsSpan(src), Buys);
             OnMarketByOrder(mbo.AsksAsSpan(src), Sells);
 
@@ -218,17 +238,49 @@ public class InstrumentSimulator
         OnMarketByPrice(in update, span);
     }
 
-    // Pass 1 of an MBO update: the trades, in stream order within the array.
+    // Pass 1 of an MBO update: the trades, in stream order within the array. A print that filled our own live orders carries how many
+    // of its lots did; while those orders were the best price on their side that share is kept or left out (see Spec.md "Own orders").
     private void OnMarketByOrderTrades(in MarketByOrder mbo, ReadOnlySpan<Order> orders)
     {
         for (int i = 0; i < orders.Length; i++)
         {
             ref readonly Order order = ref orders[i];
-            if (order.OrderAction != MarketByOrderAction.Trade)
+            if (!order.IsPrint)
                 continue;
-            Trade trade = new Trade(InstrumentId, mbo.TickHeader.ExchangeTimestamp, mbo.TickHeader.SendingTimestamp, mbo.TickHeader.NicTimestamp, order.Level.Ticks, order.Level.Quantity, (sbyte)order.Side);
-            OnTrade(ref trade);   // masks + opposite-side queue fills + trade prints to clients, unchanged
+            if (order.OrderAction == MarketByOrderAction.OwnTakerTrade)
+            {
+                // Why only the mask: our own live order was the aggressor, and the lots it took leave the recorded book beside it; it fills nobody
+                if (TradingStatus == TradingStatus.Open)
+                    ReleaseMask((sbyte)order.Side, order.Level.Quantity);
+                continue;
+            }
+            int ownFillQuantity = order.OwnFillQuantity;
+            int quantity = order.Level.Quantity;
+            // Why: at a price nobody else was at or better than when the aggressor came, the print may have come only because our order was there
+            bool isOwnInsideTrade = ownFillQuantity > 0 && IsInsideMarket((Side)(-(int)order.Side), order.Level.Ticks);
+            if (isOwnInsideTrade && !ExchangeSimulator.IsOwnInsideTradeKept)
+            {
+                quantity -= ownFillQuantity;   // left out: the print is only what filled others
+                ownFillQuantity = 0;
+            }
+            if (quantity == 0)
+                continue;
+            OnTrade(in mbo.TickHeader, (sbyte)order.Side, new Level(order.Level.Ticks, quantity), ownFillQuantity);   // masks + opposite-side queue fills + trade prints to clients, unchanged
         }
+    }
+
+    /// True when a price was better than every recorded order's on its side just before the current exchange event: a bid above
+    /// the best bid, an ask below the best ask. A sweep's later fills are therefore never inside: the levels it took first still count.
+    private bool IsInsideMarket(Side side, int ticks) => side == Side.Buy ? ticks > _exchangeEventBestBidTicks : ticks < _exchangeEventBestAskTicks;
+
+    /// A recorded trade in this direction gives back what the simulator's own taking masked on the side it traded against.
+    private void ReleaseMask(sbyte direction, int quantity)
+    {
+        ref int mask = ref (direction > 0 ? ref _askMask : ref _bidMask);
+        int oldMask = mask;
+        mask = Math.Max(0, mask - quantity);
+        if (oldMask > 0)
+            UpdateMarketByPrice();
     }
 
     // Pass 2 of an MBO update: the exact queue deltas, in stream order within the array; trades were handled in pass 1.
@@ -237,6 +289,9 @@ public class InstrumentSimulator
         for (int i = 0; i < orders.Length; i++)
         {
             ref readonly Order order = ref orders[i];
+            // Why skipped: a print is pass 1's, and the id field of an OwnMakerTrade is our lots, not a place in a queue
+            if (order.IsPrint)
+                continue;
             Buys.OnPriorityId(order.PriorityId);
             Sells.OnPriorityId(order.PriorityId);
 
@@ -268,13 +323,62 @@ public class InstrumentSimulator
         levels.Add(level);
     }
 
+    // The quantity the update being built states at a price, else what the recorded book holds there.
+    private static int GetStatedQuantity(ref StackList<Level> levels, ref SideByPrice64 sideByPrice, int ticks)
+    {
+        for (int levelIndex = 0; levelIndex < levels.Count; levelIndex++)
+        {
+            if (levels[levelIndex].Ticks == ticks)
+                return levels[levelIndex].Quantity;
+        }
+        return sideByPrice.GetQuantity(ticks);
+    }
+
+    // A message of another exchange event than the remembered prints': what the recording's book never told of them is owed nothing now.
+    private void ExpirePrinted(Timestamp exchangeTimestamp)
+    {
+        if (exchangeTimestamp == _printedExchangeTimestamp)
+            return;
+        _printedExchangeTimestamp = exchangeTimestamp;
+        _printedBids.Clear();
+        _printedAsks.Clear();
+    }
+
+    // The recording's book has told of this price: nothing printed there is owed any more.
+    private static void RemovePrinted(ArrayList<Level> printedLevels, int ticks)
+    {
+        for (int levelIndex = printedLevels.Count - 1; levelIndex >= 0; levelIndex--)
+        {
+            if (printedLevels[levelIndex].Ticks == ticks)
+                printedLevels.SwapRemoveAt(levelIndex);
+        }
+    }
+
+    // States each price the exchange event's prints took lots from less those lots: the exchange's own book has them off already,
+    // and the recording says so only in a later message (see spec.txt "A trade moves the book").
+    private static void SubtractPrinted(ArrayList<Level> printedLevels, ref StackList<Level> levels, ref SideByPrice64 sideByPrice)
+    {
+        foreach (Level printedLevel in printedLevels)
+            OverwriteLevel(ref levels, new Level(printedLevel.Ticks, Math.Max(GetStatedQuantity(ref levels, ref sideByPrice, printedLevel.Ticks) - printedLevel.Quantity, 0)));
+    }
+
+    // States each price a trade published since the last book message named, as it stands: the server took the trade's lots off it,
+    // so the book message that follows tells it every one of them (see spec.txt "A trade moves the book").
+    private static void StateTraded(ArrayList<int> tradedTicks, ref StackList<Level> levels, ref SideByPrice64 sideByPrice)
+    {
+        foreach (int ticks in tradedTicks)
+            OverwriteLevel(ref levels, new Level(ticks, GetStatedQuantity(ref levels, ref sideByPrice, ticks)));
+        tradedTicks.Clear();
+    }
+
     private void OnMarketByPriceUpdate(in MarketByPrice update, ReadOnlySpan<byte> src)
     {
         _marketByPrice64.ExchangeTimestamp = update.TickHeader.ExchangeTimestamp;
+        ExpirePrinted(update.TickHeader.ExchangeTimestamp);
 
-        // Why sized from the update: a reopen changes hundreds of levels in one message (NQ 2025-11-28 13:30: 305 bids); the rest is the 64-level book (masks, restores) and the user's queues
-        int bidCapacity = update.BidsCount + SideByPrice64.Capacity + Buys.TicksRemoved.Count + Buys.QueueManagers.Count;
-        int askCapacity = update.AsksCount + SideByPrice64.Capacity + Sells.TicksRemoved.Count + Sells.QueueManagers.Count;
+        // Why sized from the update: a reopen changes hundreds of levels in one message (NQ 2025-11-28 13:30: 305 bids); the rest is the 64-level book (masks, restores), the user's queues and the printed prices
+        int bidCapacity = update.BidsCount + SideByPrice64.Capacity + Buys.TicksRemoved.Count + Buys.QueueManagers.Count + _printedBids.Count + _tradedBidTicks.Count;
+        int askCapacity = update.AsksCount + SideByPrice64.Capacity + Sells.TicksRemoved.Count + Sells.QueueManagers.Count + _printedAsks.Count + _tradedAskTicks.Count;
         StackList<Level> _bids = new StackList<Level>(stackalloc Level[bidCapacity]);
         StackList<Level> _asks = new StackList<Level>(stackalloc Level[askCapacity]);
 
@@ -282,6 +386,7 @@ public class InstrumentSimulator
         foreach (Level ask in marketAsks)
         {
             _asks.Add(ask);
+            RemovePrinted(_printedAsks, ask.Ticks);
             if (_marketByPrice64.TrySetAskQuantity(ask.Ticks, ask.Quantity, out int delta))
             {
                 if (!_inOnMarketByOrder)   // MBO queues were fed exact per-event deltas; level deltas would double-count
@@ -292,6 +397,7 @@ public class InstrumentSimulator
         foreach (Level bid in marketBids)
         {
             _bids.Add(bid);
+            RemovePrinted(_printedBids, bid.Ticks);
             if (_marketByPrice64.TrySetBidQuantity(bid.Ticks, bid.Quantity, out int delta))
             {
                 if (!_inOnMarketByOrder)   // MBO queues were fed exact per-event deltas; level deltas would double-count
@@ -307,6 +413,8 @@ public class InstrumentSimulator
             //throw new InvalidOperationException("Refiviniv data can not have more than 10 bids or asks!!");
 
         }
+
+        RaiseExchangeQuote();
 
         // Why before matching and before the book is published: a guessed status must govern this update's fills, and the client hears Auction before it sees the crossed book
         UpdateTradingStatus(update.TickHeader.ExchangeTimestamp);
@@ -332,7 +440,7 @@ public class InstrumentSimulator
                     askMask = Math.Max(askMask - askMasked, 0);
                     if (crossedQuantity <= 0)
                         continue;
-                    int crossed = Buys.OnTrade(false, new Trade(InstrumentId, update.TickHeader.ExchangeTimestamp, update.TickHeader.SendingTimestamp, update.TickHeader.NicTimestamp, ask.Ticks, crossedQuantity, -1));
+                    int crossed = Buys.OnTrade(false, in update.TickHeader, new Level(ask.Ticks, crossedQuantity));
                     if (ExchangeSimulator.MaskCrossed)
                     {
                         _askMask += crossed;
@@ -340,6 +448,7 @@ public class InstrumentSimulator
 
                     firstBuys = ref Buys.QueueManagers.FirstRef;
                 }
+                PublishTrade(in update.TickHeader, direction: -1);
             }
             {
                 ref QueueManager firstSells = ref Sells.QueueManagers.FirstRef;
@@ -355,7 +464,7 @@ public class InstrumentSimulator
                     bidMask = Math.Max(bidMask - bidMasked, 0);
                     if (crossedQuantity <= 0)
                         continue;
-                    int crossed = Sells.OnTrade(false, new Trade(InstrumentId, update.TickHeader.ExchangeTimestamp, update.TickHeader.SendingTimestamp, update.TickHeader.NicTimestamp, bid.Ticks, crossedQuantity, +1));
+                    int crossed = Sells.OnTrade(false, in update.TickHeader, new Level(bid.Ticks, crossedQuantity));
                     if (ExchangeSimulator.MaskCrossed)
                     {
                         _bidMask += crossed;
@@ -363,7 +472,9 @@ public class InstrumentSimulator
 
                     firstSells = ref Sells.QueueManagers.FirstRef;
                 }
+                PublishTrade(in update.TickHeader, direction: +1);
             }
+            PickOff();   // Why here: the recorded best moved, so an order of ours may now sit strictly inside it and through the fair value
         }
 
         /// RESTORE DEPTH AT PRICES WHERE USER ORDERS HAVE BEEN REMOVED
@@ -413,27 +524,18 @@ public class InstrumentSimulator
             _maxMaskAsk = _askMask == 0 ? int.MinValue : _maxMaskAsk;
         }
 
+        /// THEN TAKE OFF WHAT THIS EXCHANGE EVENT'S PRINTS TOOK AND THE RECORDING HAS NOT TOLD OF YET
+        SubtractPrinted(_printedBids, ref _bids, ref _marketByPrice64.Bids);
+        SubtractPrinted(_printedAsks, ref _asks, ref _marketByPrice64.Asks);
+
         // --- BIDS ---
         foreach (QueueManager queueManager in Buys.QueueManagers)
         {
             if (queueManager.UserQuantity == 0)
                 continue;
 
-            int adjustedQty = _marketByPrice64.GetBidQuantity(queueManager.Ticks);
-
-            // Find the mask-adjusted quantity from the list we just built
-            for (int i = 0; i < _bids.Count; i++)
-            {
-                if (_bids[i].Ticks == queueManager.Ticks)
-                {
-                    adjustedQty = _bids[i].Quantity;
-                    break;
-                }
-            }
-
-            // Add our UserQuantity to the ADJUSTED quantity
-            adjustedQty += queueManager.UserQuantity;
-             OverwriteLevel(ref _bids, new Level(queueManager.Ticks, adjustedQty));
+            // Add our UserQuantity to the mask-adjusted quantity
+            OverwriteLevel(ref _bids, new Level(queueManager.Ticks, GetStatedQuantity(ref _bids, ref _marketByPrice64.Bids, queueManager.Ticks) + queueManager.UserQuantity));
         }
 
         // --- ASKS ---
@@ -441,21 +543,14 @@ public class InstrumentSimulator
         {
             if (queueManager.UserQuantity == 0)
                 continue;
-            int adjustedQty = _marketByPrice64.GetAskQuantity(queueManager.Ticks);
 
-            // Find the mask-adjusted quantity from the list we just built
-            for (int i = 0; i < _asks.Count; i++)
-            {
-                if (_asks[i].Ticks == queueManager.Ticks)
-                {
-                    adjustedQty = _asks[i].Quantity;
-                    break;
-                }
-            }
-            // Add our UserQuantity to the Mask adjusted quantity
-            adjustedQty += queueManager.UserQuantity;
-            OverwriteLevel(ref _asks, new Level(queueManager.Ticks, adjustedQty));
+            // Add our UserQuantity to the mask-adjusted quantity
+            OverwriteLevel(ref _asks, new Level(queueManager.Ticks, GetStatedQuantity(ref _asks, ref _marketByPrice64.Asks, queueManager.Ticks) + queueManager.UserQuantity));
         }
+
+        /// LAST, STATE EVERY PRICE A TRADE PUBLISHED SINCE THE LAST BOOK MESSAGE NAMED
+        StateTraded(_tradedBidTicks, ref _bids, ref _marketByPrice64.Bids);
+        StateTraded(_tradedAskTicks, ref _asks, ref _marketByPrice64.Asks);
 
         FromExchangeToNic_MarketByPriceAggregatedUpdate(in update.TickHeader, _bids, _asks);
 
@@ -505,27 +600,119 @@ public class InstrumentSimulator
         }
     }
     double flat = 0;
-    public void OnTrade(ref Trade trade)
+    // A recorded trade from a Trade file: each price it traded at goes through the queues, what the client is told of it leaves as one trade,
+    // then the book once, so the book message never leaves ahead of its trade.
+    public void OnTrade(in Trade trade, ReadOnlySpan<byte> src)
+    {
+        _isTradeOpen = true;
+        foreach (Level level in trade.LevelsAsSpan(src))
+            OnTrade(in trade.TickHeader, trade.Direction, level);
+        PublishTrade(in trade.TickHeader, trade.Direction);
+        _isTradeOpen = false;
+        UpdateMarketByPrice();
+    }
+
+    // Lots traded at a price join the trade being matched, one level per price.
+    public void AddTradeLevel(Level level)
+    {
+        foreach (ref Level tradeLevel in _tradeLevels)
+        {
+            if (tradeLevel.Ticks == level.Ticks)
+            {
+                tradeLevel.Quantity += level.Quantity;
+                return;
+            }
+        }
+        _tradeLevels.Add(level);
+    }
+
+    // The trade being matched is complete: one aggressor's lots in one recorded message. Sends it to the client, and has the next book message
+    // state its prices; nothing if nothing traded.
+    private void PublishTrade(in TickHeader tickHeader, sbyte direction)
+    {
+        if (_tradeLevels.Count == 0)
+            return;
+        ArrayList<int> tradedTicks = direction > 0 ? _tradedAskTicks : _tradedBidTicks;
+        foreach (Level tradeLevel in _tradeLevels)
+            tradedTicks.Add(tradeLevel.Ticks);
+        ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Trade(in tickHeader, direction, _tradeLevels.AsSpan());
+        _tradeLevels.Clear();
+    }
+
+    // ownFillQuantity: how many of the print's lots filled our own live orders, which the recording took out (see Spec.md "Own orders").
+    public void OnTrade(in TickHeader tickHeader, sbyte direction, Level level, int ownFillQuantity = 0)
     {
         if (TradingStatus != TradingStatus.Open)
             return;
 
-        if (trade.Direction == 0)
+        if (direction == 0)
         {
             return;
         }
 
-        ref int mask = ref (trade.Direction > 0 ? ref _askMask : ref _bidMask);
-        int oldMask = mask;
-        mask = Math.Max(0, mask - trade.Level.Quantity);
+        ReleaseMask(direction, level.Quantity);
 
-        if (oldMask > 0)
-        {
+        OrderManager orderManager = direction > 0 ? Sells : Buys;
+        orderManager.OnTrade(true, in tickHeader, level, ownFillQuantity);
+
+        // Why after the prints: an update that states the price less these lots must not leave before the trade it follows (see spec.txt)
+        ExpirePrinted(tickHeader.ExchangeTimestamp);
+        (direction > 0 ? _printedAsks : _printedBids).Add(new Level(level.Ticks, level.Quantity - ownFillQuantity));
+    }
+
+    /// Raised when the recorded book's best bid or ask changes, at the exchange time of the event that changed it: what a fast taker watching this instrument sees first.
+    public event QuoteHandler? ExchangeQuote;
+    private Quote _exchangeQuote;   // the recorded best as last raised
+
+    /// What a fast taker values this instrument at; it trades against any user order PickOffEdgeTicks or more through it (see spec.txt). NaN = no taker modelled.
+    public double PickOffFairValuePrice { get; private set; } = double.NaN;
+    public int PickOffEdgeTicks { get; set; } = 1;
+    private bool _isTradeOpen;   // inside a trade the simulator is still matching (PickOff, a trade from a Trade file): a fill's republish waits until the trade is published
+
+    /// A new fair value for the taker: our orders it now finds through it are picked off at once.
+    public void SetPickOffFairValue(double fairValuePrice)
+    {
+        PickOffFairValuePrice = fairValuePrice;
+        PickOff();
+    }
+
+    /// Fills every user order at least PickOffEdgeTicks through the taker's fair value and strictly inside the recorded book; the print carries only what filled.
+    private void PickOff()
+    {
+        // Step 1: only while matching, once a fair value is known, and not from inside its own fills
+        if (_isTradeOpen || TradingStatus != TradingStatus.Open || double.IsNaN(PickOffFairValuePrice))
+            return;
+
+        // Step 2: the prices the taker sells down to and buys up to; at a recorded price the recorded trades already say what came
+        double fairValueTicks = PickOffFairValuePrice / InstrumentDetails.TickSize;
+        int sellTicks = (int)Math.Ceiling(fairValueTicks + PickOffEdgeTicks);
+        int buyTicks = (int)Math.Floor(fairValueTicks - PickOffEdgeTicks);
+        if (_marketByPrice64.BidsCount > 0)
+            sellTicks = Math.Max(sellTicks, _marketByPrice64.BestBid.Ticks + 1);
+        if (_marketByPrice64.AsksCount > 0)
+            buyTicks = Math.Min(buyTicks, _marketByPrice64.BestAsk.Ticks - 1);
+
+        // Step 3: one trade each way, as large as our orders there, stamped as this engine's own messages are; then the book once
+        Timestamp nicTimestamp = NewEngineNicTimestamp();
+        _isTradeOpen = true;
+        TickHeader tickHeader = new TickHeader(TickType.Trade, InstrumentId, Clock.Now, Clock.Now, nicTimestamp);
+        int quantityFilled = Buys.OnTrade(false, in tickHeader, new Level(sellTicks, int.MaxValue));
+        PublishTrade(in tickHeader, direction: -1);
+        quantityFilled += Sells.OnTrade(false, in tickHeader, new Level(buyTicks, int.MaxValue));
+        PublishTrade(in tickHeader, direction: +1);
+        _isTradeOpen = false;
+        if (quantityFilled > 0)
             UpdateMarketByPrice();
-        }
+    }
 
-        OrderManager orderManager = trade.Direction > 0 ? Sells : Buys;
-        orderManager.OnTrade(true, trade);
+    /// Raises ExchangeQuote when the recorded best bid or ask has changed and both sides are there.
+    private void RaiseExchangeQuote()
+    {
+        bool isTwoSided = _marketByPrice64.BidsCount > 0 && _marketByPrice64.AsksCount > 0;
+        if (!isTwoSided || (_exchangeQuote.Bid == _marketByPrice64.BestBid && _exchangeQuote.Ask == _marketByPrice64.BestAsk))
+            return;
+        _exchangeQuote = new Quote(_marketByPrice64.BestBid, _marketByPrice64.BestAsk, InstrumentDetails.TickSize);
+        ExchangeQuote?.Invoke(in _exchangeQuote);
     }
 
 
@@ -562,7 +749,7 @@ public class InstrumentSimulator
 
     protected void UpdateMarketByPrice()
     {
-        if (_inOnMarketByPrice || _inOnMarketByOrder)   // the end-of-message synthetic update republishes; a mid-walk republish can remove a queue node the trade path still holds a ref to
+        if (_inOnMarketByPrice || _inOnMarketByOrder || _isTradeOpen)   // the end-of-message synthetic update (or PickOff's) republishes; a mid-walk republish can remove a queue node the trade path still holds a ref to
             return;
 
         Span<byte> src = stackalloc byte[MarketByPrice.SizeOf(0, 0)];
@@ -707,8 +894,12 @@ public class InstrumentSimulator
             return;
         }
 
+        // Why PickOff on every exit that rests: an order sent late can arrive already through the taker's fair value, and is hit at once
         if (!isMarketable)
+        {
+            PickOff();
             return;
+        }
 
         Take(ref orderState, orderProfile, ref workingQuantity);
         if (workingQuantity != 0)
@@ -721,6 +912,7 @@ public class InstrumentSimulator
             orderState.QuantityAhead = orderManager.Enqeue(orderState.OrderHeader.OrderId, orderProfile.Ticks, workingQuantity);
             orderState.QuantityBehind = 0;
         }
+        PickOff();
     }
 
     // Would Take trade at least one lot right now: the same guard Take's loop applies against the opposite best.
@@ -1024,6 +1216,9 @@ public class ExchangeSimulator
     public bool MaskTaken { get; set; } = true;
     // A user maker fill leaves the market queue it displaced as Ghost; false = the feed removes what really filled (see spec.txt).
     public bool MaskMade { get; set; } = true;
+    // With our own live orders taken out of the feed: a trade that filled one of them while it was the best price on its side still
+    // fills our simulated orders; false = it never happened, the fills we only got by being there (see Spec.md "Own orders").
+    public bool IsOwnInsideTradeKept { get; set; } = true;
     internal FastArrayPool<byte> ByteArrayPool = new FastArrayPool<byte>();
 
     private readonly InstrumentSimulator[] _instrumentSimulators;
@@ -1063,16 +1258,17 @@ public class ExchangeSimulator
         instrumentSimulator.EndRecordedEvent();
     }
 
+    public void OnTrade(in Trade trade, ReadOnlySpan<byte> src)
+    {
+        InstrumentSimulator instrumentSimulator = _instrumentSimulators[trade.TickHeader.InstrumentId];
+        instrumentSimulator.BeginRecordedEvent(in trade.TickHeader);
+        instrumentSimulator.OnTrade(in trade, src);
+        instrumentSimulator.EndRecordedEvent();
+    }
+
     public void OnTick(ref Tick tick)
     {
-        if (tick.TickHeader.TickType == TickType.Trade)
-        {
-            InstrumentSimulator instrumentSimulator = _instrumentSimulators[tick.TickHeader.InstrumentId];
-            instrumentSimulator.BeginRecordedEvent(in tick.TickHeader);
-            instrumentSimulator.OnTrade(ref Unsafe.As<Tick, Trade>(ref tick));
-            instrumentSimulator.EndRecordedEvent();
-        }
-        else if (tick.TickHeader.TickType == TickType.Settlement)
+        if (tick.TickHeader.TickType == TickType.Settlement)
         {
             ServerSimulator.FromExchangeToNicToClient_Tick(ref tick);
         }
@@ -1489,8 +1685,20 @@ public class ServerSimulator
 
     }
 
-    public void FromExchangeToNicToClient_Trade(in Trade trade)
-        => FromExchangeToNicToClient_Tick(ref Unsafe.As<Trade, Tick>(ref Unsafe.AsRef(in trade)));
+    // Sends one trade to the client: one aggressor's lots at each price, as the live server gets it (see spec.txt "A trade moves the book").
+    public void FromExchangeToNicToClient_Trade(in TickHeader tickHeader, sbyte direction, ReadOnlySpan<Level> levels)
+    {
+        Timestamp nicTimestamp = NewClientNicTimestamp(tickHeader.ExchangeTimestamp, tickHeader.NicTimestamp);
+
+        Span<byte> dst = Enqueue(_marketDataByClientTimestamp, ref _hasMarketData, tickHeader.InstrumentId, Trade.SizeOf(levels.Length) + Unsafe.SizeOf<Timestamp>());
+        ref Timestamp queueTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
+        queueTimestamp = nicTimestamp;
+
+        dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
+        ref Trade trade = ref MemoryMarshal.AsRef<Trade>(dst);
+        trade = new Trade(tickHeader.InstrumentId, tickHeader.ExchangeTimestamp, tickHeader.SendingTimestamp, nicTimestamp, direction, levels.Length);
+        levels.CopyTo(trade.LevelsAsSpan(dst));
+    }
 
 
     private readonly HashMap<string, InstrumentDetails> _instrumentDetailsBySymbol = new HashMap<string, InstrumentDetails>();
@@ -1754,6 +1962,9 @@ public class ServerSimulator
                     _server.OnTradingStatusUpdate(in tradingStatusUpdate);
                     break;
                 case (byte)TickType.Trade:
+                    ref readonly Trade trade = ref MemoryMarshal.AsRef<Trade>(src);
+                    _server.OnTrade(in trade, src);
+                    break;
                 case (byte)TickType.Settlement:
                     ref readonly Tick tick = ref MemoryMarshal.AsRef<Tick>(src);
                     _server.WriteToInstrumentData(in tick);

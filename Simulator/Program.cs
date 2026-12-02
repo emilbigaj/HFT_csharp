@@ -50,8 +50,8 @@ namespace Simulator
                     mask = Math.Max(mask - maskedQuantity, 0);
                     if (crossQuantity <= 0)
                         continue;
-                    Trade trade = new Trade(InstrumentId, Clock.Now, Clock.Now, Clock.Now, ticks, crossQuantity, -1);
-                    _askMask += Buys.OnTrade(false, trade);
+                    TickHeader tickHeader = new TickHeader(TickType.Trade, InstrumentId, Clock.Now, Clock.Now, Clock.Now);
+                    _askMask += Buys.OnTrade(false, in tickHeader, new Level(ticks, crossQuantity));
                 }
 
                 
@@ -87,8 +87,8 @@ namespace Simulator
                 if (newQuantity < 0)
                     throw new Exception("unrealistic historical data!");
 
-                Trade trade = new Trade(InstrumentId, Clock.Now, Clock.Now, Clock.Now, ticks, quantity, -1);
-                Buys.OnTrade(true, trade);
+                TickHeader tickHeader = new TickHeader(TickType.Trade, InstrumentId, Clock.Now, Clock.Now, Clock.Now);
+                Buys.OnTrade(true, in tickHeader, new Level(ticks, quantity));
 
                 UpdateBidMBP(ticks, newQuantity);
             }

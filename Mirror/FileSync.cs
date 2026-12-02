@@ -286,7 +286,7 @@ public sealed class FileSyncRemote
         }
         if (!FileSyncPacket.TryToAbsolutePath(_directoriesRoot, path, out _))
         {
-            Console.WriteLine($"FileSyncRemote: {path} cannot be held on this machine; not synced");
+            MirrorConsole.WriteLine($"FileSyncRemote: {path} cannot be held on this machine; not synced");
             return;
         }
         _pendingVersionsByPath[path] = fileVersion;
@@ -373,14 +373,14 @@ public sealed class FileSyncRemote
             if (offset + bytes.Length == announcedVersion.Length)
                 File.SetLastWriteTimeUtc(absolutePath, announcedVersion.LastWriteTimeUtc);
             if (_unwritablePaths.Remove(path))
-                Console.WriteLine($"FileSyncRemote: {path} written again");
+                MirrorConsole.WriteLine($"FileSyncRemote: {path} written again");
             return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // Why: a file another program holds without sharing (an editor) must not stop the others; it is asked for once writable
             if (_unwritablePaths.Add(path))
-                Console.WriteLine($"FileSyncRemote: {path} not written ({exception.Message}); asked for again once it can be written");
+                MirrorConsole.WriteLine($"FileSyncRemote: {path} not written ({exception.Message}); asked for again once it can be written");
             return false;
         }
     }

@@ -108,7 +108,7 @@ public sealed class MarketByOrderBook : IDisposable
     public void Apply(Side side, in Order order)
     {
         MarketByOrderAction action = order.OrderAction;
-        if (action == MarketByOrderAction.Trade)
+        if (order.IsPrint)
             return;
 
         if (order.Side != Side.Flat && order.Side != side)
@@ -429,7 +429,7 @@ public sealed class SideByPriceByOrder : IDisposable
     public void Apply(in Order order)
     {
         MarketByOrderAction action = order.OrderAction;
-        if (action == MarketByOrderAction.Trade)
+        if (order.IsPrint)
             return;
 
         if (order.Side != Side.Flat && order.Side != Side)

@@ -48,9 +48,9 @@ public enum TickType : byte
 
 public static class TickTypeExtensions
 {
-    // A record stored as one 64-byte Tick (header plus fixed fields), not a variable-length book update: Trade, Settlement, TradingStatus.
+    // A record stored as one 64-byte Tick (header plus fixed fields), not a variable-length message: Settlement, TradingStatus.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsTick(this TickType tickType) => tickType == TickType.Trade || tickType == TickType.Settlement || tickType == TickType.TradingStatus;
+    public static bool IsTick(this TickType tickType) => tickType == TickType.Settlement || tickType == TickType.TradingStatus;
 }
 
 
@@ -146,7 +146,6 @@ public struct Tick
     {
         return TickHeader.TickType switch
         {
-            TickType.Trade => Unsafe.SizeOf<Trade>(),
             TickType.Settlement => Unsafe.SizeOf<Settlement>(),
             TickType.TradingStatus => Unsafe.SizeOf<TradingStatusUpdate>(),
             _ => throw new NotSupportedException($"Unsupported tick type: {TickHeader.TickType}")
@@ -167,13 +166,6 @@ public struct Tick
         if (tradingStatusUpdate.TickHeader.TickType != TickType.TradingStatus)
             throw new NotSupportedException();
         return ref tradingStatusUpdate;
-    }
-    public ref Trade AsTrade()
-    {
-        ref Trade trade = ref Unsafe.As<Tick, Trade>(ref Unsafe.AsRef(in this));
-        if (trade.TickHeader.TickType != TickType.Trade)
-            throw new NotSupportedException();
-        return ref trade;
     }
     public override string ToString()
     {
@@ -218,25 +210,47 @@ public struct TradingStatusUpdate
 }
 
 
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
+/// One matching event in one packet: every price one aggressor traded at, with the lots there, one level per price. So a Trade has
+/// one aggressor (Direction), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
+/// packets and is two Trades. The live feed sends a Trade ahead of the book message that tells the same change (see Spec.md "A trade moves the book").
+/// Layout: [ TickHeader | Direction | LevelsCount | levels[0..LevelsCount-1] ]
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct Trade
 {
     public TickHeader TickHeader;
-    public Level Level;
-    public sbyte Direction;
-    public Trade(int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, int ticks, int quantity, sbyte direction)
+    public sbyte Direction;   // the aggressor's side: +1 a buyer took asks, -1 a seller hit bids, 0 no aggressor
+    public int LevelsCount;
+    public Trade(int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, sbyte direction, int levelsCount)
     {
         TickHeader = new(TickType.Trade, instrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp);
-        Level.Ticks = ticks;
-        Level.Quantity = quantity;
         Direction = direction;
+        LevelsCount = levelsCount;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int SizeOf() => SizeOf(LevelsCount);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int SizeOf(int levelsCount)
+        => Unsafe.SizeOf<Trade>() + levelsCount * Unsafe.SizeOf<Level>();
+
+    // The most bytes the change of this trade's levels takes as a book message: a level is written only where the book holds one, so never more than one side holds
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int SizeOfDelta() => MarketByPrice.SizeOf(bidsCount: Math.Min(LevelsCount, SideByPrice64.Capacity), asksCount: 0);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Span<Level> LevelsAsSpan(Span<byte> src)
+        => MemoryMarshal.Cast<byte, Level>(src.Slice(Unsafe.SizeOf<Trade>(), LevelsCount * Unsafe.SizeOf<Level>()));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ReadOnlySpan<Level> LevelsAsSpan(ReadOnlySpan<byte> src)
+        => MemoryMarshal.Cast<byte, Level>(src.Slice(Unsafe.SizeOf<Trade>(), LevelsCount * Unsafe.SizeOf<Level>()));
+
     public override string ToString()
     {
         return Json.Serialize(this);
     }
-
 }
 
 public enum MarketByOrderAction : byte
@@ -244,7 +258,10 @@ public enum MarketByOrderAction : byte
     Add = 0, // order added to this level
     Reduce = 1, // order quantity reduced in place, keeps queue position; Level.Quantity = quantity reduced by. increases and price changes are treated as a cancel + add
     Cancel = 2, // order removed from this level
-    Trade = 3
+    Trade = 3,
+    // In memory only, never in a file: what OwnOrderFilter makes of the prints our own live orders took part in (see Spec.md "Own orders")
+    OwnTakerTrade = 4,  // a print whose aggressor was our own order
+    OwnMakerTrade = 5,  // a print some of whose lots filled our own resting orders: how many is in its priority id field, which a print does not use
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -264,6 +281,20 @@ public struct Order
         _packedPriorityIdAndAction = (priorityId << 16) | ((ulong)mboAction << 8) | (byte)sideOfMaker;
         Level = new Level{Ticks = ticks, Quantity = quantity};
     }
+
+    /// True for a print, as recorded or as OwnOrderFilter marked it: it says what traded and moves no order.
+    [JsonIgnore]   // derived view of the action
+    public bool IsPrint => OrderAction is MarketByOrderAction.Trade or MarketByOrderAction.OwnTakerTrade or MarketByOrderAction.OwnMakerTrade;
+
+    /// How many of this print's lots filled our own resting live orders: 0 on anything but an OwnMakerTrade.
+    [JsonIgnore]   // derived view of the priority id field
+    public int OwnFillQuantity => OrderAction == MarketByOrderAction.OwnMakerTrade ? (int)PriorityId : 0;
+
+    /// This print as one whose aggressor was our own live order.
+    public Order NewOwnTakerTrade() => new(0, MarketByOrderAction.OwnTakerTrade, Side, Level.Ticks, Level.Quantity);
+
+    /// This print as one ownFillQuantity of whose lots filled our own resting live orders.
+    public Order NewOwnMakerTrade(int ownFillQuantity) => new((ulong)ownFillQuantity, MarketByOrderAction.OwnMakerTrade, Side, Level.Ticks, Level.Quantity);
 }
 
 /// <summary>

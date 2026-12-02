@@ -58,16 +58,6 @@ public static class Program
                         writer.Write(ask.Quantity);
                     }
                 }
-                else if (_tickType == TickType.Trade)
-                {
-                    Trade trade = reader.ReadTick(dst).AsTrade();
-                    writer.Write(trade.TickHeader.ExchangeTimestamp.NanosSinceEpoch);
-                    writer.Write((byte)trade.TickHeader.TickType);
-                    writer.Write(trade.TickHeader.ExchangeTimestamp.NanosSinceEpoch);
-                    writer.Write(trade.TickHeader.NicTimestamp.NanosSinceEpoch);
-                    writer.Write(trade.Level.Ticks);
-                    writer.Write(trade.Level.Quantity);
-                }
 
             }
         }
@@ -131,41 +121,6 @@ public static class Program
             break;
         }
 
-        TickHistorySearch searchTrades = new TickHistorySearch
-        {
-            DirectoryPath = "Z:\\TickHistory\\Refinitiv",
-            Root = "ES",
-            Exchange = "XCME",
-            Frequency = Frequency.Tick,
-            TickType = TickType.Trade,
-        };
-
-        foreach (TickHistory tickHistory in TickHistorySearch.Search(searchTrades))
-        {
-            if (!tickHistory.Symbology.Symbol.Contains("2025"))
-                continue;
-
-            string filePath = $"Z:\\TickHistory\\Binary\\{tickHistory.Symbology.Symbol}.Trade.bin";
-            using FileStream fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-            using BinaryWriter writer = new BinaryWriter(fileStream);
-
-            TickHistoryReader reader = new TickHistoryReader(tickHistory);
-            int bytesNeeded = 0;
-
-
-            while ((bytesNeeded = reader.MoveNext(dst, out TickType tickType)) > 0)
-            {
-                Trade trade = reader.ReadTick(dst).AsTrade();
-                writer.Write((byte)trade.TickHeader.TickType);
-                writer.Write(trade.TickHeader.ExchangeTimestamp.NanosSinceEpoch);
-                writer.Write(trade.TickHeader.NicTimestamp.NanosSinceEpoch);
-                writer.Write(trade.Level.Ticks);
-                writer.Write(trade.Level.Quantity);
-            }
-
-            break;
-        }
-
 
     }
 
@@ -203,41 +158,6 @@ public static class Program
         }
 
         
-    }
-
-    public static void ReadTrades()
-    {
-        TickHistorySearch search = new TickHistorySearch
-        {
-            DirectoryPath = "Z:\\TickHistory\\Refinitiv",
-            Root = "QBTC",
-            Exchange = "XCME",
-            Frequency = Frequency.Tick,
-            TickType = TickType.Trade,
-        };
-
-        Span<byte> dst = stackalloc byte[512];
-        Dictionary<Timestamp, int> days = new();
-
-        foreach (TickHistory tickHistory in TickHistorySearch.Search(search))
-        {
-            TickHistoryReader reader = new TickHistoryReader(tickHistory);
-            int bytesNeeded = 0;
-            while ((bytesNeeded = reader.MoveNext(dst, out TickType tickType)) > 0)
-            {
-                ref Trade trade = ref reader.ReadTick(dst).AsTrade();
-                Timestamp date = trade.TickHeader.ExchangeTimestamp.Date;
-                days.TryAdd(date, 0);
-                days[date] += trade.Level.Quantity;
-            }
-
-            foreach(var item in days.Keys.OrderBy(d => d))
-            {
-                Console.WriteLine($"{item}: {days[item]}");
-            }
-        }
-
-
     }
 
     public static void Copy()
@@ -385,79 +305,6 @@ public static class Program
 
         }
     }
-
-    public static void Merge()
-    {
-        TickHistorySearch news = new TickHistorySearch
-        {
-            DirectoryPath = "Z:\\TickHistory\\Refinitiv\\New",
-            Frequency = Frequency.Tick,
-            TickType = TickType.Trade,
-        };
-
-        TickHistorySearch adj = new TickHistorySearch
-        {
-            DirectoryPath = "Z:\\TickHistory\\Refinitiv\\New\\Adj",
-            Frequency = Frequency.Tick,
-            TickType = TickType.Trade,
-        };
-
-        TickHistorySearch olds = new TickHistorySearch
-        {
-            DirectoryPath = "Z:\\TickHistory\\Refinitiv",
-            Frequency = Frequency.Tick,
-            TickType = TickType.Trade,
-        };
-
-        Dictionary<string, TickHistory> newD = new Dictionary<string, TickHistory>();
-        foreach(TickHistory history in TickHistorySearch.Search(news))
-        {
-            newD[history.Symbology.Symbol] = history;
-        }
-        Dictionary<string, TickHistory> adjD = new Dictionary<string, TickHistory>();
-        foreach (TickHistory history in TickHistorySearch.Search(adj))
-        {
-            adjD[history.Symbology.Symbol] = history;
-        }
-        Dictionary<string, TickHistory> oldD = new Dictionary<string, TickHistory>();
-        foreach (TickHistory history in TickHistorySearch.Search(olds))
-        {
-            oldD[history.Symbology.Symbol] = history;
-        }
-
-        List<string> keys = newD.Keys.ToList().Concat(adjD.Keys.ToList()).Concat(oldD.Keys.ToList()).Distinct().ToList();
-
-        Dictionary<string, TickHistory> final = new Dictionary<string, TickHistory>();
-
-
-        foreach (var key in keys)
-        {
-            long oldL = oldD.ContainsKey(key) ? new FileInfo(oldD[key].FilePath).Length : 0;
-            long adjL = adjD.ContainsKey(key) ? new FileInfo(adjD[key].FilePath).Length : 0;
-            long newL = newD.ContainsKey(key) ? new FileInfo(newD[key].FilePath).Length : 0;
-            final[key] = oldL >= adjL ? (oldL >= newL ? oldD[key] : newD[key]) : (adjL >= newL ? adjD[key] : newD[key]);
-            if (oldD.ContainsKey(key) && final[key] == oldD[key])
-                continue;
-            else
-            {
-                string filepath = Path.Combine("Z:\\TickHistory\\Refinitiv", final[key].FileName);
-                Console.WriteLine($"Copying {final[key].FilePath} to {filepath}");
-                if (File.Exists(filepath))
-                {
-                    File.SetAttributes(filepath, FileAttributes.None);
-                    File.Delete(filepath);
-                }
-                
-                File.Move(final[key].FilePath, filepath, true);
-
-            }
-
-        }
-
-
-
-    }
-
 
     public static void Read()
     {

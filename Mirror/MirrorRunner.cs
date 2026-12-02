@@ -31,7 +31,7 @@ public static class MirrorRunner
                 ? $"Mirror.RunRemote: the CME box's array layout is {localLayoutHash:X8}, the copy this desk's open Workspaces still map is {serverContext.GetLayoutHash():X8}, must match; the server's sizes or the build changed: close the Workspaces, then start the Mirror again"
                 : $"Mirror.RunRemote: the CME box's array layout is {localLayoutHash:X8}, this desk's is {serverContext.GetLayoutHash():X8}, must match; deploy the same build to both ends");
         if (isCopyReused)
-            Console.WriteLine("Mirror.RunRemote: Workspaces from the last run are still open; the copy is rebuilt and they rebuild themselves");
+            MirrorConsole.WriteLine("Mirror.RunRemote: Workspaces from the last run are still open; the copy is rebuilt and they rebuild themselves");
 
         // Step 3: the copy's keeper, and the folder sync when this desk asks for it
         FileSyncRemote? fileSyncRemote = mirrorConfig.IsFolderSyncOn ? new(Context.DirectoriesRoot) : null;   // Why null: a desk with the sync off says so in its GuiList, so the box sends it nothing
@@ -54,14 +54,14 @@ public static class MirrorRunner
                 remoteMirror.Read();
                 if (remoteMirror.NewServerHeader is ServerHeader newServerHeader)
                 {
-                    Console.WriteLine($"Mirror.RunRemote: the server restarted (process {serverContext.ServerHeader.GetReadonlyRef().ServerProcessId} is now {newServerHeader.ServerProcessId}); the copy is rebuilt and the Workspaces rebuild themselves");
+                    MirrorConsole.WriteLine($"Mirror.RunRemote: the server restarted (process {serverContext.ServerHeader.GetReadonlyRef().ServerProcessId} is now {newServerHeader.ServerProcessId}); the copy is rebuilt and the Workspaces rebuild themselves");
                     remoteMirror.Dispose();
                     remoteMirror = new RemoteMirror(serverContext, tcpLinkConnector, remoteMirror.TcpLink, newServerHeader, fileSyncRemote);
                 }
             }
             catch (Exception exception)
             {
-                Console.WriteLine($"Mirror.RunRemote: {exception}");
+                MirrorConsole.WriteLine($"Mirror.RunRemote: {exception}");
             }
             Thread.Sleep(passIntervalMilliseconds);   // 1 ms on a desk; a phone passes less often for its battery
         }
@@ -93,7 +93,7 @@ public static class MirrorRunner
                 }
                 catch (Exception exception)
                 {
-                    Console.WriteLine($"Mirror.RunRelay: {exception}");
+                    MirrorConsole.WriteLine($"Mirror.RunRelay: {exception}");
                 }
                 Thread.Sleep(1);
             }

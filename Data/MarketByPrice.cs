@@ -662,6 +662,35 @@ namespace Data
             return any;
         }
 
+        /// A trade takes its lots off the levels it traded at, ahead of the book message that tells the same change (see Spec.md "A trade moves the book").
+        /// Returns false if the book did not change; else deltaSpan starts with one book message of those levels' changes.
+        public bool OnTrade(in Trade trade, ReadOnlySpan<byte> src, Span<byte> deltaSpan)
+        {
+            // Step 1: the side the aggressor traded against; a trade with no aggressor names no side
+            Side restingSide = (Side)(-trade.Direction);
+            if (restingSide == Side.Flat)
+                return false;
+            ref SideByPrice64 sideByPrice = ref restingSide == Side.Buy ? ref Bids : ref Asks;
+
+            // Step 2: each level it traded at, less its lots; a price the book does not hold is left out
+            Span<Level> levels = MemoryMarshal.Cast<byte, Level>(deltaSpan.Slice(Unsafe.SizeOf<MarketByPrice>()));
+            int levelsCount = 0;
+            foreach (Level tradedLevel in trade.LevelsAsSpan(src))
+            {
+                int restingQuantity = sideByPrice.GetQuantity(tradedLevel.Ticks);
+                if (restingQuantity == 0)
+                    continue;
+                levels[levelsCount++] = new Level(tradedLevel.Ticks, Math.Max(restingQuantity - tradedLevel.Quantity, 0));
+            }
+            if (levelsCount == 0)
+                return false;
+
+            // Step 3: those totals as one book message, applied as every level total is
+            ref readonly TickHeader tickHeader = ref trade.TickHeader;
+            MemoryMarshal.AsRef<MarketByPrice>(deltaSpan) = new MarketByPrice(TickType.MarketByPriceUpdate, tickHeader.InstrumentId, tickHeader.ExchangeTimestamp, tickHeader.SendingTimestamp, tickHeader.NicTimestamp, bidsCount: restingSide == Side.Buy ? levelsCount : 0, asksCount: restingSide == Side.Sell ? levelsCount : 0);
+            return TrySetAsDeltas(deltaSpan);
+        }
+
         // ── Public API (hover-friendly) ──────────────────────────────────
 
         /// <summary>Best bid (ticks + qty).</summary>

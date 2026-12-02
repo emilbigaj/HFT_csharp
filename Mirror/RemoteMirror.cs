@@ -250,14 +250,14 @@ public sealed class RemoteMirror : IDisposable
             // Why after Listen: a Workspace rebuilds on it and connects at once. RecoveryWrite keeps the LetterBox posted, as the server header's
             int processId = Environment.ProcessId;
             _remoteMirrorProcessIdBox.GetEntry().RecoveryWrite(in processId);
-            Console.WriteLine("RemoteMirror: copy complete, Workspaces may start");
+            MirrorConsole.WriteLine("RemoteMirror: copy complete, Workspaces may start");
         }
     }
 
     // Stops the desk with its reason: every Workspace shows "Connection broken" at once, and the desk is restarted by hand.
     private void StopDesk(string reason)
     {
-        Console.WriteLine($"RemoteMirror: {reason}. Close the Workspaces on this machine, then start the Mirror again.");
+        MirrorConsole.WriteLine($"RemoteMirror: {reason}. Close the Workspaces on this machine, then start the Mirror again.");
         // Why: this process stops rewriting the latency, so its last value would freeze on every Workspace until the 10 s age check
         _serverContext.GetLatency(0).Write(RemoteClient.s_brokenLinkLatency);
         Environment.Exit(1);
@@ -325,7 +325,7 @@ public sealed class RemoteMirror : IDisposable
 
         // Step 4: no answer: the link is down, or a restarted server replaced this object (the GUI asks again)
         _pendingClientIds.TryRemove(pendingKey, out _);
-        Console.WriteLine($"RemoteMirror: {socketHeader.ClientName} got no answer from the Local end ({(_isDisposed ? "the server restarted" : "link down for 10 s")})");
+        MirrorConsole.WriteLine($"RemoteMirror: {socketHeader.ClientName} got no answer from the Local end ({(_isDisposed ? "the server restarted" : "link down for 10 s")})");
         return (int)ConnectRefusal.NotReady;
     }
 

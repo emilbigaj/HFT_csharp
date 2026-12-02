@@ -1486,6 +1486,66 @@ line the same.
   close, never produced. With both, a restart before the close keeps the day's counts (the shutdown row is saved and
   reloaded as today's) and, where no shutdown row was saved (a crash), still ends the day at that day's close.
 
+### P53. MUST PORT: a trade moves the book; `Trade` is one message with levels (C# `Data/Tick.cs`, `Data/MarketByPrice.cs`, `Provider/Server.cs`, `Provider/Client.cs`, `Data/TickHistory.cs`, `Data/TickQueue.cs`; 2026-12-02)
+
+A wire change on the instrument data ring and in tick history: the server and every reader of the ring must change
+together (§10).
+
+- **Was:** `Trade` was a 64-byte `Tick`: `TickHeader`, one `Level`, `Direction`. The server wrote it to the instrument's
+  data ring and did nothing else; the book changed only when the book message arrived (a median 11.6 µs later on NQ).
+- **Now, the message.** `Trade` is variable length, packed (`Pack = 1`), no padding:
+
+  ```
+    TickHeader  TickHeader     // 32 bytes: TickType (1) = Trade (0), 3 reserved, InstrumentId (4), ExchangeTimestamp (8), SendingTimestamp (8), NicTimestamp (8)
+    int8        Direction      // the aggressor: +1 a buyer took asks, -1 a seller hit bids, 0 no aggressor
+    int32       LevelsCount
+    Level       levels[LevelsCount]   // 8 bytes each: Ticks (4), Quantity (4); one level per price
+  ```
+
+  37 bytes plus 8 per level. `TickType.Trade` keeps its value 0. It is no longer one of the fixed 64-byte records
+  (`IsTick` is Settlement and TradingStatus only).
+- **What one Trade is.** One matching event in one packet: every price one aggressor traded at, with the lots there,
+  added up to one level per price. So a Trade has one aggressor, one exchange timestamp and one NIC timestamp. A
+  matching event too big for one packet comes in two packets and is two Trades. The feed handler builds it and calls
+  `Server::OnTrade(trade, src)` before it applies the book message of the same event.
+- **`MarketByPrice64::OnTrade(trade, src, deltaSpan)`**, the one rule for the server and for a client:
+
+  ```
+    restingSide = -trade.Direction                    // Flat (Direction 0): return false, nothing moves
+    side = restingSide == Buy ? Bids : Asks
+    for each tradedLevel in trade's levels:
+        restingQuantity = side.GetQuantity(tradedLevel.Ticks)
+        if (restingQuantity == 0) continue             // a price the book does not hold is left out
+        levels[levelsCount++] = Level(tradedLevel.Ticks, max(restingQuantity - tradedLevel.Quantity, 0))
+    if (levelsCount == 0) return false
+    write a MarketByPriceUpdate header into deltaSpan: the trade's InstrumentId and three timestamps,
+        bidsCount = restingSide == Buy ? levelsCount : 0, asksCount = restingSide == Sell ? levelsCount : 0
+    return TrySetAsDeltas(deltaSpan)                    // refuses a trade older than the book, as it does a book message
+  ```
+
+  `deltaSpan` is on the caller's stack, `MarketByPrice::SizeOf(min(LevelsCount, 64), 0)` bytes (`Trade::SizeOfDelta`).
+- **`Server::OnTrade(trade, src)`**: take the instrument's `MarketByPrice64` row lock, call `OnTrade`, release, then
+  write `src` (the trade, `trade.SizeOf()` bytes) to the instrument's data ring. The levels' change is thrown away:
+  nothing but the trade is written for a trade.
+- **A reader of the ring** (the C++ `Client`, on a `Trade` message): raise the trade to the strategy with the message's
+  bytes, then call `OnTrade` on its own book with a stack `deltaSpan`; if it returns true, hand the delta (its first
+  `delta.SizeOf()` bytes) to whatever a book delta is handed to and mark the book changed, exactly as for a book
+  message. A reader that does not do this has a book that disagrees with the server's between a trade and its book
+  message.
+- **The book message is unchanged** and is still applied: it states the levels' totals, so where a trade was bigger or
+  smaller than what left the book the book message puts it right.
+- **Tick history.** A Trade record is the `Trade` header followed by its levels; the header's timestamps and each
+  level are delta-coded exactly as a book message's header and levels are (`DeltaTrade` / `RestoreTrade` walk the
+  levels). The reader's `MoveNext` reads the rest of the fixed `Trade` part after the `TickHeader` and returns
+  `trade.SizeOf()`. A Trade file in the old one-price form is not readable by this code.
+- **PORT-IF the C++ side replays tick history:** the merge of file queues orders by exchange time and, at one exchange
+  time, a trade ahead of anything else (C# `TickMergeKey`); any look-ahead at "the next recorded event" uses the same
+  order; and the files are opened in a fixed order (sorted by path), not a hash map's.
+- **Do not port:** the simulator's side (C# `Simulator/`), which is C#-only (§8).
+- **Verification:** on a recorded day the server's book equals a book built from the book messages alone at the end of
+  every exchange event, and a client's book equals the server's after every read (C#: 35,052,031 events and 80,779,510
+  reads on NQ 2025-11-25, 0 differ).
+
 ---
 
 ## 8. Do not port (C#-only)

@@ -17,6 +17,7 @@ namespace Data
 
         private int _threadsCount = 0;
         private int _queueCount = 0;
+        private volatile bool _isStopping;   // set once by Stop: a worker that wakes leaves instead of filling
 
         public void Add(TickQueue tickQueue)
         {
@@ -45,11 +46,26 @@ namespace Data
             _wakeSignal.Release();
         }
 
+        /// Stops every worker and returns once none is filling a queue, so the files behind the queues can be closed.
+        public void Stop()
+        {
+            _isStopping = true;
+            _wakeSignal.Release();   // Why one: each worker that leaves passes it on to the next
+            while (Volatile.Read(ref _threadsCount) > 0)
+                Thread.Sleep(1);
+        }
+
         private void AddThread()
         {
             while (true)
             {
                 _wakeSignal.Wait(); // consume one permit
+                if (_isStopping)
+                {
+                    _wakeSignal.Release();
+                    Interlocked.Decrement(ref _threadsCount);
+                    return;
+                }
 
                 TickQueue tickQueue;
                 using (ArrayList<TickQueue> copy = _sleeping.Copy())
@@ -99,24 +115,41 @@ namespace Data
 
     }
 
-    // The file queues merged in exchange-time order: a heap of the queues keyed by each front event's time, read in place from the file
+    // Where a file queue's front event comes in the merge: by exchange time, and at one exchange time a trade ahead of anything else,
+    // as the live feed sends a trade ahead of the book message that tells the same change (see Spec.md "A trade moves the book").
+    public readonly record struct TickMergeKey(Timestamp ExchangeTimestamp, bool IsTrade) : IComparable<TickMergeKey>
+    {
+        public int CompareTo(TickMergeKey other)
+        {
+            int comparison = ExchangeTimestamp.CompareTo(other.ExchangeTimestamp);
+            return comparison != 0 ? comparison : other.IsTrade.CompareTo(IsTrade);
+        }
+
+        // The key of the event with this header.
+        public static TickMergeKey FromTickHeader(in TickHeader tickHeader) => new(tickHeader.ExchangeTimestamp, IsTrade: tickHeader.TickType == TickType.Trade);
+    }
+
+    // The file queues merged in exchange-time order, a trade first at one exchange time: a heap of the queues keyed by each front event, read in place from the file
     // queue's ring, no buffer of its own. Single consumer: the thread that peeks and dequeues, which is the clock's (see Simulator/spec.txt).
     public sealed class TickMerge
     {
-        private readonly LockedPriorityQueue<Timestamp, TickQueue> _queuesByFrontTimestamp = new(isMultiWriter: true, initialCapacity: 16);
+        private readonly LockedPriorityQueue<TickMergeKey, TickQueue> _queuesByFrontTickMergeKey = new(isMultiWriter: true, initialCapacity: 16);
 
         // Adds a file queue once its first event is in its ring (TryPeek waits for the producer); a queue at end of stream is not added.
         public void Add(TickQueue tickQueue)
         {
             if (tickQueue.TryPeek(out ReadOnlySpan<byte> src))
-                _queuesByFrontTimestamp.Enqueue(MemoryMarshal.AsRef<TickHeader>(src).ExchangeTimestamp, tickQueue);
+            {
+                ref readonly TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(src);
+                _queuesByFrontTickMergeKey.Enqueue(TickMergeKey.FromTickHeader(in tickHeader), tickQueue);
+            }
         }
 
         // The earliest front event, in its file queue's ring: valid until Dequeue.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryPeek(out ReadOnlySpan<byte> src)
         {
-            if (_queuesByFrontTimestamp.TryPeek(out _, out TickQueue tickQueue))
+            if (_queuesByFrontTickMergeKey.TryPeek(out _, out TickQueue tickQueue))
                 return tickQueue.TryPeek(out src);
             src = default;
             return false;
@@ -126,7 +159,7 @@ namespace Data
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dequeue()
         {
-            if (!_queuesByFrontTimestamp.TryDequeue(out _, out TickQueue tickQueue))
+            if (!_queuesByFrontTickMergeKey.TryDequeue(out _, out TickQueue tickQueue))
                 throw new InvalidOperationException("TickMerge.Dequeue: nothing to dequeue");
             tickQueue.TryDequeue();
             Add(tickQueue);
@@ -159,6 +192,12 @@ namespace Data
         protected override void ReadTick(Span<byte> dst)
         {
             _tickHistoryReader.ReadTick(dst);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected override void ReadTrade(Span<byte> dst)
+        {
+            _tickHistoryReader.ReadTrade(dst);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -434,6 +473,11 @@ namespace Data
                         _header.AsSpan().Slice(0, Unsafe.SizeOf<Tick>()).CopyTo(dst);
                         ReadTick(dst);
                     }
+                    else if (tickHeader.TickType == TickType.Trade)
+                    {
+                        _header.AsSpan().Slice(0, Unsafe.SizeOf<Trade>()).CopyTo(dst);
+                        ReadTrade(dst);
+                    }
                     else if (tickHeader.TickType == TickType.MarketByPriceUpdate || tickHeader.TickType == TickType.MarketByPriceSnapshot)
                     {
                         _header.AsSpan().Slice(0, Unsafe.SizeOf<MarketByPrice>()).CopyTo(dst);
@@ -455,6 +499,7 @@ namespace Data
 
         protected abstract int MoveNext(Span<byte> dst, out TickType tickType);
         protected abstract void ReadTick(Span<byte> dst);
+        protected abstract void ReadTrade(Span<byte> dst);
         protected abstract void ReadMarketByPrice(Span<byte> dst);
         protected abstract void ReadMarketByOrder(Span<byte> dst);
 

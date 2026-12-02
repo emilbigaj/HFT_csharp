@@ -14,8 +14,8 @@ namespace Widget;
 public enum MarkoutUnit { Ticks, Usd }
 
 /// Draws the Markouts widget's rows as bars, one per row, grouped as the rows are: up from the zero line when the market
-/// moved in the fill's favour, down when against. The y axis is labelled in the chosen unit (quantity-weighted ticks, or
-/// total USD) and a click on it switches the unit. Each group is named under its bars, with names dropped where they would
+/// moved in the fill's favour, down when against. The y axis is labelled in the chosen unit (the row's average per contract,
+/// in ticks or USD) and a click on it switches the unit. Each group is named under its bars, with names dropped where they would
 /// overlap, and the bar under the pointer is read out in full at the top. UI thread; cold path (see Spec.md "Markouts").
 public sealed class MarkoutHistogram : Control
 {
@@ -32,6 +32,7 @@ public sealed class MarkoutHistogram : Control
     private const double s_barCornerRadius = 3;     // on a bar's data end; its zero-line end stays square
     private const double s_gridLineSpacing = 44;    // about how far apart the y axis puts its gridlines
     private const double s_labelSpacing = 8;        // the least air between two group names
+    private const double s_zoomStep = 1.25;         // one ctrl+wheel notch narrows or widens the y axis by this much
 
     private static readonly IBrush s_textBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20));
     private static readonly IBrush s_mutedTextBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x70, 0x70, 0x70));
@@ -50,6 +51,7 @@ public sealed class MarkoutHistogram : Control
     public MarkoutUnit MarkoutUnit { get; set; } = MarkoutUnit.Ticks;   // what the bars measure: a click on the y axis switches it, and the widget saves it
     private int _hoveredRowIndex = -1;                         // the row whose bar the pointer is over; -1 = none
     private bool _isAxisHovered;
+    private double _zoom = 1;                                  // how far the y axis is narrowed about zero: 1 = every bar fits; ctrl+wheel sets it
 
     /// Where the plot and its bars sit, for the control's size and rows as they are now.
     private readonly record struct PlotLayout(double Left, double Top, double Width, double Height, double SlotWidth, double BarWidth, double GroupGap, bool HasMarkoutDurationLabels)
@@ -100,6 +102,10 @@ public sealed class MarkoutHistogram : Control
 
     public override void Render(DrawingContext drawingContext)
     {
+        // Why: Avalonia also draws a hidden control whose rows changed, and with a bar per fill that takes a quarter of a second
+        if (!IsEffectivelyVisible)
+            return;
+
         // Step 1: the whole control takes the pointer, not only where something is drawn
         drawingContext.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
 
@@ -116,7 +122,9 @@ public sealed class MarkoutHistogram : Control
         // Step 3: the axis and its gridlines, the bars over them, then the names under and the header above
         ValueAxis valueAxis = NewValueAxis(in plotLayout);
         DrawValueAxis(drawingContext, in plotLayout, in valueAxis);
-        DrawBars(drawingContext, in plotLayout, in valueAxis);
+        // Why clipped: zoomed in, the tall bars run past the plot and are cut at its edge
+        using (drawingContext.PushClip(new Rect(plotLayout.Left, plotLayout.Top, plotLayout.Width, plotLayout.Height)))
+            DrawBars(drawingContext, in plotLayout, in valueAxis);
         DrawLabels(drawingContext, in plotLayout);
         DrawHeader(drawingContext, in plotLayout);
     }
@@ -141,10 +149,10 @@ public sealed class MarkoutHistogram : Control
         return new PlotLayout(s_axisWidth, s_headerHeight, width, height, slotWidth, barWidth, groupGap, hasMarkoutDurationLabels);
     }
 
-    /// The y axis for the chosen unit: from the lowest bar or zero to the highest bar or zero, widened to round steps.
+    /// The y axis for the chosen unit: from the lowest bar or zero to the highest bar or zero, narrowed by the zoom, widened to round steps.
     private ValueAxis NewValueAxis(in PlotLayout plotLayout)
     {
-        // Step 1: the range the bars span, zero included
+        // Step 1: the range the bars span, zero included, narrowed about zero by the zoom
         double _minimum = 0;
         double _maximum = 0;
         foreach (WidgetMarkoutGroup widgetMarkoutGroup in _widgetMarkoutGroups)
@@ -157,6 +165,8 @@ public sealed class MarkoutHistogram : Control
         }
         if (_maximum == _minimum)
             _maximum = _minimum + 1;
+        _minimum /= _zoom;
+        _maximum /= _zoom;
 
         // Step 2: a step of 1, 2 or 5 times a power of ten, about one gridline per s_gridLineSpacing
         double roughStep = (_maximum - _minimum) / Math.Max(plotLayout.Height / s_gridLineSpacing, 2);
@@ -276,7 +286,7 @@ public sealed class MarkoutHistogram : Control
         if (_hoveredRowIndex >= 0)
         {
             WidgetMarkoutGroup widgetMarkoutGroup = _widgetMarkoutGroups[_hoveredRowIndex];
-            rightString = $"{widgetMarkoutGroup.Group}  ·  {widgetMarkoutGroup.MarkoutDurationLabel}  ·  {widgetMarkoutGroup.Ticks:N3} ticks  ·  {widgetMarkoutGroup.Usd:N2} USD  ·  {widgetMarkoutGroup.Fills:N0} fills";
+            rightString = $"{widgetMarkoutGroup.Group}  ·  {widgetMarkoutGroup.MarkoutDurationLabel}  ·  {widgetMarkoutGroup.Ticks:N3} ticks  ·  {widgetMarkoutGroup.Usd:N3} USD  ·  {widgetMarkoutGroup.Fills:N0} fills";
             rightBrush = s_textBrush;
         }
         FormattedText rightText = NewText(rightString, rightBrush);
@@ -285,7 +295,8 @@ public sealed class MarkoutHistogram : Control
             drawingContext.DrawText(rightText, new Point(plotLayout.Right - rightText.Width, headerTextTop));
 
         // Step 3: how to switch the unit, when there is room left for it
-        FormattedText hintText = NewText(isTicks ? "click axis for USD" : "click axis for ticks", s_mutedTextBrush);
+        string zoomHint = _zoom > 1 ? $", zoomed ×{_zoom:0.#}" : ", ctrl+wheel to zoom";
+        FormattedText hintText = NewText((isTicks ? "click axis for USD" : "click axis for ticks") + zoomHint, s_mutedTextBrush);
         double hintLeft = unitRight + s_labelSpacing;
         double hintLimit = hasRoomForRight ? plotLayout.Right - rightText.Width - s_labelSpacing : plotLayout.Right;
         if (hintLeft + hintText.Width <= hintLimit)
@@ -314,6 +325,17 @@ public sealed class MarkoutHistogram : Control
         if (!isAxisClick)
             return;
         MarkoutUnit = MarkoutUnit == MarkoutUnit.Ticks ? MarkoutUnit.Usd : MarkoutUnit.Ticks;
+        InvalidateVisual();
+        e.Handled = true;
+    }
+
+    /// Ctrl+wheel zooms the y axis about zero: up narrows it, so the small bars grow and the tall ones are cut off; down widens it back to every bar.
+    protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
+    {
+        base.OnPointerWheelChanged(e);
+        if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.Delta.Y == 0)
+            return;
+        _zoom = Math.Max(1, _zoom * Math.Pow(s_zoomStep, Math.Sign(e.Delta.Y)));
         InvalidateVisual();
         e.Handled = true;
     }

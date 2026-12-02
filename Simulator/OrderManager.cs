@@ -67,10 +67,10 @@ public class QueueManager
 
     //
     public int _traded = 0;
+    private int _tradedAhead;   // market queue a print took from the front here that the recording still holds, because it filled our own live order instead: skipped when a removal ahead of our orders comes (see Spec.md "Own orders")
     private OrderManager _orderManager;
     private ulong PriorityId => _orderManager.PriorityId;
     public InstrumentSimulator InstrumentSimulator => _orderManager.InstrumentSimulator;
-    public ServerSimulator ServerSimlator => InstrumentSimulator.ExchangeSimulator.ServerSimulator;
     public QueueManager(int ticks, OrderManager orderManager)
     {
         Ticks = ticks;
@@ -132,12 +132,13 @@ public class QueueManager
         return quantityAhead;
     }
 
-    public void OnTrade(bool isHistoricalTrade, in Trade trade, ref int marketQuantityFilled, ref int userQuantityFilled)
+    // ownFillQuantity: how many of a recorded print's lots filled our own live orders, which the recording took out (see Spec.md "Own orders").
+    public void OnTrade(bool isHistoricalTrade, in TickHeader tickHeader, Level level, ref int marketQuantityFilled, ref int userQuantityFilled, int ownFillQuantity = 0)
     {
-        bool isAddGhost = trade.Level.Ticks == Ticks && isHistoricalTrade;
+        bool isAddGhost = level.Ticks == Ticks && isHistoricalTrade;
         int marketQuantityFilledBefore = marketQuantityFilled;
         int totalQuantityFilled = marketQuantityFilled + userQuantityFilled;
-        int quantityUnfilled = trade.Level.Quantity - totalQuantityFilled;
+        int quantityUnfilled = level.Quantity - totalQuantityFilled;
 
         StackList<(ulong OrderId, int Quantity)> makerFills = new StackList<(ulong OrderId, int Quantity)>(stackalloc (ulong OrderId, int Quantity)[Orders.Count]);
         ref SimOrder order = ref Orders.FirstRef;
@@ -151,7 +152,7 @@ public class QueueManager
             
             quantityUnfilled -= fill;
             if (isHistoricalTrade || order.IsUserOrder)
-                ServerSimlator.FromExchangeToNicToClient_Trade(new Trade(trade.TickHeader.InstrumentId, trade.TickHeader.ExchangeTimestamp, trade.TickHeader.SendingTimestamp, trade.TickHeader.NicTimestamp, Ticks, fill, trade.Direction));
+                InstrumentSimulator.AddTradeLevel(new Level(Ticks, fill));
             
             if (order.IsUserOrder)
             {
@@ -173,26 +174,31 @@ public class QueueManager
         }
         if (isAddGhost)
         {
+            // The recording removes this print less our own orders' share of it; market queue it took here beyond that is still in the recording
+            int marketQuantityFilledHere = marketQuantityFilled - marketQuantityFilledBefore;
+            int quantityFeedRemoves = level.Quantity - ownFillQuantity;
+            int quantityTradedAhead = Math.Max(marketQuantityFilledHere - quantityFeedRemoves, 0);
+            _tradedAhead += quantityTradedAhead;
             if (InstrumentSimulator.ExchangeSimulator.MaskMade)
             {
-                _traded += trade.Level.Quantity;   // skip every fill-removal: the market queue we absorbed stays as Ghost
+                _traded += quantityFeedRemoves;   // skip every fill-removal: the market queue we absorbed stays as Ghost
                 AddGhost(); // this can be done at all times now and that is much safer
             }
             else
             {
-                _traded += marketQuantityFilled - marketQuantityFilledBefore;   // skip only what we removed here; the feed removes the rest by id
+                _traded += marketQuantityFilledHere - quantityTradedAhead;   // skip only what we removed here; the feed removes the rest by id
             }
         }
         foreach ((ulong orderId, int quantity) in makerFills)
         {
-            InstrumentSimulator.Make(orderId, Ticks, quantity, in trade.TickHeader);
+            InstrumentSimulator.Make(orderId, Ticks, quantity, in tickHeader);
         }
         PublishQuantityAhead();
     }
 
     private void AddGhost()
     {
-        int newGhost = Math.Max(_traded + MarketQuantity - SideByPrice.GetQuantity(Ticks), 0);
+        int newGhost = Math.Max(_traded + _tradedAhead + MarketQuantity - SideByPrice.GetQuantity(Ticks), 0);
         if (newGhost > Ghost)
             Ghost = newGhost;
     }
@@ -318,9 +324,24 @@ public class QueueManager
             int skip = Math.Min(_traded, quantity);   // fill-removals OnTrade already consumed, plus the displaced ghost portion
             _traded -= skip;
             quantity -= skip;
+            if (_tradedAhead > 0 && IsAheadOfUserOrders(priorityId))
+            {
+                int skipAhead = Math.Min(_tradedAhead, quantity);   // the front of the queue a print of our own order's fill already took
+                _tradedAhead -= skipAhead;
+                quantity -= skipAhead;
+            }
             if (quantity > 0)
                 ReduceMarketBy(priorityId, quantity);
         }
+    }
+
+    /// True when the market order with this id queues ahead of every user order here: it joined before the first of them did.
+    private bool IsAheadOfUserOrders(ulong priorityId)
+    {
+        foreach (ref NodeList<SimOrder>.Node node in Orders.Nodes)
+            if (node.Item.IsUserOrder)
+                return priorityId <= node.Item.PriorityId;
+        return true;
     }
 
     private void EnqueueMarket(ulong priorityId, int quantity)
@@ -390,6 +411,7 @@ public class QueueManager
         Ghost = 0;
         _accumulatedGhostDecay = 0;
         _traded = 0;
+        _tradedAhead = 0;
         UserQuantity = 0;
         MarketQuantity = 0;
     }
@@ -600,16 +622,17 @@ public class OrderManager
 
     }
 
-    private void OnTrade(in NodeList<QueueManager>.Node node, bool isHistoricalTrade, in Trade trade, ref int marketQuantityFilled, ref int userQuantityFilled)
+    private void OnTrade(in NodeList<QueueManager>.Node node, bool isHistoricalTrade, in TickHeader tickHeader, Level level, ref int marketQuantityFilled, ref int userQuantityFilled, int ownFillQuantity = 0)
     {
         QueueManager queueManager = node.Item;
-        node.Item.OnTrade(isHistoricalTrade, trade, ref marketQuantityFilled, ref userQuantityFilled);
+        node.Item.OnTrade(isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled, ownFillQuantity);
         RemoveQueueManager(in node, false);
     }
 
 
     // Fills our queues at and through the trade's price. Returns the quantity it filled there, market and ours: what a cross has spent of the opposite side.
-    public int OnTrade(bool isHistoricalTrade, Trade trade)
+    // ownFillQuantity: how many of a recorded print's lots filled our own live orders, which the recording took out (see Spec.md "Own orders").
+    public int OnTrade(bool isHistoricalTrade, in TickHeader tickHeader, Level level, int ownFillQuantity = 0)
     {
         int marketQuantityFilled = 0;
         int userQuantityFilled = 0;
@@ -617,8 +640,8 @@ public class OrderManager
         foreach (ref NodeList<QueueManager>.Node node in QueueManagers.Nodes)
         {
             QueueManager queueManager = node.Item;
-            if (IsFill(in trade.Level, queueManager.Ticks, marketQuantityFilled + userQuantityFilled) && queueManager.Ticks != trade.Level.Ticks)
-                OnTrade(node, isHistoricalTrade, trade, ref marketQuantityFilled, ref userQuantityFilled);
+            if (IsFill(in level, queueManager.Ticks, marketQuantityFilled + userQuantityFilled) && queueManager.Ticks != level.Ticks)
+                OnTrade(node, isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled);
             else
                 break;
         }
@@ -626,28 +649,28 @@ public class OrderManager
         // fill orders at trade price
         if (marketQuantityFilled + userQuantityFilled > 0)
         {
-            ref NodeList<QueueManager>.Node node = ref TryGetQueueManager(trade.Level.Ticks, out bool found);
+            ref NodeList<QueueManager>.Node node = ref TryGetQueueManager(level.Ticks, out bool found);
             if (found)
             {
-                OnTrade(node, isHistoricalTrade, trade, ref marketQuantityFilled, ref userQuantityFilled);
+                OnTrade(node, isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled, ownFillQuantity);
             }
             else if (isHistoricalTrade)
             {
-                QueueManager queueManagerAtTradePrice = GetOrAddQueueManager(trade.Level.Ticks);
-                queueManagerAtTradePrice.OnTrade(isHistoricalTrade, trade, ref marketQuantityFilled, ref userQuantityFilled);
-                // dont need to check for remove here because Ghost != 0, since isMarketTrade is true and tradeIsAtQueuePrice
+                QueueManager queueManagerAtTradePrice = GetOrAddQueueManager(level.Ticks);
+                queueManagerAtTradePrice.OnTrade(isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled, ownFillQuantity);
+                // dont need to check for remove here because Ghost != 0, since isMarketTrade is true and tradeIsAtQueuePrice; with our own share of the print it can be 0, and the next delta lets the queue go
             }
         }
         else
         {
-            ref NodeList<QueueManager>.Node node = ref TryGetQueueManager(trade.Level.Ticks, out bool found);
+            ref NodeList<QueueManager>.Node node = ref TryGetQueueManager(level.Ticks, out bool found);
             if (found)
-                OnTrade(node, isHistoricalTrade, trade, ref marketQuantityFilled, ref userQuantityFilled);
+                OnTrade(node, isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled, ownFillQuantity);
         }
-        int quantityUnfilled = trade.Level.Quantity - marketQuantityFilled - userQuantityFilled;
+        int quantityUnfilled = level.Quantity - marketQuantityFilled - userQuantityFilled;
         if (isHistoricalTrade && quantityUnfilled > 0)
         {
-            InstrumentSimulator.ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Trade(new Trade(trade.TickHeader.InstrumentId, trade.TickHeader.ExchangeTimestamp, trade.TickHeader.SendingTimestamp, trade.TickHeader.NicTimestamp, trade.Level.Ticks, trade.Level.Quantity - marketQuantityFilled, trade.Direction));
+            InstrumentSimulator.AddTradeLevel(new Level(level.Ticks, level.Quantity - marketQuantityFilled));
         }
         return marketQuantityFilled + userQuantityFilled;
     }

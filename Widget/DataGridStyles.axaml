@@ -1,0 +1,9 @@
+<!-- Every widget's DataGrid styles: Avalonia's Fluent DataGrid, with its rows kept out of the horizontal scrollbar's row.
+     Why: the theme lays the rows over that row too, so at the bottom of the scroll the bar hid the last row by its own height (see Spec.md "DataGrid scrollbar") -->
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+	<StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
+	<Style Selector="DataGrid /template/ DataGridRowsPresenter#PART_RowsPresenter">
+		<Setter Property="Grid.RowSpan" Value="1"/>
+	</Style>
+</Styles>

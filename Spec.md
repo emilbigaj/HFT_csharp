@@ -130,6 +130,219 @@ here; the reasoning lives here.
   `PnL:` has always done and is the same fact surfacing in the same place. Between them sits `Rlz:` (2026-11-20), the sum
   down the `Realized` column from the same pass, so the bar reads total, banked, open: `PnL:` is `Rlz:` plus `Flt:`.
   A missing quote does not turn `Rlz:` `NaN`, since a realized figure does not depend on one. The ladder header has no `Rlz:`.
+- **DataGrid scrollbar (2026-11-27).** Every widget's grid takes its styles from one file, `Widget/DataGridStyles.axaml`:
+  Avalonia's Fluent DataGrid styles plus one setter that keeps the rows out of the horizontal scrollbar's row
+  (`PART_RowsPresenter` `Grid.RowSpan` 1, was 2). Why: the theme laid the rows over that row, so the bar covered the
+  bottom 16 px of the rows; scrolled to the end, the last row sat under it. Tested off-screen on a 30-row grid
+  scrolled to the end: the last row's bottom was 16 px under the bar's top before, and is now just above it. A grid
+  with no horizontal bar loses nothing: that row is then 0 px high. A new grid widget includes this file, not the
+  Fluent one.
+
+## A trade moves the book (2026-12-02)
+
+The exchange sends a trade ahead of the book message that tells the same change. The book used to wait for that book
+message: on the NQ day 2025-11-25 a traded level changed in the same read as its trade for 20.4% of traded prices, and
+otherwise a median 11.6 µs later (90%: 35 µs). The book now takes a trade's lots off the moment the trade arrives, so a
+strategy sees the level lowered then. Worked example, exchange 12:32:58.665_514_241: a sweep of ten ask levels arrives
+at 12:32:58.666_083_449; the removals arrive at .666_104_322. The ten levels used to change at the second time, 20,873
+ns late; they now change at the first.
+
+- **A Trade** is one matching event in one packet: every price one aggressor traded at with the lots there, one level
+  per price. So a Trade has one aggressor (`Direction`: +1 a buyer took asks, -1 a seller hit bids, 0 none), one
+  exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two packets and is two
+  Trades. Layout `[ TickHeader | Direction | LevelsCount | levels ]`, packed, 37 bytes plus 8 per level. The one-price
+  64-byte Trade is gone; `TickType.Trade` keeps its value 0 and is no longer an `IsTick` record.
+- **`MarketByPrice64.OnTrade`** is the one rule, used by the server and by every client: on the side the aggressor
+  traded against, each traded price the book holds becomes its quantity less the traded lots, never below zero. A price
+  the book does not hold is left out; a trade with no aggressor moves nothing; a trade older than the book is refused,
+  as a book message is. It returns false when nothing changed.
+- **The server** (`Server.OnTrade`) applies the trade to its own book under the row's lock, throws the levels' change
+  away, and broadcasts only the trade.
+- **A client** (`Client.OnTrade`) raises the instrument's `TradeChanged`, then applies the same trade to its own book
+  with the same function and marks the book changed. No book message is sent for a trade: a client works the change out
+  itself (the user's design, 2026-12-02; an earlier draft broadcast the trade and its change, one message more per
+  trade).
+- **The book message is still the truth.** The book message of the same exchange time states the levels' totals and is
+  applied as it always was, so where a trade was bigger or smaller than what left the book the book message puts it
+  right.
+- **Tick history.** `TickHistoryWriter.WriteTrade` and `TickHistoryReader.ReadTrade` write and read the new Trade, its
+  header and levels delta-coded as a book message's are. A Trade file written in the one-price form cannot be read by
+  this code (it gives garbage records, then throws): such a file must be written again.
+- **Merge order.** `Data.TickMerge` merges the file queues by `TickMergeKey`: exchange time, and at one exchange time a
+  trade ahead of anything else. `DataSimulator.TryPeekNext` uses the same key (`TickMergeKey.FromTickHeader`), so the
+  simulator's look-ahead names the event the merge hands out next.
+- **The files a backtest opens are sorted by path.** Their order came from a hash map keyed by path, and .NET hashes a
+  string differently in every process, so the order changed from run to run; it decides which of two files' records of
+  one exchange time goes first. Found because the Trade-file backtest gave 159,236 or 159,486 lots from the same
+  binary and files, by whether the Trade file happened to be opened before the book file.
+- The simulator's side (one Trade per aggressor per recorded message, printed lots, the book message after a trade
+  states every price the trade named) is in Simulator/spec.txt "A trade moves the book".
+
+**Checked** on the full NQ Dec25 day 2025-11-25, with and without orders, order-file and Trade-file routes, and a
+pick-off stress (2,523,218 traded prices):
+
+- The server's book before each trade is what the simulator had published; after the book message that follows a trade
+  the level is what the simulator means to show; no trade or book message is lost or out of order.
+- A client's book equals the server's after every read (80,779,510 reads, 0 differ), and the book equals a
+  book-messages-only book at the end of every exchange event (35,052,031 events, 0 differ; the stress has 1, a level 62
+  prices from one book's best and 64 from the other's).
+- The strategy called right after each trade alone, before any book message: 380,089 times without orders, 325,074
+  with; every traded price is its old quantity less the traded lots and no other price changed.
+- With both halves switched off the run is the untouched code's, to the last fill.
+- All six orders the three files of a Trade-file backtest can be opened in give one result.
+
+**Accepted:**
+
+- **A level can step back up.** Bid 99621, exchange 06:25:58.483_226_907, 3 lots: the trade takes 3 (book shows 0), the
+  first book message has removed only 2 by then and states 1, the next states 0. For 15,283 ns the book shows 1 where
+  the answer is 0. 315 times that day (median 11 µs); before this change a level was behind its trade 329,479 times
+  (median 14 µs).
+- **A trade can be bigger or smaller than what leaves the book.** Of 414,450 traded prices in the recording the printed
+  lots equal the removed lots in 98.83%; in 0.38% the trade is bigger, in 0.78% more is removed. The level is off by the
+  difference from the trade until its book message.
+- **A traded price the book does not hold is not lowered** (the 64-price book: a level 64 or more prices from the best).
+- **Not tested live, not benchmarked.** The trade handlers allocate nothing (the levels' change is built on the stack).
+
+## Own orders (2026-11-30)
+
+A backtest replays the market as recorded, and on a day we traded live the recording holds our own live orders: the
+simulated strategy queues behind its live self and is filled only by what the live one left. To reconcile a backtest
+with live trading the simulator takes our own live orders out of an instrument's recorded MBO.
+`DataSimulator.OwnOrderAuditDirectoryPaths` names the live strategies' folders, or a folder above several (their GUIs'
+folders sit beside them and hold the manual orders). Left empty the feed is as recorded and nothing changes: the same
+backtest gave the same 230 fills, each at the same time, price and quantity.
+
+**Finding our orders** (`OwnOrderAudit`, `OwnOrderFilter`, at the clock's start). The tick history's PriorityId is
+minted by the converter, not the exchange's order id, so an order is found by what it did: every exchange event of
+ours in the audit trails (an ack, a cancel, a fill) carries the exchange timestamp of the MBO messages holding the
+record it caused, to the nanosecond, and side, price and quantity pick the record.
+- A new order is its Add, less what it traded on arrival. A cut at the same price is the Reduce of its id; any other
+  replace is a Cancel and an Add; a cancel is the Cancel of its id; a fill is the Reduce or Cancel of its id.
+- An order resting since before the scan is named by its Cancel's side, price and quantity. A fill whose order no
+  trail acked (a manual order from a GUI whose trail is elsewhere) is named by its removal's side, price and quantity.
+- Two prints can fill one order in one exchange event, which the recording then removes once: that removal covers both
+  fills. Two fills alike in every field are two fills within one trail, and one fill when two trails hold it.
+- The scan starts a day before the window, for the orders resting at its start; the audit is read a day earlier
+  still, because a replace is told from a new order by the order's earlier ack.
+- An event of ours with no record stops the run (`DataSimulator.NewOwnOrderFilter` throws): one of our orders would
+  stay in the feed as the market's. So does a list of folders holding no audit file of the window.
+
+**One exchange event** is every message with one exchange timestamp: one aggressor's doing. Its prints come first and
+its removals after, usually in later messages (three in four of the events holding our fills), and now and then a
+later message holds a print after the event's first removals (13 messages in 1,475,808 trade events of five products).
+
+**What the simulator is given** (`OwnOrderFilter.Apply`, on the clock thread's own copy of each message). Our Adds,
+Reduces and Cancels are gone. A print that filled our resting orders becomes an `OwnMakerTrade` carrying how many of
+its lots did: a fill's lots belong to the prints they fell in, counting the event's removals at that price and the
+prints' lots in the order they came. A print whose aggressor was our order becomes an `OwnTakerTrade`. Both kinds exist
+in memory only, never in a file; a recorded `Trade` is never read for our lots.
+
+**The rule** (user, 2026-11-30):
+1. All our orders come out.
+2. A print that filled our resting order is kept whole whenever another order rested at its price or better: that
+   demand was there without us.
+3. When our order was the best price on its side, `ExchangeSimulator.IsOwnInsideTradeKept` decides. True (the
+   default): the print still fills simulated orders, as it filled us. False: our lots of it never happened (the print
+   is cut by them, and dropped when nothing is left), which measures the fills we only got by being there.
+- "The best price" is judged against the recorded best bid and ask from just before the exchange event
+  (`InstrumentSimulator` notes them when the exchange timestamp changes), not at the moment our order is hit: by then
+  a sweep has taken the levels above it and every fill would look inside. Alone at its price but behind better-priced
+  orders is therefore not inside: the aggressor went through those first, and the print is kept.
+- With the switch off, a sweep that went on to worse prices still fills a simulated order at our price, through its
+  later prints. The switch removes only the fills where the aggressor stopped at our price: the pick-off case.
+- A second aggressor with a later exchange timestamp, arriving after the first cleared the level above us, finds us
+  the best price: the switch applies to it.
+- A print of our own aggression fills nobody and prints nothing. It only gives back what the simulator's own taking
+  masked on that side (`ReleaseMask`), as any recorded trade in that direction does.
+
+**Queue counting** (`QueueManager`). A recorded print of Q lots is followed by Q lots of fill-removals, which a queue
+skips because the print already took them. With our order gone the recording removes only Q less our lots, so the
+queue skips that many (`_traded`). When the print took more of the market queue here than that (the simulated order
+stood further back than the live one, or was smaller), those lots are still in the recording: `_tradedAhead`
+remembers them, and removals ahead of our orders (by PriorityId against the first simulated order's) are skipped for
+them, not taken off a second time. A removal behind our orders is never skipped for them.
+- Worked example, bids at 100: A 2 lots, ours 1, B 3. A seller hits 4: A 2, ours 1, B 1. Without us the feed says
+  print 4, then A -2 and B -1. A simulated lot where ours stood fills 1 and the 3 removals are skipped. A simulated
+  lot at the back: the print takes A 2 and B 2, the 3 removals are skipped and 1 lot is remembered; when B later
+  cancels the 2 the recording still shows, 1 comes off.
+- A simulated order one tick better than the live one takes the live order's lot through the print and leaves no
+  Ghost: the recording removes exactly what the simulated market queue gave up.
+
+**Measured** (16 to 27 November 2026, all 3,376,051 of our order events found). Lots of our resting orders filled by
+an aggressor's print, and of them the lots filled while we were the best price: MGC 2,496 / 91, MES 851 / 444,
+MNQ 919 / 467, MBT 400 / 141, MNK 449 / 280. The MGC ladder on 2026-11-24 (live 248 fills, +1,374 ticks x lots at the
+last mid): as recorded 230 fills, +864; our orders out and the switch on 246, +1,118; the switch off 244, +1,066.
+
+**Accepted:**
+- Prints with no aggressor (spread legs) fill nobody in the simulator, ours or not, so the live fills they gave us are
+  not reproduced: 138 of gold's 2,634 maker lots, 108 of them on the roll day 2026-11-25.
+- A print larger than the removals after it (it also traded with implied liquidity; 5.5% of gold's traded prices on
+  2026-11-24) leaves a skip that takes the next removal at that price. That is as it was, and is not about our orders.
+- The lots our own aggression took cannot be put back in the recorded book.
+- An order of ours with no exchange event in the scan (resting untouched since more than a day before the window), or
+  in no trail given, stays in the feed.
+- A fill of an order no trail acked that shares its exchange event with another removal of the same side, price and
+  quantity names the first of them.
+- A queue keeps totals, not orders: the lots `_tradedAhead` remembers are squared by the next removal ahead of our
+  orders, which may be another order's than the ones the print took. The lots ahead can then read too many, by no
+  more than that, until those orders go.
+
+## Pick-off (2026-11-28)
+
+A backtest filled our resting orders only through what that instrument's own recorded data did. Quoting MNK (5 ticks
+wide) one or two ticks inside, off NKD (2 ticks wide), we took every fill and were never hit by the fast takers who
+live trade MNK the moment NKD moves: the backtest showed a profit that live trading does not. The simulator now models
+that taker, per instrument, set up by the scenario:
+
+- `InstrumentSimulator.ExchangeQuote` is raised when an instrument's recorded best bid or ask changes, at that event's
+  exchange time. `SetPickOffFairValue(price)` tells another instrument's simulator what the taker values it at.
+- The taker then trades against any of our orders `PickOffEdgeTicks` (default 1) or more through that fair value,
+  strictly inside the recorded book (the recommended choice, taken when the user said implement without choosing,
+  2026-11-28; at a recorded price the recorded trades already say whether takers came). It fills our orders only, and the trade print carries only what
+  filled. It checks when the fair value moves, when the instrument's own book moves, and when an order of ours rests.
+- The scenario's fair value is its own choice; for MNK off NKD it is NKD's mid (their mids matched: median 0 ticks).
+- **Accepted:** the taker is instant, so our cancel never wins the race; it takes all our mispriced quantity.
+- **Measured** on one day, quoting one tick inside a wide MNK book: +1,030 ticks x lots with the taker off, -972 with it
+  on (2,653 of 3,180 lots picked off). Details in Simulator/spec.txt.
+
+## Tick history lock (2026-11-27)
+
+Backtests read the Databento tick history all day, and the daily update must append to the same files. Windows refuses
+a writer while a reader holds a file, so the update failed product by product, and a backtest that started while a
+file was being written died. Agreed with the Databento pipeline's session (`C:\Home\csharp\HFT\Databento`) and owned
+by one class both sides use, `Data.TickHistoryLock`.
+
+- **Per product folder, two empty files, held as open handles** (Windows releases them when a process dies; no
+  stale flag): `Update.lock` is the gate, `Backtests.lock` the room. Both are made on first use and never deleted.
+  `TickHistorySearch` lists only `*.zstd`, so they are invisible to it.
+- **A backtest** (`DataSimulator.ClockStarted`) works out the files it will open. The folders holding at least one of
+  them that is not ReadOnly are its locked set (a ReadOnly file is delisted and never written again). It takes them all
+  or none (`TickHistoryLock.EnterBacktest`): for each folder the gate must be open and the room opens shared. On any
+  refusal it lets go of the others, prints one line naming the folder, and retries every second, so it never waits
+  holding a folder an updater waits for. A backtest of the past locks nothing and never waits.
+- **When the clock stops** (`ClockStopped`, which `Clock.Start` raises in a `finally`, so also after a run that threw)
+  the backtest stops its file workers (`TickQueueManager.Stop`, which returns once none is reading), closes every file
+  and lets go of its folders. Before, nothing closed the files until the process exited, so a strategy left open with
+  its Workspace blocked the update for as long as it stayed open. The queues' rings stay allocated, as before.
+- **The updater**, per product: downloads with no lock; closes the gate (`TryCloseGate`); tries the room alone
+  (`TryEnterUpdate`), and while backtests still hold it keeps the gate closed and moves on to other products; once in,
+  writes renames, book, status and delists in one burst and disposes. The wait is bounded by the longest backtest that
+  started before the gate closed.
+- **The reader opens with `FileShare.Delete`**, so the update can rename a delisted file that a backtest of the past
+  is reading (it holds no lock). A folder swap still needs every reader gone; the updater retries it.
+- **The writer registers its exit action after it opens its file**: a file another process held used to throw at the
+  open with the exit action already registered, which then failed at exit on a writer with no file.
+- **Left as it is:** a backtest lists its files before it locks, so a rename by the update in those seconds makes it
+  throw at start when it opens the old name (it never runs on wrong data); with the Databento side's net-rename change
+  that only happens on a real CME maturity amendment. A backtest built before this change takes no lock; the updater's
+  retry waits it out.
+- **Tested 2026-11-27** on a scratch simulation reading a copy of one NKD contract's files (book file ReadOnly, status
+  file writable, as on `Z:`), with a fake updater on `TickHistoryLock`: gate held 20 s as the backtest started, it
+  printed its waiting line and began 1.8 s after the gate opened; while it ran the updater could not take the room
+  and the writer's open was refused; once its clock stopped, process still alive, the updater took the room and the
+  writer's open succeeded. With both files ReadOnly and the gate held 60 s, the backtest started at once and printed
+  no waiting line. The protocol itself was proved earlier on the share with killed processes (a killed updater freed
+  the waiting backtest in 0.4 s, a killed backtest freed the updater in 0.3 s).
 
 ## The era rule (algo tick consistency)
 
@@ -1262,7 +1475,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   copying nothing, and returns false rather than spin when the row is mid-write (the caller asks again next refresh).
 - **A strategy's own book** is a plain `MarketByPrice64` field of each `Instrument` (`Instrument.MarketByPrice`). Its Client
   fills it on the feed thread: the server's book as the snapshot when the instrument's data socket opens, then every
-  delta, update and snapshot from the feed. Only that thread reads it (the algo's quotes, `Position.TryGetQuote`, the
+  delta, update, snapshot and trade from the feed (a trade takes its lots off, see "A trade moves the book"). Only that thread reads it (the algo's quotes, `Position.TryGetQuote`, the
   queue estimate, and the strategy's own P&L), so it takes no sequence bumps. In a process with no feed (the server, a
   GUI) the field stays empty and nothing reads it.
 - **Which book a quote comes from** is the context's to decide (`Context.TryGetQuote`, which `Position.Profit` marks to):
@@ -2107,6 +2320,16 @@ the box's `x86-64-v4` build stops with an illegal instruction on most desk PCs),
   `FreeConsole`, which closes the window under Windows Terminal and the classic console alike, where hiding it does not)
   after the config checks, appending its output to `Mirror.log` beside the executable. It is then stopped from Task
   Manager.
+- **Every line a Mirror writes starts with the time (2026-11-25):** `MirrorConsole.WriteLine` puts `Clock.Now` before
+  the message, UTC, in the form every record uses, for example
+  `2026-11-25 09:34:43.752_265_200 TcpLinkConnector: 127.0.0.1:1 unreachable (...); retrying every second`. All 20 of
+  the Mirror's own lines go through it (Local, Remote and relay ends, the link and the folder sync), on the console and
+  in `Mirror.log` alike, so a disconnect or a refusal can be placed beside the server's audit and the desk's own
+  records. `Program` sets `Clock.Mode` to Realtime as its first statement, since the opening lines carry the time too.
+  A message of several lines (the config, an exception with its stack) has the time on its first line only. Lines that
+  shared code prints inside the Mirror's process are unchanged: `Starting background thread: ...`, a context opening,
+  the exit actions. Tested 2026-11-25 on a scratch build run as a Remote dialling a port nothing listens on, with the
+  console visible and with it left: the opening lines and the `unreachable` line carry the time, in `Mirror.log` too.
 - The templates carry the box's address and the server name, so a release changes them in one place. In JSON a backslash
   is doubled (`"C:\\Desk\\Data"`).
 
@@ -2526,13 +2749,16 @@ position to Logging (`FileType.Markout`), one JSON line per record. The date is 
 called, as every dated file's is. A simulation wipes the folder at start with the strategy's other folders (`Strategy.InitDirectories`, which
 now looks into subfolders).
 
-**The GUI.** `MarkoutsWidget` reads every symbol's `.markout` files and shows one instrument at a time: the Instrument
-box always has a selection and offers no "All", because ticks of different instruments do not add up. For that
-instrument it totals by group and markout duration.
-Each row shows fills, quantity, Ticks (the quantity-weighted average markout, per contract), USD (the total), T-test and
-Samples. Mean and StdDev are quantity-weighted too and hidden by default: Mean is Ticks, and StdDev is
+**The GUI.** `MarkoutsWidget` reads every symbol's `.markout` files and shows one instrument at a time, or every
+instrument of one root together (see "A root in the Instrument box" below): the Instrument box always has a selection
+and offers no "All", because ticks of different products do not add up. For that selection it totals by group and
+markout duration.
+Each row shows fills, quantity, Ticks (the quantity-weighted average markout, per contract), USD (the same average in
+dollars, see "USD per contract" below), T-test, Samples and R2 (see "R2" below). Ticks Total and USD Total, the sums the
+two are averaged from, are hidden by default. Mean and StdDev are quantity-weighted too and hidden by default: Mean is Ticks, and StdDev is
 `sqrt(n / (n - 1) * sum(q (x - Ticks)²) / sum(q))` over the n fills, the sample standard deviation when every fill is
-one lot. Groups are All, Day, TimeOfDay (hour of day across all days), Side, FillType and Tag, in UTC from the
+one lot. Groups are All, Day, TimeOfDay (hour of day across all days), Side, FillType, Tag and Fill (every fill on
+its own, see below), in UTC from the
 fill's exchange time; the Duration box narrows to one markout duration, and it and the Duration column write a
 duration short (-20µs, 0, 100ms, 1s, 5m). Tick size and USD multiplier come from the
 instrument the context lists now. New lines add to the rows in place; only a change of selection totals again from the
@@ -2571,9 +2797,10 @@ and falling at the later durations against FairValueAtFill means the fair value 
 means we were quoting through our own fair value, a stale quote.
 
 **The table's order (2026-11-23).** Grouped by Day the table has the newest day at the top, each day's markout
-durations shortest first; a day that arrives while the widget is open goes to the top. Every other grouping stays in
-order (00:00 first, Buy before Sell). It is a sort on the grid, set when the grouping becomes Day and cleared when it
-becomes anything else (`OnGroupingSelectionChanged`: Group descending, then Duration ascending), so the two headers
+durations shortest first; a day that arrives while the widget is open goes to the top. Grouped by Fill it is the same
+with fills for days. Every other grouping stays in
+order (00:00 first, Buy before Sell). It is a sort on the grid, set when the grouping becomes Day or Fill and cleared
+when it becomes anything else (`OnGroupingSelectionChanged`: Group descending, then Duration ascending), so the two headers
 show their arrows and a click on any header sorts by that column instead, until the grouping changes. The rows behind
 the grid keep the oldest day first, which is the order the histogram draws: time runs left to right there. The sort is
 not saved with the workspace; a widget reopens in its grouping's default order. Rows that tie in the sort keep the
@@ -2583,7 +2810,58 @@ row it ties with, so under a sort by Group alone a day's durations came out as 1
 Whenever a batch of lines makes a new row the widget now has the grid sort afresh, which is a stable sort over the
 rows in their own order.
 
-**Saved with the workspace** (`MarkoutsWidgetState`): the columns' layout, the view, the grouping, the instrument, the
+**Every fill on its own (2026-11-25).** Group by Fill gives one row per fill and markout duration, so each row is that
+fill's own markout: Fills is 1, Quantity its quantity, Ticks and USD its own, T-test empty (one sample). The Group
+column names the fill: exchange time, side, price and fill type, for example
+`2025-11-26 23:54:20.783_570_909 Buy 25332 Maker`. The time comes first so the rows sort in time order. The name
+carries no fill id (the user's choice, 2026-11-25), so fills of one instant, side, price and type share a row: Fills
+counts them, Quantity is their total, and Ticks and USD are what each has per contract, as they share a price and a
+quote. A sweep that fills several orders in one exchange event does this: in the test 79 of 1,048 fills shared a row
+with another, 1,006 rows for 1,048 fills at one duration. The table opens newest fill first,
+like Day. To read one row per fill pick one duration in the Duration box; a click on USD then puts the worst fill at
+the top. A fill with no quote at a duration still has its row there, with Fills 0. The histogram draws a bar per fill,
+oldest on the left, and reads the hovered fill out in its header. A fill that is not in the strategy's fill file has
+no row; it is in the "fills unmatched" count.
+
+**How the rows reach the grid (2026-11-25).** The rows are a plain list in their own order. A batch of lines adds its
+new rows, sorts the list and has the grid sort afresh, once; the grid is not told of each row. Telling it row by row
+cost about 65 µs a row: 87,466 rows (9,869 fills at nine durations) took 5.7 s to show and now take 0.7 s; 9,869 rows
+took 1.1 s and now take under 0.1 s. A hidden histogram draws nothing: Avalonia calls a hidden control's `Render`
+once it has been shown and its rows change, and with thousands of groups that took about 0.25 s per batch of lines,
+on the UI thread. What is left grows with the rows on show: each batch of lines that makes a row has the grid sort
+them all again, about 0.2 to 0.3 s at 87,000 rows; and the histogram, while it is the view on show, takes about 0.25 s
+to redraw at 10,000 fills (it measures every group's name to see which fit). Both were timed on a machine busy with
+other simulations. Tested 2026-11-25 off-screen on the real widget against a scratch simulation, 14 checks: every
+row has the figures of the fills it names, worked out from the two files; the rows add up to the All group at each
+duration; newest fill first, and again after a click elsewhere and a change of grouping; two fills of one instant,
+side, price and type share a row; a fill arriving live goes to the top and leaves a scrolled table where it was; the
+grouping is saved and restored. The
+2026-11-23 harness for the other groupings prints the same lines on the old and the new code.
+
+**A root in the Instrument box (2026-11-25).** The Instrument box offers each root beside its contracts, in order:
+`NQ`, then `NQ Dec25` and `NQ Mar26`. A root selects every instrument whose `Instrument.Root` equals it and the rows
+total their fills together; a contract selects itself, as before. It is one condition in `AddToGroups` (the
+instrument's short symbol or its root equals the choice) and the root joining the box's choices in `AddMarkouts`; no
+new box and no new state. Each fill is still converted with its own instrument's tick size and USD multiplier, so USD
+is exact for any mix. Ticks is the quantity-weighted average of each fill's markout in its own instrument's ticks: the
+outrights of one root share a tick, so it reads as before; a spread on the root is included too (its root is the
+same) and may tick finer, and then Ticks mixes two tick sizes and USD is the figure to read. A bucket of time counts
+once in Samples even when two contracts filled in it, since they share one price move. Worked example from the test,
+at -20 µs: NQ Dec25 920 fills, quantity 1,020, 1.174 ticks, USD Total 5,985.00; NQ Mar26 195 fills, quantity 244, 4.477
+ticks, USD Total 5,462.50; root NQ 1,115 fills, quantity 1,264, 1.811 ticks, USD Total 11,447.50 (the USD column, per
+contract since 2026-11-30, reads 5.868, 22.387 and 9.057). At 15 m the two have 3 and 24
+samples and the root 26. Three things follow. A new widget starts on the root of the first symbol whose markouts
+arrive (before: on that contract); with one contract per root the rows are the same. A root shows the contracts the
+context lists now: an expired contract's markouts are still left out (see the limits below), so a root does not yet
+reach back across a roll. Grouped by Fill under a root, a row does not say which contract the fill was in. Tested
+2026-11-25 off-screen on the real widget against a scratch one-day simulation that trades NQ Dec25 and NQ Mar26 beside
+four other roots, 20 checks: the root's rows equal the two contracts' figures worked out from their files, under every
+grouping (9,494 rows by Fill); each contract alone shows its own; another root's fills stay out; a live fill of one
+contract stays out of the other, is in the root, and adds to the root's rows in place; a root and a contract are each
+saved and restored. The 14 checks of "Every fill on its own" pass on the same code.
+
+**Saved with the workspace** (`MarkoutsWidgetState`): the columns' layout, the view, the grouping, the instrument or
+root (both in `ShortSymbol`, which keeps its name so that a workspace saved before roots opens on its contract), the
 duration, the value, what it is measured against and the histogram's unit; a state saved before the last two existed
 opens as Mid against FillPrice. A workspace restores a widget before any `.markout` line has been read, so the saved
 instrument and duration are put into their boxes at once and selected; the rows are empty until that instrument's
@@ -2615,13 +2893,89 @@ standard errors or a block bootstrap, which use the fills a little more efficien
 
 **The histogram.** The same rows as bars (`MarkoutHistogram`), one per row and grouped as the rows are: up from the
 zero line when the market moved in the fill's favour, green, and down when against, red. The y axis has gridlines at
-round values labelled in the chosen unit, Ticks (the row's Ticks) or USD (the row's total, in thousands or millions
-from 10,000). There is one unit at a time, so one axis; a click on the axis switches it, and the header says which is
+round values labelled in the chosen unit, Ticks (the row's Ticks) or USD (the row's USD), in thousands or millions
+from 10,000. There is one unit at a time, so one axis; a click on the axis switches it, and the header says which is
 on and how to switch. Each group is named under its bars, with a name dropped where it would run into the one before;
 each bar's markout duration is written under it when every one fits its slot, and otherwise the durations are listed
 once in the header, shortest first as the bars are. The bar under the pointer is read out in full in the header: group,
 duration, ticks, USD and fills. A bar is at most 24 px wide with air around it and at least 1 px tall. The unit is
 saved with the workspace.
+
+**Zoom (2026-11-27).** Ctrl+wheel narrows the y axis about the zero line, 1.25 times per notch, so one or two spikes
+no longer flatten every other bar: the small bars grow, the tall ones are cut at the plot's edge, and the gridlines
+and their labels are worked out again for the narrowed range. Ctrl+wheel down widens it back, never past every bar
+fitting; a wheel without Ctrl does nothing. The header says "ctrl+wheel to zoom", or "zoomed ×9.3" while zoomed. The
+zoom is relative (the range divided by it), so it holds across new fills, a change of unit or of selection; it is not
+saved with the workspace. Tested off-screen on 120 bars of -8 to +12 ticks with one of +580 and one of -690: the axis
+went from -800 to 600 (step 200) to -80 to 80 (step 20) after ten notches, a plain wheel changed nothing, and fifteen
+notches down came back to -800 to 600.
+
+**USD per contract, and the two totals (2026-11-30).** The USD column was the row's total and is now its average per
+contract, worked out exactly as Ticks is: the fills' markouts times their quantities, added up and divided by the
+quantity, so a three-lot fill counts three times. It is Ticks in dollars. A row of 1,005 fills and 1,021 contracts
+that totals -1,145.00 USD at 1 USD a tick reads -1.121 in Ticks and -1.121 in USD; divided by the fills it would read
+-1.139 and disagree with Ticks. Both columns show three decimals. The sums the two are averaged from are columns of
+their own, Ticks Total and USD Total (two decimals), hidden until ticked in the grid's menu: `WidgetMarkoutGroup` keeps
+the two sums and `GetQuantityWeightedAverage` makes both averages from them. Four things follow. The histogram's USD
+bars and its readout are the same average, so for one contract they have the shape of the tick bars with a dollar
+axis; the totals are in the table only. A row with no counted fill shows NaN in USD as it does in Ticks (before:
+0.00), and 0.00 in the two totals. A click on USD sorts by the average and one on USD Total by the sum. A workspace
+saved before this keeps its columns where they were, since a layout is matched by header: the two new columns stay
+hidden and, once ticked, sit at the right end; in a new widget they sit after USD. Tested off-screen on the real
+widget's grid: the row above reads -1.121, -1.121, -1,145.00 and -1,145.00; two NQ lots at +2 ticks read 2.000, 10.000,
+4.00 and 20.00; each of the three columns sorts by its own figure; a ten-column layout saved before loads with its
+order kept and the two new columns hidden.
+
+**R2: which markout predicts the trade's profit (2026-11-30).** There is a row per markout duration, and the question
+is which of them says what the trade went on to make. The R2 column answers it: how much of the fills' realized profit
+per side the row's markouts explain, from 0 (nothing) to 1 (all of it). Read it down the durations of one group; the
+highest is the markout to watch.
+
+*Each fill's realized profit per side.* Nothing records it, so the widget works it out from the symbol's `.fill` file
+(`MarkoutFill`). The symbol's fills, in exchange order (exchange time, then fill id), are closed first in, first out:
+each contract is closed by the oldest opposite contract still open. A pair's profit is the exit price less the entry
+price, in the entry's direction, and it is shared half to each of its two fills: that is profit per side, a side being
+one contract of one fill as in the Positions widget's ProfitPerSide. A fill's figure is the average over its closed
+contracts. Contracts still open have made nothing yet, so a fill counts by its closed contracts only and a fill with
+none is left out. Worked example: buy 1 at 100.0, buy 2 at 99.9, sell 2 at 100.1, sell 3 at 100.4, buy 1 at 100.3.
+The sell of 2 closes the 100.0 contract (+0.1) and one 99.9 contract (+0.2); the sell of 3 closes the other 99.9
+contract (+0.5) and is short 2; the buy of 1 closes one of those (+0.1) and one stays open. Per side and contract the
+five fills made 0.05, 0.175, 0.075, 0.15 and 0.05, and times their closed contracts (1, 2, 2, 2, 1) that adds up to
+the 0.9 realized.
+
+*The figure.* R2 is the squared correlation between a fill's markout as the row measures it (the chosen value against
+the chosen reference) and its realized profit per side, both in price, each fill weighted by its closed contracts
+(`WidgetMarkoutGroup.RSquared`). In price rather than ticks, so the contracts of a root mix exactly. It is NaN under
+three fills, and when the markouts or the profits do not vary (a variance under 1e-12 of the sum of squares is
+rounding), so a row of Group by Fill shows NaN.
+
+*Why a row keeps its fills.* A fill's profit is not known when its markouts arrive, because its trade is still open,
+and it changes as later fills close it. So a row keeps each counted fill with its markout (`MarkoutObservation`) and
+works R2 out when the grid reads it, instead of adding to sums as the other columns do. The walk starts again from the
+symbol's first fill on every batch of fills, because the history is read newest first and a fill can arrive before an
+older one; a line read twice is one fill. Measured: a new fill costs 0.24 ms at 1,000 fills of the symbol, 2.2 ms at
+10,000 and 12 ms at 100,000, and one row's R2 over 100,000 fills 0.5 ms.
+
+*What it showed* on the gold strategy's own files (MGC Feb27, 1,019 fills, 2026-11-30): -20 µs 0.007, 0 0.006, 100 ms
+0.023, 1 s 0.025, 10 s 0.019, 1 m 0.024, 5 m 0.040, 10 m 0.051, 15 m 0.057. Two things to know when reading it. A
+longer markout explains more because it covers more of the time the trade is held, here a median of 269 s: the markout
+at about the holding time is nearly the trade itself. And it is low everywhere, because one fill's markout is one of
+the trade's two sides and the price moves in between. A study on the same contract, not in the widget, split the fills
+by what they did: for the fill that opens a trade the 10 and 15 minute markouts explain about 20%, for the fill that
+closes it the 100 ms and 1 s ones explain about 5% and the long ones nothing. The widget pools both; a strategy that
+tags its fills Entry and Exit reads them apart under Group by Tag.
+
+*Why first in, first out.* The position row realizes by average cost, which names no entry fill. Three rules were
+tried on the gold files (first in first out, last in first out, average cost with every open contract giving up the
+same share) and gave the same picture: at 15 minutes 0.059, 0.039 and 0.060 with both contracts together. First in,
+first out is the least code and puts every contract in exactly one pair. Its total equals the position row's
+RealizedProfit whenever the position is flat.
+
+Tested 2026-11-30: the worked example; `MarkoutFill` and `WidgetMarkoutGroup` on a snapshot of the gold strategy's
+files against an independent working, 27 figures (two contracts and both together, nine durations) equal to three
+decimals; and the real widget off-screen on a held scratch one-day NQ simulation (635 fills), where every row under
+every grouping agrees with the files, and so do a fill arriving live, an older fill arriving late and a fill read
+twice.
 
 **Accepted residuals.**
 
@@ -2651,6 +3005,11 @@ saved with the workspace.
 - The strategy's `.fill` file loses fills in a fast backtest (see "Logging's file writes"), and the table now depends
   on it: those fills are counted as unmatched and left out. Live it is complete. Changing Logging so that it is
   complete in a backtest too is open (2026-11-23).
+- R2 takes the symbol's `.fill` file as the whole story. It assumes the position was flat before the file's first
+  fill, and in a fast backtest, where the file loses fills (above), it pairs the wrong fills, so R2 is not to be read
+  there. Live the file is complete.
+- R2 leaves out the contracts no opposite fill has closed yet, pools the fills that open a trade with the fills that
+  close it, and does not show the sign of the relation (positive at every duration on the gold files).
 - `FillsWidget` still finds a fill's symbol through its `InstrumentId`, which has the weekend problem the markouts no
   longer have; the fill line carries the symbol.
 

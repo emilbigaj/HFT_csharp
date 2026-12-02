@@ -522,8 +522,8 @@ public abstract class Client
             case (byte)TickType.Trade:
             {
                 ref readonly Trade trade = ref MemoryMarshal.AsRef<Trade>(bytes);
-                OnTrade(instrumentId, in trade);
-                    break;
+                OnTrade(instrumentId, in trade, bytes);
+                break;
             }
             case (byte)TickType.Settlement:
             {
@@ -545,12 +545,26 @@ public abstract class Client
         }
     }
 
-    private void OnTrade(int instrumentId, in Trade trade)
+    // A trade takes its lots off this process's own book exactly as the server took them off its book (see Spec.md "A trade moves the book").
+    private void OnTrade(int instrumentId, in Trade trade, ReadOnlySpan<byte> bytes)
     {
         NicTimestamp = trade.TickHeader.NicTimestamp;
         ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp;
-        Context.GetInstrument(instrumentId).OnTrade(in trade);
 
+        Instrument instrument = Context.GetInstrument(instrumentId);
+        instrument.OnTrade(in trade, bytes);
+
+        // Why no sequence bumps: this is the process's own book, read and written on this thread only
+        ref MarketByPrice64 mbp64 = ref instrument.MarketByPrice;
+        Span<byte> deltaSpan = stackalloc byte[trade.SizeOfDelta()];
+
+        bool isDeltas = mbp64.OnTrade(in trade, bytes, deltaSpan);
+        if (!isDeltas)
+            return;
+
+        ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
+        instrument.ApplyMarketByPriceDelta(in delta, deltaSpan.Slice(0, delta.SizeOf()));
+        _dirtyBooks.Set(instrumentId);
     }
 
     private void OnMarketByPrice(int instrumentId, ReadOnlySpan<byte> rsrc)

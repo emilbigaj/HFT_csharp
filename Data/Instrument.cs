@@ -221,7 +221,7 @@ public struct LeggedHeader
 
 public delegate void MarketByPriceDeltaEvent(in MarketByPrice delta, ReadOnlySpan<byte> bytes);
 
-public delegate void TradeEvent(in Trade trade);
+public delegate void TradeEvent(in Trade trade, ReadOnlySpan<byte> bytes);
 public delegate void SettlementEvent(in Settlement settlement);
 public delegate void TradingStatusUpdateEvent(in TradingStatusUpdate tradingStatusUpdate);
 
@@ -287,9 +287,9 @@ public abstract class Instrument
 
     public event TradeEvent? TradeChanged;
 
-    public void OnTrade(in Trade trade)
+    public void OnTrade(in Trade trade, ReadOnlySpan<byte> bytes)
     {
-        TradeChanged?.Invoke(in trade);
+        TradeChanged?.Invoke(in trade, bytes);
     }
 
     public event SettlementEvent? SettlementChanged;

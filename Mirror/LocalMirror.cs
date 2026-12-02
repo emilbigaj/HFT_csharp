@@ -308,7 +308,7 @@ public sealed class LocalMirror
         {
             ConnectRefusal connectRefusal = exception is ConnectRefusedException connectRefusedException ? connectRefusedException.ConnectRefusal : ConnectRefusal.ServerError;
             _failedStartByClientName[clientName] = (Timestamp.StopwatchNow, connectRefusal);
-            Console.WriteLine($"LocalMirror: {clientName} refused ({exception.Message})");
+            MirrorConsole.WriteLine($"LocalMirror: {clientName} refused ({exception.Message})");
             SendAllocatedClientId(mirrorSession, clientName, guiProcessId, (int)connectRefusal);
             return;
         }

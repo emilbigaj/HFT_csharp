@@ -772,9 +772,20 @@ public class Server : IDisposable
             Fill?.Invoke(in fill);
     }
 
-    public void OnTrade(in Trade trade)
+    // The exchange sends a trade ahead of the book message that tells the same change: the book takes the trade's lots at once.
+    // Only the trade is broadcast: a client takes the same lots off its own book the same way (see Spec.md "A trade moves the book").
+    public void OnTrade(in Trade trade, ReadOnlySpan<byte> src)
     {
-        WriteToInstrumentData(in trade);
+        int instrumentId = trade.TickHeader.InstrumentId;
+
+        ref SharedArrayEntry<MarketByPrice64> entry = ref _serverContext.GetMarketByPrice64(instrumentId);
+        Span<byte> deltaSpan = stackalloc byte[trade.SizeOfDelta()];   // the levels' change, not broadcast: a client works it out from the trade
+
+        entry.AcquireLock();
+        entry.GetRef().OnTrade(in trade, src, deltaSpan);
+        entry.ReleaseLock();
+
+        _instrumentData[instrumentId]?.Write(src);
     }
 
     // Opens (once) the per-instrument broadcast ring this server writes market data to.

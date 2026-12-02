@@ -15,7 +15,7 @@
     </UserControl.Resources>
 
     <UserControl.Styles>
-        <StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
+        <StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
         <!-- Shade Row based on Side using correct Selector syntax -->
         <Style Selector="DataGridRow">
             <Setter Property="Background" Value="{Binding Side, Converter={StaticResource SideToBrushConverter}}"/>

@@ -30,10 +30,14 @@ public class DataSimulator
     }
     public LockedHashMap<string, int> Subscriptions { get; } = new LockedHashMap<string, int>();
     public int Capacity { get; set; } = 1024 * 1024;
+    public System.Collections.Generic.List<string> OwnOrderAuditDirectoryPaths { get; } = new();   // live strategies' folders, or folders above several: the orders in their audit trails are ours and come out of the MBO (see Spec.md "Own orders"); empty = the feed as recorded
 
     private readonly TickMerge _tickMerge = new();
     private readonly TickQueueManager _tickQueueManager = new TickQueueManager();
     private System.Collections.Generic.List<TickHistoryTickQueue>[] _tickQueuesByInstrumentId = [];   // each instrument's file queues, for TryPeekNext; sized at ClockStarted
+    private OwnOrderFilter?[] _ownOrderFiltersByInstrumentId = [];   // what takes our own live orders out of each instrument's MBO; null = the feed as recorded; sized with the queues
+    private readonly System.Collections.Generic.List<TickHistoryReader> _tickHistoryReaders = new();   // every file this run opened: closed when the clock stops
+    private TickHistoryLock? _tickHistoryLock;   // the folders this run reads a still-written file of; null before ClockStarted
     private readonly byte[] _eventBuffer;   // the event being processed, copied out of its file queue: sized for the largest frame a file queue holds
 
     public string Name { get; }
@@ -51,6 +55,7 @@ public class DataSimulator
     private void SubscribeClock()
     {
         Clock.Started += ClockStarted;
+        Clock.Stopped += ClockStopped;
     }
 
     private void ClockStarted(Timestamp timestamp)
@@ -74,31 +79,83 @@ public class DataSimulator
             if (match.Value.TickType == TickType.MarketByOrder)
                 marketByOrderSymbols.Add(match.Value.Symbology.Symbol);
 
+        System.Collections.Generic.List<TickHistory> openedHistories = new System.Collections.Generic.List<TickHistory>();
+        System.Collections.Generic.HashSet<string> writableDirectoryPaths = new System.Collections.Generic.HashSet<string>();
         foreach (System.Collections.Generic.KeyValuePair<string, TickHistory> match in matched)
         {
             TickHistory history = match.Value;
             if ((history.TickType == TickType.MarketByPrice || history.TickType == TickType.Trade) && marketByOrderSymbols.Contains(history.Symbology.Symbol))
                 continue;
+            openedHistories.Add(history);
+            if (!history.IsDelisted)
+                writableDirectoryPaths.Add(history.DirectoryPath);
+        }
 
+        // Why sorted: the hash map's order differs from process to process, and the order the files are opened in decides which of two files' records of one exchange time goes first (see spec.txt)
+        openedHistories.Sort((left, right) => string.CompareOrdinal(left.FilePath, right.FilePath));
+
+        // Wait while a folder with a file that may still be written is being updated, then hold it until the clock stops (see Spec.md "Tick history lock")
+        _tickHistoryLock = TickHistoryLock.EnterBacktest(writableDirectoryPaths);
+
+        foreach (TickHistory history in openedHistories)
+        {
             if (Subscriptions.TryGetValue(history.Symbology.Symbol, out int instrumentId))
             {
                 int capacity = history.TickType == TickType.MarketByOrder ? 64 * Capacity : Capacity;   // MBO midnight snapshots are MBs
                 TickHistoryReader reader = new TickHistoryReader(history, begin: Clock.Begin, Clock.End);
+                _tickHistoryReaders.Add(reader);
                 TickHistoryTickQueue tickQueue = new TickHistoryTickQueue(reader, instrumentId, capacity);
                 _tickQueueManager.Add(tickQueue);
                 if (instrumentId >= _tickQueuesByInstrumentId.Length)
+                {
                     Array.Resize(ref _tickQueuesByInstrumentId, instrumentId + 1);
+                    Array.Resize(ref _ownOrderFiltersByInstrumentId, instrumentId + 1);
+                }
                 (_tickQueuesByInstrumentId[instrumentId] ??= new System.Collections.Generic.List<TickHistoryTickQueue>(4)).Add(tickQueue);
+                if (history.TickType == TickType.MarketByOrder && OwnOrderAuditDirectoryPaths.Count > 0)
+                    _ownOrderFiltersByInstrumentId[instrumentId] = NewOwnOrderFilter(history, instrumentId, capacity);
                 _tickMerge.Add(tickQueue); // blocks until the file's first event is in its ring
             }
         }
     }
 
-    // The instrument's next recorded event: the earliest front among its file queues (its book and its trading status); false once all are
+    /// This MBO file's filter: our own orders' exchange events over the window and the day before it (the orders resting at its
+    /// start), each matched to the record it caused; prints what was found. Throws if an event of ours has no record: one of our
+    /// orders would stay in the feed as the market's.
+    private OwnOrderFilter NewOwnOrderFilter(TickHistory history, int instrumentId, int messageCapacity)
+    {
+        // Step 1: our events, and the records they caused
+        Timestamp scanBegin = Clock.Begin.AddDays(-1);
+        string symbol = history.Symbology.Symbol;
+        double tickSize = _exchangeSimulator.GetInstrument(instrumentId).InstrumentDetails.TickSize;
+        System.Collections.Generic.List<OwnOrderEvent> ownOrderEvents = OwnOrderAudit.ReadOwnOrderEvents(OwnOrderAuditDirectoryPaths, symbol, tickSize, scanBegin, Clock.End);
+        OwnOrderFilter ownOrderFilter = OwnOrderFilter.FromTickHistory(history, scanBegin, Clock.End, ownOrderEvents, messageCapacity);
+
+        // Step 2: every one of them placed, or no run
+        if (ownOrderFilter.Unmatched.Count > 0)
+            throw new InvalidOperationException($"DataSimulator.NewOwnOrderFilter: {ownOrderFilter.Unmatched.Count:N0} of {ownOrderFilter.OwnEventCount:N0} own order events of {symbol} have no record in {history.FilePath}, the first: {ownOrderFilter.Unmatched[0]}; give OwnOrderAuditDirectoryPaths every folder holding this instrument's orders (a GUI's manual orders are in its own trail) and check the recording covers the window and the day before it");
+        Console.WriteLine($"DataSimulator: {symbol}: {ownOrderFilter.OwnEventCount:N0} own order events matched, {ownOrderFilter.OwnPriorityIdCount:N0} own orders taken out of the MBO; our resting orders filled {ownOrderFilter.OwnMakerQuantity:N0} lots ({ownOrderFilter.OwnMakerQuantityWithoutPrint:N0} by prints with no aggressor), our own aggression {ownOrderFilter.OwnTakerQuantity:N0} lots");
+        return ownOrderFilter;
+    }
+
+    /// The run is over: closes every file it read and lets go of its folders, so the update can write them while this process stays open.
+    private void ClockStopped(Timestamp timestamp)
+    {
+        // Step 1: no worker is reading a file once this returns
+        _tickQueueManager.Stop();
+
+        // Step 2: the files, then the folders; the queues' rings stay, as before, for anything that still peeks
+        foreach (TickHistoryReader tickHistoryReader in _tickHistoryReaders)
+            tickHistoryReader.Dispose();
+        _tickHistoryLock?.Dispose();
+    }
+
+    // The instrument's next recorded event: the front the merge hands out first among its file queues (its book, its trades, its trading status); false once all are
     // at end of stream, or for an instrument with no files. Waits, as the merge does, for a file whose worker has not unpacked that far yet.
     public bool TryPeekNext(int instrumentId, out TickHeader tickHeader)
     {
         tickHeader = default;
+        TickMergeKey tickMergeKey = default;
         bool isFound = false;
         if (instrumentId >= _tickQueuesByInstrumentId.Length || _tickQueuesByInstrumentId[instrumentId] == null)
             return false;
@@ -107,9 +164,11 @@ public class DataSimulator
             if (!tickQueue.TryPeek(out ReadOnlySpan<byte> src))
                 continue;
             ref readonly TickHeader front = ref MemoryMarshal.AsRef<TickHeader>(src);
-            if (!isFound || front.ExchangeTimestamp < tickHeader.ExchangeTimestamp)
+            TickMergeKey frontTickMergeKey = TickMergeKey.FromTickHeader(in front);
+            if (!isFound || frontTickMergeKey.CompareTo(tickMergeKey) < 0)
             {
                 tickHeader = front;
+                tickMergeKey = frontTickMergeKey;
                 isFound = true;
             }
         }
@@ -169,6 +228,11 @@ public class DataSimulator
                     Tick tick = MemoryMarshal.AsRef<Tick>(src);
                     _exchangeSimulator.OnTick(ref tick);
                 }
+                else if (tickHeader.TickType == TickType.Trade)
+                {
+                    ref readonly Trade trade = ref MemoryMarshal.AsRef<Trade>(src);
+                    _exchangeSimulator.OnTrade(in trade, src);
+                }
                 else if (tickHeader.TickType == TickType.MarketByPriceUpdate || tickHeader.TickType == TickType.MarketByPriceSnapshot)
                 {
                     ref readonly MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(src);
@@ -176,6 +240,9 @@ public class DataSimulator
                 }
                 else if (tickHeader.TickType == TickType.MarketByOrderUpdate || tickHeader.TickType == TickType.MarketByOrderSnapshot)
                 {
+                    // Why here: src is this thread's own copy of the message, so our own orders come out before anything reads it (see Spec.md "Own orders")
+                    if (_ownOrderFiltersByInstrumentId[tickHeader.InstrumentId] is OwnOrderFilter ownOrderFilter)
+                        src = src.Slice(0, ownOrderFilter.Apply(src));
                     ref readonly MarketByOrder mbo = ref MemoryMarshal.AsRef<MarketByOrder>(src);
                     _exchangeSimulator.OnMarketByOrder(in mbo, src);
                 }
