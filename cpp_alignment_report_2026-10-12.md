@@ -1745,6 +1745,11 @@ listed.
   C++ server posts at stop (P24) now reach the files: until this they were lost at every restart, with nothing wrong on
   the C++ side. Do not give the trading server an ungated read: nothing a dead strategy left unread may be processed.
   P50 and P51, in the same change, are the parts in shared socket code.
+- **C37. 2026-12-02, Telegram's config is one file per server** (C# only, nothing to port): the C# Logging server reads
+  `<server>/Telegram/Alert.telegramconfig` (whole-file JSON, `{ "ApiToken", "ChatId" }`) and sends every alert of that
+  server there, the C++ server's among them (its `<server>.alert` link is unchanged). `S:\Telegram.json` is no longer
+  read. Deploy: create the file in the server's folder on the CME box before starting the new Logging: a Realtime Logging
+  throws at startup without it (done 2026-12-02 for `CME_NewRelease` and `CME_Production`).
 
 ---
 

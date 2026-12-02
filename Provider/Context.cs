@@ -186,6 +186,12 @@ public abstract class Context
         return Path.Combine(directoryPath, "CoreGroups", coreGroupName + ".coregroup");
     }
 
+    // One file per destination, named for its channel: the server's "Alert" is the only one read today (see Spec.md).
+    public static FileSystemPath GetTelegramFilePath(FileSystemPath directoryPath, string channelName)
+    {
+        return Path.Combine(directoryPath, "Telegram", channelName + ".telegramconfig");
+    }
+
     public static FileSystemPath GetExchangeRateFilePath(FileSystemPath directoryPath, Currency currency)
     {
         return Path.Combine(directoryPath, "ExchangeRates", currency.ToString() + ".exchangerate");

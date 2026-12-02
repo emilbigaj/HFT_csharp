@@ -4,6 +4,30 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-02 — Telegram: each server has its own alert chat, read from its Telegram folder
+
+- `Tools/Telegram.cs` — `TelegramConfig` is `{ ApiToken, ChatId }`, one destination. `new Telegram(configFilePath)`
+  reads it; the static load of `S:\Telegram.json`, `Telegram.AlertChatId` and `Telegram.NotificationChatId` are gone.
+  An empty `ApiToken` or `ChatId` throws, naming the file.
+- `Provider/Context.cs` — new `GetTelegramFilePath(directoryPath, channelName)`:
+  `<directoryPath>/Telegram/<channelName>.telegramconfig`.
+- `Logging/LoggingServer.cs` — `Alerts` is built from the server's `Telegram/Alert.telegramconfig`. Without the file a
+  Realtime Logging throws at startup; a Simulation one runs with `Alerts` null (one log line at startup; alerts still
+  go to their `.alert` files).
+- `Tools/Telegram.example.json` is deleted; no template is kept in the repo.
+- Why: every server, Realtime or Simulation, sent to one chat. Now each server names its own, and a simulation sends
+  nothing unless given a file. The user's design; a strategy's own file and a Notification channel are for later
+  (Spec.md "Telegram: one config file per destination").
+- Breaks until the file exists: a Realtime server with no `Telegram/Alert.telegramconfig` has no Logging (it throws at
+  startup). Created on the CME box 2026-12-02 for `CME_NewRelease` and `CME_Production`, both with the production
+  alert chat; every other Realtime server, a test one on a desk PC included, needs its own before the new Logging runs.
+- Tested in a scratch build of these files, the real Logging with a harness writing one alert as an alert manager
+  does: Realtime with no file, a file that is not JSON and a file in the old shape each refuse to start; Simulation
+  with an empty token refuses to start; Simulation with no file runs and writes the alert to file only; a fake bot's
+  failed send is logged (401); one test message each to the non-production and the Production alert chat, 0 failed
+  sends. Not tested: the Linux AOT build on the box, and a real `AlertManager` inside a strategy.
+- Size: +29 −31 in the three code files.
+
 ## 2026-12-02 — A trade moves the book: one Trade with levels, applied by the server and by each client
 
 - `Data/Tick.cs` — `Trade` is `[ TickHeader | Direction | LevelsCount | levels ]`: one matching event in one packet,

@@ -7,27 +7,20 @@ using System.Threading;
 
 namespace Tools;
 
-// Telegram secrets — kept OUT of source control. Loaded once at startup from a machine-local
-// file (see Telegram.ConfigPath: S:\Telegram.json on Windows, /mnt/s/Telegram.json on Linux).
-// A template lives at Tools/Telegram.example.json.
+/// One Telegram destination: a bot and the chat it writes to. Read from a .telegramconfig file (whole-file JSON) in a
+/// server's or a strategy's Telegram folder, so the secrets stay OUT of source control.
 [RegisterJson]
 public struct TelegramConfig
 {
-    public string AlertChatId;
-    public string NotificationChatId;
     public string ApiToken;
+    public string ChatId;
 }
 
-// https://core.telegram.org/bots/api#available-methods
+/// Sends text to one Telegram chat from its own background thread, at most one message every 3 seconds.
+/// Cold path: it allocates and makes HTTP calls, so it lives in a process with no hot path (Logging); a trading
+/// process hands its text to Logging. https://core.telegram.org/bots/api#available-methods
 public sealed class Telegram : IDisposable
 {
-    // Cross-platform via FileSystemPath: S:\Telegram.json (Windows) <-> /mnt/s/Telegram.json (Linux).
-    private static readonly FileSystemPath ConfigPath = @"S:\Telegram.json";
-    private static readonly TelegramConfig s_config = LoadConfig();
-
-    public static string AlertChatId => s_config.AlertChatId;
-    public static string NotificationChatId => s_config.NotificationChatId;
-
     private const string ApiBase = "https://api.telegram.org/";
     private const int MaxMessageLength = 4000;
     private static readonly TimeSpan SendInterval = TimeSpan.FromSeconds(3);
@@ -41,23 +34,16 @@ public sealed class Telegram : IDisposable
     private readonly Thread _thread;
     private volatile bool _disposed;
 
-    private static TelegramConfig LoadConfig()
+    /// Reads the bot and the chat from configFilePath and starts the sending thread.
+    /// Throws if the file is missing, is not JSON, or names no bot or no chat.
+    public Telegram(FileSystemPath configFilePath)
     {
-        try
-        {
-            return Json.Deserialize<TelegramConfig>(System.IO.File.ReadAllText(ConfigPath));
-        }
-        catch (Exception exception)
-        {
-            Console.WriteLine($"Telegram: could not load config from {ConfigPath.Path} ({exception.Message}); alerts disabled.");
-            return default;
-        }
-    }
+        TelegramConfig telegramConfig = Json.Deserialize<TelegramConfig>(System.IO.File.ReadAllText(configFilePath));
+        if (string.IsNullOrEmpty(telegramConfig.ApiToken) || string.IsNullOrEmpty(telegramConfig.ChatId))
+            throw new InvalidOperationException($"Telegram.Telegram({configFilePath}): ApiToken or ChatId is empty, both must be set; fill them in and restart Logging");
 
-    public Telegram(string chatId)
-    {
-        _chatId = chatId;
-        _http = new HttpClient { BaseAddress = new Uri($"{ApiBase}bot{s_config.ApiToken}/") };
+        _chatId = telegramConfig.ChatId;
+        _http = new HttpClient { BaseAddress = new Uri($"{ApiBase}bot{telegramConfig.ApiToken}/") };
         _thread = LowLatency.StartBackgroundThread("Telegram", ConsumeLoop);
     }
 

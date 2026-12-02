@@ -3235,6 +3235,34 @@ correlations EMD–ES 0.85, EMD–NQ 0.70, ES–NQ 0.90: the separate betas are 
   against a Debug build of Data; not measured in Release or AOT.
 - Out of contract: an `inputs` span of a different length from the input names.
 
+## Telegram: one config file per destination (2026-12-02)
+
+A Telegram destination is one file, `<folder>/Telegram/<channel>.telegramconfig`, holding whole-file JSON
+`{ "ApiToken": "...", "ChatId": "..." }`: the bot and the chat it writes to. `Context.GetTelegramFilePath(directoryPath,
+channelName)` builds the path and `new Telegram(configFilePath)` reads the file and sends to that chat. The folder is a
+server's or a strategy's and the channel is the file's name, so a new destination is a new file, not new code. The
+files hold secrets and live under the directories root, outside source control.
+
+- **What reads one today:** only Logging, and only the server's `Alert` file
+  (`S:\Servers\<mode>\<server>\Telegram\Alert.telegramconfig`). `LoggingServer` builds one `Telegram` from it at startup
+  and every alert writer of that server sends through it: the strategies', the Workspace's, the Local Mirror's and the
+  C++ server's alerts all reach the server's alert chat. Two servers can have two chats.
+- **No file, Realtime:** Logging throws at startup, naming the file, and does not start: a Realtime server must have
+  its alert chat (the user's rule, 2026-12-02). The server it belongs to then has no Logging to connect to.
+- **No file, Simulation:** the alerts are written to their `.alert` files and nothing is sent; Logging logs one line at
+  startup naming the missing file. This is every simulation unless a file is put in its server's folder (until
+  2026-12-02 every backtest's alerts went to the one real chat).
+- **A bad file** (not JSON, or an empty `ApiToken` or `ChatId`) throws in `Telegram`'s constructor and Logging does not
+  start: fix the file and start it again.
+- **Read once**, when Logging starts; an edit takes effect at its next start.
+- **Who may send:** `Telegram` allocates and makes HTTP calls, so only a process with no hot path builds one. A trading
+  process hands its text to Logging, as alerts do.
+- **Replaced:** `S:\Telegram.json` (`AlertChatId`, `NotificationChatId`, `ApiToken`; one chat for every server) is no
+  longer read.
+- **Not built (the user's plan, 2026-12-02):** a strategy's own `Telegram` folder, so its alerts go to its own chat, and
+  a `Notification` channel for info messages a strategy sends through Logging. Each is a file plus a
+  `GetTelegramFilePath(folder, channel)` call in Logging.
+
 ## Open items
 
 - ~~**ServerStrategy position persistence, write side**~~ — resolved 2026-10-31: position lines are written by the

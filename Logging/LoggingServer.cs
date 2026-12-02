@@ -363,7 +363,7 @@ public class LoggingServer : IDisposable
     private const int s_realtimePollIntervalMilliseconds = 100;
 
     public Logger Logger { get; }
-    public Telegram Alerts { get; }
+    public Telegram? Alerts { get; }   // the server's Alert chat; null only in a simulation whose server has no Telegram/Alert.telegramconfig
     public FileSystemPath Name { get; }
 
     public LoggingServer(FileSystemPath name)
@@ -379,7 +379,13 @@ public class LoggingServer : IDisposable
             ToConsole = true,
             ToFile = true,
         };
-        Alerts = new Telegram(Telegram.AlertChatId) { Logger = Logger };
+        FileSystemPath alertConfigFilePath = Context.GetTelegramFilePath(Path.GetDirectoryName(Name.Path)!, "Alert");   // Name is <server>/LoggingServer
+        bool isAlertConfigFound = File.Exists(alertConfigFilePath);
+        if (!isAlertConfigFound && Clock.Mode == ClockMode.Realtime)
+            throw new InvalidOperationException($"LoggingServer.LoggingServer({Name}): no {alertConfigFilePath}, a Realtime server must have one; create it and start Logging again");
+        Alerts = isAlertConfigFound ? new Telegram(alertConfigFilePath) { Logger = Logger } : null;
+        if (Alerts == null)
+            Log($"LoggingServer.LoggingServer({Name}): no {alertConfigFilePath}; alerts are written to file and not sent to Telegram");
         _clientSocketHeaders = new SocketHeader?[Capacity];
         _serverSocket = new ServerSocket(name, Capacity);
         _serverSocket.AllocateClientId = ClientIdAllocator;
@@ -857,7 +863,7 @@ public class LoggingServer : IDisposable
 
             _serverSocket.Dispose();
             _workAvailable.Dispose();
-            Alerts.Dispose();
+            Alerts?.Dispose();
             Logger.Dispose();
         }
         catch (Exception ex)
