@@ -22,6 +22,7 @@ public static class ContextManager
 
     public static FileSystemPath ServerName { get; private set; } = null!;
     public static ServerContext ServerContext { get; private set; } = null!;
+    public static InstrumentFeed InstrumentFeed { get; private set; } = null!;   // the process's market data, shared by its algo clients
 
     public static bool IsInitialized { get; private set; }
 
@@ -35,6 +36,7 @@ public static class ContextManager
             {
                 ServerName = serverName;
                 ServerContext = new ServerContext(serverName, Access.Read);
+                InstrumentFeed = new InstrumentFeed(ServerContext.ServerHeader.GetReadonlyRef().InstrumentIds.Length);
                 IsInitialized = true;
             }
         }
@@ -225,6 +227,7 @@ public abstract class Context
 
     // subscriptions
     protected readonly SharedArray<Bitset64> _instrumentIdsByClientId;
+    protected readonly SharedArray<Bitset64> _positionIdsByClientId;   // per client: its position ids. A position id IS its instrument's id (one position per client and instrument), so a subset of the instruments it reads
     protected readonly SharedArray<Bitset64> _clientIdsByInstrumentId;
     protected readonly SharedArray<MarketByPrice64> _marketsByPrice;
 
@@ -305,6 +308,8 @@ public abstract class Context
         _instrumentHeaderIdByInstrumentId = NewSharedArray<int>(serverName / "InstrumentHeaderIdByInstrumentId", serverHeader.InstrumentIds.Length, ServerAccess);
 
         _instrumentIdsByClientId = NewSharedArray<Bitset64>(serverName / "InstrumentIdsByClientId", serverHeader.ClientIds.Length, ServerAccess);
+        // Beside the set it is a subset of: a position id is its instrument's id
+        _positionIdsByClientId = NewSharedArray<Bitset64>(serverName / "PositionIdsByClientId", serverHeader.ClientIds.Length, ServerAccess);
         _clientIdsByInstrumentId = NewSharedArray<Bitset64>(serverName / "ClientIdsByInstrumentId", serverHeader.InstrumentIds.Length, ServerAccess);
         // The server's book, which the server writes and every other process reads; a strategy's own book is a field of its Instrument
         _marketsByPrice = NewSharedArray<MarketByPrice64>(serverName / "MarketsByPrice", serverHeader.InstrumentIds.Length, ServerAccess);
@@ -453,7 +458,7 @@ public abstract class Context
         // Step 1: two books, both trading the instrument
         if (fromStrategyId == toStrategyId)
             return false;
-        bool isEachBookAllocated = GetInstrumentIdsByClientId(fromStrategyId).GetReadonlyRef()[instrumentId] && GetInstrumentIdsByClientId(toStrategyId).GetReadonlyRef()[instrumentId];
+        bool isEachBookAllocated = GetPositionIdsByClientId(fromStrategyId).GetReadonlyRef()[instrumentId] && GetPositionIdsByClientId(toStrategyId).GetReadonlyRef()[instrumentId];
         if (!isEachBookAllocated)
             return false;
 
@@ -476,6 +481,7 @@ public abstract class Context
 
     public abstract bool TryGetInstrumentId(int instrumentHeaderId, out int instrumentId);
     public abstract Bitset64 InstrumentIds { get; }
+    public abstract Bitset64 PositionIds { get; }   // the positions held here; a position id maps directly to its instrument's id: a client's own positions, every instrument for the server
 
 
 
@@ -623,6 +629,13 @@ public abstract class Context
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ref SharedArrayEntry<Bitset64> GetPositionIdsByClientId(int clientId)
+    {
+        ThrowIfClientIdOutOfRange(clientId);
+        return ref _positionIdsByClientId.GetEntry(clientId);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<Bitset64> GetClientIdsByInstrumentId(int instrumentId)
     {
         ThrowIfInstrumentIdOutOfRange(instrumentId);
@@ -696,6 +709,13 @@ public abstract class Context
     private bool _lock;
     private void CreateInstrument(int instrumentId)
     {
+        // Why: a process has one Instrument per instrument, the server context's; every client context hands that one out, so its clients share one book (see Spec.md "One feed per process")
+        if (this is ClientContext)
+        {
+            _instruments[instrumentId] = ContextManager.ServerContext.GetInstrument(instrumentId);
+            return;
+        }
+
         // Materialize a spread's legs BEFORE taking the non-reentrant lock: the Spread branch below
         // resolves them via GetInstrument, which must hit the cache, not re-enter CreateInstrument.
         int instrumentHeaderId = GetInstrumentHeaderIdByInstrumentId(instrumentId).Read();
@@ -884,6 +904,8 @@ public sealed class ClientContext : Context
             return _instrumentIdsByClientId[_clientId].GetReadonlyRef();
         }
     }
+
+    public override Bitset64 PositionIds => _positionIdsByClientId[_clientId].GetReadonlyRef();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override bool TryGetInstrumentId(int instrumentHeaderId, out int instrumentId)
@@ -1080,6 +1102,8 @@ public sealed class ServerContext : Context
         }
     }
 
+    public override Bitset64 PositionIds => InstrumentIds;
+
     // --- Specific Server Expositions ---
     public ref readonly SharedArrayEntry<SocketHeader> GetSocketHeader(int clientId)
     {
@@ -1114,6 +1138,7 @@ public sealed class ServerContext : Context
         _clientSocketHeaders[clientId].Write(in socketHeaderCopy);
         serverHeader.ClientIds.Set(clientId);
         _instrumentIdsByClientId[clientId].Write(new Bitset64());
+        _positionIdsByClientId[clientId].Write(new Bitset64());
         serverHeaderEntry.ReleaseLock();
 
         return clientId;
@@ -1128,6 +1153,7 @@ public sealed class ServerContext : Context
             clientIds.Clear(clientId);
         }
         GetInstrumentIdsByClientId(clientId).Write(new Bitset64());
+        GetPositionIdsByClientId(clientId).Write(new Bitset64());
         return _clientSocketHeaders[clientId].GetReadonlyRef();
     }
 
@@ -1255,7 +1281,8 @@ public sealed class ServerContext : Context
         return productGroupId;
     }
 
-    public void AllocateInstrument(int clientId, int instrumentId)
+    // The client's position in an instrument it reads: its position row from its file, its working-risk and risk-limit rows. Once per client and instrument.
+    public void AllocatePosition(int clientId, int instrumentId)
     {
         int instrumentHeaderId = GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
 
@@ -1265,8 +1292,11 @@ public sealed class ServerContext : Context
 		}
 
         // Already allocated: the live row is fresher than its file and may be mid-fill on the CoreGroup thread — initialise once.
-        if (GetInstrumentIdsByClientId(clientId).GetReadonlyRef()[instrumentId])
+        if (GetPositionIdsByClientId(clientId).GetReadonlyRef()[instrumentId])
             return;
+
+        // Why first: a position is never allocated before its instrument, so holding the position implies holding the instrument (see Spec.md)
+        AllocateInstrument(clientId, instrumentId);
 
         ref InstrumentHeader256 header256 = ref GetInstrumentHeader(instrumentHeaderId).GetRef();
         Symbology symbology = header256.Symbology;
@@ -1287,6 +1317,18 @@ public sealed class ServerContext : Context
         // Why the server seeds it too: the row is then readable (a remote desk's Risk Limits) before the strategy first runs; the strategy reseeds it at its start
         _localWorkingRisks.GetEntry(GetLocalPositionIndex(clientId, instrumentId)).Write(new WorkingRisk { Position = positionHeader.Quantity });
         GetRiskLimit(clientId, instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(clientName, symbology.Symbol).ToString(), instrumentId));
+
+        ref SharedArrayEntry<Bitset64> positionIdsEntry = ref GetPositionIdsByClientId(clientId);
+        positionIdsEntry.AcquireLock();
+        positionIdsEntry.GetRef().Set(instrumentId);
+        positionIdsEntry.ReleaseLock();
+    }
+
+    // The client reads the instrument: it joins the instrument's clients and the instrument joins the client's. No rows: a position is asked for apart.
+    public void AllocateInstrument(int clientId, int instrumentId)
+    {
+        if (InstrumentIds[instrumentId] == false)
+            return;
 
         ref SharedArrayEntry<Bitset64> instrumentIdsEntry = ref GetInstrumentIdsByClientId(clientId);
         ref SharedArrayEntry<Bitset64> clientIdsEntry = ref GetClientIdsByInstrumentId(instrumentId);
@@ -1457,7 +1499,7 @@ public struct PositionEnumerator
     internal PositionEnumerator(Context context)
     {
         _context = context;
-        _instrumentIds = context.InstrumentIds;
+        _instrumentIds = context.PositionIds;
         Current = default!;
     }
 
@@ -1890,7 +1932,7 @@ public class WorkspaceContext
     // control on the manual client's owner thread).
     public void AllocateToManualClient(int instrumentId)
     {
-        if (!Manual.Context.InstrumentIds[instrumentId])
+        if (!Manual.Context.PositionIds[instrumentId])
             Manual.OnAllocateInstrument(Primary.GetInstrument(instrumentId).Header.InstrumentHeaderId);
     }
 }

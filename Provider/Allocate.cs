@@ -13,6 +13,7 @@ public enum AllocateType : byte
 {
     Client = 100,
     Instrument = 101,
+    Position = 102,
 }
 
 
@@ -47,6 +48,21 @@ public struct AllocateInstrument()
     public int InstrumentId = -1;
     public int ExchangeInstrumentId = -1;
     public String64 Symbol;
+    public override string ToString()
+    {
+        return Json.Serialize(this);
+    }
+}
+
+/// A client's request for a position in an instrument it already reads: the server makes its position, risk-limit and
+/// working-risk rows and reads its orders on the instrument's CoreGroup. Sent on the admin channel and echoed back.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+[RegisterJson]
+public struct AllocatePosition()
+{
+    public readonly Header<AllocateType> Header = new(AllocateType.Position);
+    public int ClientId = -1;
+    public int InstrumentId = -1;
     public override string ToString()
     {
         return Json.Serialize(this);

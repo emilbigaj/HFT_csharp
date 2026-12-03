@@ -26,6 +26,7 @@ public class Scenario
     public virtual FileSystemPath ClientName { get; }
 
     public Client Client { get; protected set; } = null!;
+    public readonly List<Client> Clients = new();   // every algo client of the process: the scenario's own (Client) first, then those NewClient added
     public Timestamp SimulationBegin { get; set; } = Timestamp.MinValue;
     public Timestamp SimulationEnd { get; set; } = Timestamp.MaxValue;
     public ServerSimulator? ServerSimulator { get; private set; }
@@ -55,7 +56,7 @@ public class Scenario
         ServerSimulator!.ServerContext.GetRiskLimit(instrument.InstrumentId).Write(in riskLimit);
     }
 
-    public Spread GetSpread(string exchange, string root, Timestamp longMaturity, Timestamp shortMaturity)
+    public Spread GetSpread(string exchange, string root, Timestamp longMaturity, Timestamp shortMaturity, Client? client = null)
     {
         AddProductSearch(exchange, root);
 
@@ -84,14 +85,14 @@ public class Scenario
                 ref readonly FutureHeader @shortLegHeader = ref context.GetInstrumentHeader(shortLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
                 if (longLegHeader.MaturityDate >= longMaturity && shortLegHeader.MaturityDate >= shortMaturity)
                 {
-                    return (Client.GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
+                    return ((client ?? Client).GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
                 }
             }
         }
         return default!;
     }
 
-    public Future GetFuture(string exchange, string root, Timestamp maturity, int[]? months = null)
+    public Future GetFuture(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null)
     {
         if (Clock.Mode == ClockMode.Simulation)
             AddProductSearch(exchange, root);
@@ -112,14 +113,14 @@ public class Scenario
 
                 if (futureHeader.MaturityDate >= maturity)
                 {
-                    return (Client.GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!;
+                    return ((client ?? Client).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!;
                 }
             }
         }
         return default!;
     }
 
-    public FutureChain GetFutureChain(string exchange, string root, Timestamp maturity, int[]? months = null)
+    public FutureChain GetFutureChain(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null)
     {
         AddProductSearch(exchange, root);
         List<Future> futures = new List<Future>();
@@ -140,7 +141,7 @@ public class Scenario
 
                 if (futureHeader.MaturityDate >= maturity)
                 {
-                    futures.Add((Client.GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!);
+                    futures.Add(((client ?? Client).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!);
                 }
             }
         }
@@ -165,6 +166,7 @@ public class Scenario
             Clock.End = SimulationEnd;
             ServerSimulator = BuildSimulation();
         }
+        Clients.Add(Client);
         AlertManager = new AlertManager(Client.Context);
         Clock.Exception += AlertManager.OnException;
         Client.OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
@@ -195,7 +197,7 @@ public class Scenario
             {
                 try
                 {
-                    Client.ReadSocket();
+                    ReadSockets();
                 }
                 catch(Exception exception)
                 {
@@ -215,6 +217,28 @@ public class Scenario
             Thread.CurrentThread.Name = "Clock";
             Clock.Start();
         }
+    }
+
+    /// Builds one more algo client on this scenario's server, for a strategy that keeps its positions, fills, statistics and
+    /// workspace apart from Client's; its rejected orders alert through the scenario's alert manager. Call from BuildStrategies. Startup.
+    public Client NewClient(FileSystemPath clientName)
+    {
+        AlgoClient client = new AlgoClient(clientName, ServerName);
+        client.OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
+        Clients.Add(client);
+        return client;
+    }
+
+    /// One pass over every client of the process: each client's orders and fills, the process's market data once, then one
+    /// callback per changed book and position (see Spec.md "One feed per process"). Hot path: no allocation.
+    protected void ReadSockets()
+    {
+        foreach (Client client in Clients)
+            client.ReadExecution();
+        ContextManager.InstrumentFeed.ReadInstrumentData();
+        ContextManager.InstrumentFeed.RaiseChanged();
+        foreach (Client client in Clients)
+            client.RaisePositionsChanged();
     }
 
     // Once a second on the clock thread: when the server this strategy connected to has stopped or been replaced, one alert and the strategy ends (see Spec.md "A strategy ends when its server goes").

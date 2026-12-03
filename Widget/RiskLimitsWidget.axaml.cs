@@ -111,7 +111,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
     {
         // Step 1: each allocated instrument's row
         List<WidgetRiskLimit> activeRows = new(_rowsByInstrumentId.Count);
-        foreach (int instrumentId in _context.Primary.InstrumentIds)
+        foreach (int instrumentId in _context.Primary.PositionIds)
         {
             _rowsByInstrumentId.TryGetValue(instrumentId, out WidgetRiskLimit? widgetRiskLimit);
             // Why the catch: an instrument not fully ready yet gets its row, or its row's new values, on a later pass

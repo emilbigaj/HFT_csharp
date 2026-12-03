@@ -78,9 +78,10 @@ public class RiskLayer
             return orderRejectedReasons;
         }
 
-        if (!_context.GetInstrumentIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
+        // Why the position alone: a position is never allocated before its instrument, so this is the stronger check (see Spec.md)
+        if (!_context.GetPositionIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
         {
-            orderRejectedReasons.Set((int)OrderRejectedReason.InstrumentNotAllocated);
+            orderRejectedReasons.Set((int)OrderRejectedReason.PositionNotAllocated);
         }
 
         Instrument instrument = _context.GetInstrument(instrumentId);
@@ -299,6 +300,13 @@ public class RiskLayer
     public bool IsWithinRiskLimit(in OrderTarget orderTarget, bool isFillsRoom)
     {
         return Math.Abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(in orderTarget, isFillsRoom);
+    }
+
+    // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
+    public void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
+    {
+        if (tradingStatusUpdate.TradingStatus == TradingStatus.Closed)
+            OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
     }
 
     // The instrument's session closed: its fills count starts again, as message efficiency's day does. The WorkingRisk row's writer only.

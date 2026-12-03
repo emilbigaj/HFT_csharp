@@ -308,6 +308,12 @@ public class Server : IDisposable
                             OnAllocateInstrument(clientId, ref allocateInstrument);
                             break;
                         }
+                    case (byte)AllocateType.Position:
+                        {
+                            AllocatePosition allocatePosition = MemoryMarshal.Read<AllocatePosition>(rdst);
+                            OnAllocatePosition(clientId, ref allocatePosition);
+                            break;
+                        }
                     default:
                         break;
                 }
@@ -679,10 +685,6 @@ public class Server : IDisposable
         if (clientId != OrderIdAllocator.ServerStrategyId)
             _serverContext.AllocateInstrument(OrderIdAllocator.ServerStrategyId, instrumentId);
 
-        // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
-        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.CoreGroupId;
-        _clientIdsByCoreGroupId[coreGroupId].AtomicSet(clientId);
-
         if (writeAdminReply)
             WriteToAdmin(clientId, in allocateInstrument);
 
@@ -690,6 +692,39 @@ public class Server : IDisposable
         Console.WriteLine($"{ServerName}::OnAllocateInstrument()\n{allocateInstrument}");
 
         AllocateInstrument?.Invoke(allocateInstrument);
+    }
+
+    // A client's position in an instrument it already reads. A spread's legs first: the client tracks leg positions and
+    // fills, and only the spread, the position the client asked for, echoes an admin reply (as OnAllocateInstrument).
+    public void OnAllocatePosition(int clientId, ref AllocatePosition allocatePosition)
+    {
+        int instrumentId = allocatePosition.InstrumentId;
+        _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
+        int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
+        ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        if (header256.AsInstrumentHeader().InstrumentType == InstrumentType.Spread)
+        {
+            foreach (ref readonly LegHeader legHeader in header256.AsLegged().Legs)
+                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+        }
+
+        OnAllocatePosition(clientId, instrumentId);
+        allocatePosition.ClientId = clientId;
+        WriteToAdmin(clientId, in allocatePosition);
+        Console.WriteLine($"{ServerName}::OnAllocatePosition()\n{allocatePosition}");
+    }
+
+    private void OnAllocatePosition(int clientId, int instrumentId)
+    {
+        _serverContext.AllocatePosition(clientId, instrumentId);
+
+        // Strategy 0 is the ServerStrategy: it holds the union of every client's positions (see Spec.md).
+        if (clientId != OrderIdAllocator.ServerStrategyId)
+            _serverContext.AllocatePosition(OrderIdAllocator.ServerStrategyId, instrumentId);
+
+        // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
+        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.CoreGroupId;
+        _clientIdsByCoreGroupId[coreGroupId].AtomicSet(clientId);
     }
 
     // One fill event: the order's resulting state plus its fills — a single fill whose instrument
@@ -781,11 +816,11 @@ public class Server : IDisposable
         ref SharedArrayEntry<MarketByPrice64> entry = ref _serverContext.GetMarketByPrice64(instrumentId);
         Span<byte> deltaSpan = stackalloc byte[trade.SizeOfDelta()];   // the levels' change, not broadcast: a client works it out from the trade
 
+        // Why the ring write is inside the lock: a client copying the book never sees it changed with its message not yet on the ring (see Spec.md)
         entry.AcquireLock();
         entry.GetRef().OnTrade(in trade, src, deltaSpan);
-        entry.ReleaseLock();
-
         _instrumentData[instrumentId]?.Write(src);
+        entry.ReleaseLock();
     }
 
     // Opens (once) the per-instrument broadcast ring this server writes market data to.
@@ -879,7 +914,6 @@ public class Server : IDisposable
 
             entry.AcquireLock();
             isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
-            entry.ReleaseLock();
         }
         else if (marketByPrice.TickHeader.TickType == TickType.MarketByPriceUpdate)
         {
@@ -887,7 +921,6 @@ public class Server : IDisposable
 
             entry.AcquireLock();
             isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
-            entry.ReleaseLock();
         }
         else if (marketByPrice.TickHeader.TickType == TickType.MarketByPriceDelta)
         {
@@ -895,13 +928,14 @@ public class Server : IDisposable
 
             entry.AcquireLock();
             isDeltas = mbp64.TrySet(deltaSpan);
-            entry.ReleaseLock();
         }
-
-        if (!isDeltas)
+        else
             return;
 
-        _instrumentData[instrumentId]?.Write(deltaSpan);
+        // Why the ring write is inside the lock: a client copying the book never sees it changed with its message not yet on the ring (see Spec.md)
+        if (isDeltas)
+            _instrumentData[instrumentId]?.Write(deltaSpan);
+        entry.ReleaseLock();
     }
 
     // Canonical return-channel writer. EVERY write to a CoreGroup channel (fill, state, reject,
@@ -1050,7 +1084,7 @@ public class Server : IDisposable
     private void OnClientOpened(int clientId)
     {
         Console.WriteLine("OnClientOpened: clientId " + clientId);
-        foreach (int instrumentId in _serverContext.GetInstrumentIdsByClientId(clientId).GetReadonlyRef())
+        foreach (int instrumentId in _serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef())
         {
             _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header.CoreGroupId].AtomicSet(clientId);
             Console.WriteLine($"Trades instrumentId {instrumentId} ({_serverContext.GetInstrument(instrumentId).Symbol})");

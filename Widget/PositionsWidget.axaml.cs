@@ -206,7 +206,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
     private void Refresh()
     {
         // Step 1: a row for each newly allocated instrument
-        Bitset64 instrumentIds = _context.Primary.InstrumentIds;
+        Bitset64 instrumentIds = _context.Primary.PositionIds;
         foreach (int instrumentId in instrumentIds)
         {
             if (!_widgetPositionsByInstrumentId.ContainsKey(instrumentId))

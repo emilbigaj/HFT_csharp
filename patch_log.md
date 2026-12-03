@@ -4,6 +4,83 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-03 — One feed per process; an instrument and a position are two requests
+
+- `Provider/InstrumentFeed.cs` (new) — the process's market data: one ring reader and one book per instrument, the list
+  of clients that subscribed each, the changed-book set. The market-data functions moved here from `Client.cs`
+  unchanged but for: the book is the process's (`_instruments[instrumentId]`), the trigger times go to every
+  subscribed client (`StampClients`), and the fills-count reset is gone from them.
+- `Provider/Client.cs` — `ReadSocket` is `ReadExecution`, the feed's two phases, `RaisePositionsChanged`.
+  `OpenInstrumentDataSocket` is `SubscribeInstrumentData(instrument)`. `GetInstrument` is the instrument only.
+  `GetPosition` is the position: the first time it sends `AllocatePosition`, seeds the working-risk row, subscribes
+  `RiskLayer.OnTradingStatusUpdate` to the instrument's status and starts reading the CoreGroup's execution channel.
+  A GUI's manual client reads what its principal reads and holds positions where it does.
+- `Provider/Context.cs` — `ContextManager.InstrumentFeed`; every client context hands out the server context's
+  `Instrument` (`CreateInstrument`, no flag); the new shared array `PositionIdsByClientId`, created right after
+  `InstrumentIdsByClientId` (every later array id moves by one), and `PositionIds` (a position id is its instrument's id); `ServerContext.AllocateInstrument(clientId, instrumentId)` is the two instrument sets only
+  and the new `AllocatePosition(clientId, instrumentId)` holds what it used to load.
+- `Provider/Allocate.cs` — `AllocateType.Position = 102` and the `AllocatePosition` message.
+- `Provider/Server.cs` — the admin read handles `AllocatePosition` (`OnAllocatePosition`); `OnAllocateInstrument` no
+  longer makes position rows or sets the CoreGroup poll bit; a reconnecting client's poll bits come from its positions.
+- `Provider/RiskLayer.cs` — `OnTradingStatusUpdate` (the close starts the fills count again); the order check tests the position
+  set alone and sets `PositionNotAllocated` (`InstrumentNotAllocated` is no longer set; `AllocatePosition` allocates the
+  instrument first, so a position implies it). `Execution/Order.cs` — `OrderRejectedReason.PositionNotAllocated = 7`.
+- `Strategy/` — `Scenario.Clients` (public; a strategy given no client takes `Clients[0]`), `Scenario.NewClient`, `Scenario.ReadSockets`, an optional client on `GetFuture`/`GetSpread`/
+  `GetFutureChain`, `Strategy(scenario, client)`, `CoreGroupScenario.NewStrategyClient`.
+- `Logging/LoggingServer.cs` writes the `AllocatePosition` line; the Positions and Risk Limits widgets and
+  `Mirror/Program.cs` use the position set.
+- Why: two strategies in one process could not have their own client without each reading shared instruments twice,
+  and every instrument a strategy merely read had a position row, a risk-limit row and a widget line. The user's
+  design (Spec.md "One feed per process", "An instrument is read; a position is asked for").
+- Breaks: a client built from this code waits for ever at `GetPosition` against a server that does not know
+  `AllocatePosition` (the live C++ server until P55 of `cpp_alignment_report_2026-10-12.md`). The new shared array
+  changes the Mirror's layout hash: both Mirror ends and the server go out together. `PRODUCTION_Equity` is unchanged
+  and still runs both strategies on one client.
+- Tested in scratch (the repo's files are byte-identical to the tested ones; an exact copy of the working tree builds
+  with 0 errors). Two-day Equity backtests, 2026-10-01 to 10-03, both strategies, order ids removed, each pair run
+  side by side:
+  - One client, this change against the code before it: 6 of 6 reports and 84 of 86 client files identical (the 2 are
+    the wall-clock "Run Time" series); 1,532.5 against 1,549.8 ns a pass; 653,296 against 649,168 bytes allocated in
+    528,928,270 passes. 12 instrument requests, 4 position requests.
+  - Each strategy on its own client, both reading ES and NQ, this change against the feed without the position
+    split: identical in the same way; 1,608.5 against 1,592.9 ns a pass; 653,760 against 655,080 bytes. 14 instrument
+    requests, 4 position requests: Second reads 8 instruments and holds 2 positions, Nikkei reads 6 and holds 2.
+    Both clients got 28,072,959 ES and 47,930,181 NQ callbacks on one shared `Instrument`.
+  - An order from the Nikkei client on ES, which it only reads: refused by its own risk layer with
+    `PositionNotAllocated`. A GUI client on the Second strategy: reads 8 instruments, holds 2 positions.
+  - The fills-count reset through the status event (before the split): 24 Closed messages, each followed by one
+    reset per subscribed client, the counts equal to the server's.
+- Not tested: the GUI widgets on screen, a live server, the Linux AOT build, a spread's position, BenchmarkDotNet on
+  the order check's extra row read.
+- Size: +480 −213 in code (137 of the lines moved between files).
+
+## 2026-12-03 — A strategy's book starts exactly at the server's
+
+- `Provider/Server.cs` — `OnMarketByPrice` and `OnTrade` write the instrument's ring message inside the book row's lock
+  (before: after the lock was released). `OnMarketByPrice` returns at once for a message that is not a book message
+  (before: it fell through and did nothing).
+- `Provider/Client.cs` — `OpenInstrumentDataSocket` empties the ring, copies the server's book, and reads the ring once
+  more; if a message arrived it does all three again.
+- Why: a change the server made between the client's last empty ring read and its copy of the book was in the copy and
+  still unread on the ring, so the client applied it twice, and nothing put its book right before a restart. The
+  book's older-than-the-book check dropped every such message but the newest and any sharing its exchange time
+  (Spec.md "A strategy's book starts exactly at the server's").
+- Where it could happen: live only, at a strategy's start and at each roll. Never in a backtest (one thread).
+- Tested in scratch, against the real book, row lock and ring:
+  - The arithmetic: bid 10, the server takes it to 15, a copy taken after that plus the unread +5 gives 20; after the
+    level is deleted the client keeps 5 lots in one level the server does not have.
+  - Two threads, a server at about 3 million updates a second (far above a real feed) and 20,000 seedings per case:
+    old server and old client 18,696 wrong books; old server and new client 6,142; new server and old client 16,775;
+    new server and new client 0.
+  - BenchmarkDotNet, one book update with its ring write (5 launches of 12 iterations): write after the lock 22.35 ns
+    (deviation 1.71), write inside the lock 19.52 ns (deviation 2.29); 0 bytes allocated either way. Not slower.
+  - A two-day Equity backtest (2026-10-01 to 10-03, both strategies) on the library before and after, side by side:
+    all 6 reports and 84 of 86 client files identical with order ids removed; the other 2 are the wall-clock
+    "Run Time" series.
+- Not tested: a live server. The live CME server is the C++ one, so the server's half is missing there until P54 of
+  `cpp_alignment_report_2026-10-12.md` is ported; with the client's half alone the fault is rarer, not gone.
+- Size: +13 −11 in the two code files.
+
 ## 2026-12-02 — Telegram: each server has its own alert chat, read from its Telegram folder
 
 - `Tools/Telegram.cs` — `TelegramConfig` is `{ ApiToken, ChatId }`, one destination. `new Telegram(configFilePath)`

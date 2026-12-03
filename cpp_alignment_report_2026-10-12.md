@@ -1546,6 +1546,72 @@ together (§10).
   every exchange event, and a client's book equals the server's after every read (C#: 35,052,031 events and 80,779,510
   reads on NQ 2025-11-25, 0 differ).
 
+### P54. MUST PORT: the ring message is written inside the book row's lock (C# `Provider/Server.cs`; 2026-12-03)
+
+- **What changed in C#.** `Server.OnMarketByPrice` and `Server.OnTrade` take the book row's lock, change the book, write
+  the instrument's ring message, then release the lock. Before, the lock was released first and the ring message
+  written after it. Nothing else moved: a snapshot's diff is still worked out before the lock is taken, and a message
+  that changes nothing is still not written.
+- **Why.** A client that starts reading an instrument empties its ring, copies the server's book, and reads the ring once
+  more; if a message arrived it does all three again (C# `Client.OpenInstrumentDataSocket`). That only gives an exact
+  start if a reader's copy of the row can never hold a change whose ring message is not yet on the ring. With the write
+  after the lock, a copy taken in that gap holds the change, the client then reads its message and applies it a second
+  time, and nothing puts the client's book right before it restarts (the ring carries changes only).
+- **Port:** in the C++ server, wherever the shared `MarketByPrice64` row is changed and the change is then written to the
+  instrument's data ring (the book message path and the trade path), move the ring write to before the row's
+  `ReleaseLock`. No layout, framing or enum changes.
+- **Until this is ported** the C# client's loop alone makes the fault rarer, not impossible (scratch stress test: 6,142
+  wrong books in 20,000 seedings with the client's half alone, 0 with both halves).
+- **Cost measured in C#** (BenchmarkDotNet, one update with its ring write): 19.52 ns inside the lock against 22.35 ns
+  after it, within each other's deviation; nothing allocated.
+- **Verification:** a client seeded while the server writes at full speed, then compared with the server's book once
+  the server is stopped and the ring is read to its end: 0 of 20,000 differ.
+
+### P55. MUST PORT: an instrument and a position are two requests (C# `Provider/Allocate.cs`, `Provider/Server.cs`, `Provider/Context.cs`, `Provider/RiskLayer.cs`, `Execution/Order.cs`; 2026-12-03)
+
+- **The wire.** `AllocateType` gains `Position = 102` (`Client = 100` and `Instrument = 101` are unchanged). The new
+  admin message is `AllocatePosition`, `Pack = 1`: the one-byte header (`AllocateType.Position`), `int ClientId`,
+  `int InstrumentId`. The client sends it on the admin channel; the server echoes it back to that client with
+  `ClientId` set. `AllocateInstrument` keeps its layout.
+- **The shared arrays.** One new array, `PositionIdsByClientId`: a `Bitset64` per client id, same row type
+  and capacity as `InstrumentIdsByClientId`. It is created **right after `InstrumentIdsByClientId`** and before
+  `ClientIdsByInstrumentId`, so the id of every array from `ClientIdsByInstrumentId` on moves up by one; the Mirror's
+  layout hash changes, and both Mirror ends, the server and the C++ side are rebuilt together. A position id is its
+  instrument's id (a client has at most one position per instrument): bit 5 of a client's row means that client holds
+  a position in instrument 5.
+- **What each request does now.**
+  - `AllocateInstrument` from a client: the server-wide part as before (the instrument's id, its ring, the audit and
+    the ServerStrategy's admin reply), then only the two instrument sets (`InstrumentIdsByClientId`,
+    `ClientIdsByInstrumentId`) for the client and for strategy 0, the admin reply, and the `AllocateInstrument` event.
+    It no longer writes the client's position, working-risk or risk-limit rows, and no longer sets the client's
+    CoreGroup poll bit.
+  - `AllocatePosition` from a client: for a spread, its legs first (no reply for a leg). Then, once per client and
+    instrument (the check is the new set, not the instrument set): the instrument is allocated to the client first
+    (the two instrument sets, as `AllocateInstrument` does, so a position never exists without its instrument), then
+    the position row from the client's position file
+    with `AlgoStatus` forced as before, the working-risk row, the risk-limit row from its file, and the instrument's
+    bit in `PositionIdsByClientId`. The same for strategy 0. Then the client's CoreGroup poll bit, and the
+    reply. This is the code that used to run inside `AllocateInstrument`, moved unchanged.
+- **Every place that meant "has a position" reads the new set:** the order check, the position-transfer check, and the
+  poll bits restored when a client reconnects (`OnClientOpened`). A client's row in the new set is cleared where its
+  instrument set is (a new client id, a deallocated client).
+- **A new reject reason.** `OrderRejectedReason.PositionNotAllocated = 7` (7 was unused). `ValidateInstrument` now
+  makes one allocation test, on the position set, and sets `PositionNotAllocated`; the test on the instrument set is
+  gone, because a position implies its instrument. `InstrumentNotAllocated = 6` is no longer set by anything; keep the
+  value in the enum so an older record's reason 6 still has its name.
+- **Strategy 0** is allocated every instrument any client is allocated, and every position any client is allocated.
+- **Do not port:** the client library's side (C# `Provider/InstrumentFeed.cs`, `Provider/Client.cs`, `Strategy/`): one
+  ring reader and one book per process, a client per strategy. It changes no layout, framing or enum.
+- **PORT-IF the C++ side has a client of its own:** after asking for an instrument it must send `AllocatePosition` for
+  every instrument it trades and wait for the echo; without it the client has no position and its orders are refused
+  with `PositionNotAllocated`.
+- **Deploy in lockstep:** a C# client built after this change asks for positions with `AllocatePosition`; a server
+  without P55 ignores that message and the client waits for the reply for ever. The C# clients and the C++ server go
+  out together.
+- **Verification (C#):** a backtest with two strategy clients, 14 instrument requests and 4 position requests: each
+  client holds a position row only where it trades; an order on an instrument a client only reads is refused with
+  `PositionNotAllocated`; results equal the same run before the change.
+
 ---
 
 ## 8. Do not port (C#-only)

@@ -123,6 +123,9 @@ public sealed class ManualClient : Client, IManualClient
             {
                 GetInstrument(principal.GetInstrument(instrumentId).Header.InstrumentHeaderId);
             }
+            // and holds a position wherever the principal does: its manual orders and controls travel on those instruments' channels
+            foreach (int instrumentId in principal.PositionIds)
+                GetPosition(instrumentId);
         }
         catch
         {
@@ -170,7 +173,7 @@ public sealed class ManualClient : Client, IManualClient
     // and OpenInstrumentDataSocket is a no-op here — the GUI reads the server's book directly.
     public void OnAllocateInstrument(int instrumentHeaderId)
     {
-        _writeQueue.Enqueue(() => GetInstrument(instrumentHeaderId));
+        _writeQueue.Enqueue(() => GetPosition(GetInstrument(instrumentHeaderId).InstrumentId));
     }
 
     // Owner thread drains pending mutations. Call before ReadSocket() each tick.
@@ -181,8 +184,8 @@ public sealed class ManualClient : Client, IManualClient
     }
 
     // The GUI reads the server's authoritative book directly (ContextManager.ServerContext) at refresh —
-    // it never subscribes to a per-instrument ring or maintains a replica.
-    protected override void OpenInstrumentDataSocket(int instrumentId, string symbol)
+    // it never subscribes to the process's feed or maintains a replica.
+    protected override void SubscribeInstrumentData(Instrument instrument)
     {
     }
 
@@ -296,19 +299,18 @@ public abstract class Client
     /// True while the server this client connected to is running and still owns the header; false once it has stopped or been replaced (see Spec.md "A strategy ends when its server goes").
     public bool IsServerAlive => ProcessId.IsAlive(_serverProcessId) && Context.ServerHeader.GetReadonlyRef().ServerProcessId == _serverProcessId;
 
-    // CoreGroupIds of the instruments this client has allocated => which execution channels ReadSocket drains.
+    // CoreGroupIds of the instruments this client has allocated => which execution channels ReadExecution drains.
     private Bitset64 _coreGroupIds = new Bitset64();
 
-    // Per-instrument broadcast ring readers (strategy live-delta path); the GUI reads the server's book directly.
-    private readonly ReadOnlySocket?[] _instrumentData;
+    // The process's market data once this client has got an instrument (strategy live-delta path); null for a GUI, which
+    // reads the server's book directly.
+    private InstrumentFeed? _instrumentFeed;
+    private Bitset64 _instrumentIds = new Bitset64();   // the instruments GetInstrument has set up in this process; an algo client is subscribed to each on the feed
+    private Bitset64 _positionIds = new Bitset64();   // the positions GetPosition has set up in this process; a position id is its instrument's id
 
     // One ReadSocket pass = phase 1 (fold every queued message into the images) then phase 2 (one
     // callback per changed book/position, on the final state) — see Spec.md.
-    private Bitset64 _dirtyBooks = new Bitset64();
     private Bitset64 _dirtyPositions = new Bitset64();
-
-    // A saturated ring must not starve phase 2: what is left waits for the next pass, still coalesced.
-    private const int MaxReadsPerInstrumentPerPass = 64;
 
     protected int _clientId = -1;
 
@@ -343,8 +345,6 @@ public abstract class Client
             Context = new ClientContext(ClientName, ServerName, Access.Write);
             _serverProcessId = Context.ServerHeader.GetReadonlyRef().ServerProcessId;
 
-            _instrumentData = new ReadOnlySocket?[Context.ServerHeader.GetReadonlyRef().InstrumentIds.Length];
-
             RiskLayer = new RiskLayer(Context, OrderRejectedSource.Client);
 
             // The server admitted this process only once every previous order was Done (Server.IsClientReady): skip what is queued for them.
@@ -376,7 +376,7 @@ public abstract class Client
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Instrument GetInstrument(int instrumendHeaderId)
     {
-        if (Context.TryGetInstrumentId(instrumendHeaderId, out int instrumentId) && _instrumentData[instrumentId] != null)
+        if (Context.TryGetInstrumentId(instrumendHeaderId, out int instrumentId) && _instrumentIds[instrumentId])
             return Context.GetInstrument(instrumentId);
 
         // Legged header ⇒ onboard the legs first through this same entry (admin round-trip each,
@@ -413,36 +413,37 @@ public abstract class Client
     private Instrument OnInstrumentAllocated(int instrumentId)
     {
         Instrument instrument = Context.GetInstrument(instrumentId);
-        Context.GetPosition(instrument.InstrumentId);
-
-        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
-        // A spread's legs come through here themselves before the spread (GetInstrument onboards them first).
-        Context.GetWorkingRisk(instrumentId).Write(new WorkingRisk { Position = Context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
-
-        OpenInstrumentDataSocket(instrumentId, instrument.Symbol.ToString());
-        _coreGroupIds.Set(instrument.Header.CoreGroupId);
+        SubscribeInstrumentData(instrument);
+        _instrumentIds.Set(instrumentId);
         Instrument?.Invoke(instrument);
         return instrument;
     }
 
-    // Strategy: open the per-instrument ring and seed the replica from the server's authoritative book.
-    // The GUI overrides this to a no-op (it reads the server's book directly, never a ring/replica).
-    protected virtual void OpenInstrumentDataSocket(int instrumentId, string symbol)
+    // Strategy: subscribe the instrument on the process's feed, which opens its ring and seeds its book for the first client that asks.
+    // The GUI overrides this to a no-op (it reads the server's book directly, never a ring/replica). Once per instrument: GetInstrument returns early for one in _instrumentIds.
+    protected virtual void SubscribeInstrumentData(Instrument instrument)
     {
-        if (_instrumentData[instrumentId] != null)
-            return;
-
-        string name = SocketChannel.GetInstrumentDataName(ServerName, symbol);
-        _instrumentData[instrumentId] = new ReadOnlySocket(name, SharedMemory.CreateOrOpen(name, SocketChannel.InstrumentDataChannelLength));
-
-        //Drain to protect against Lapping
-        ReadOnlySocket reader = _instrumentData[instrumentId]!;
-        while (reader.TryRead(out _) == ReadStatus.New) { }
-
-        Context.GetInstrument(instrumentId).MarketByPrice = ContextManager.ServerContext.GetMarketByPrice64(instrumentId).Read();
+        _instrumentFeed = ContextManager.InstrumentFeed;
+        _instrumentFeed.Subscribe(this, instrument);
     }
-    
+
+    /// One pass of a process whose only algo client this is: its orders and fills, the process's market data, then one
+    /// callback per changed book and position. A process with several clients runs the four steps itself, the feed's once
+    /// (see Spec.md "One feed per process").
     public void ReadSocket()
+    {
+        ReadExecution();
+        InstrumentFeed? instrumentFeed = _instrumentFeed;
+        if (instrumentFeed != null)
+        {
+            instrumentFeed.ReadInstrumentData();
+            instrumentFeed.RaiseChanged();
+        }
+        RaisePositionsChanged();
+    }
+
+    /// Phase 1, this client's part: folds every queued order state, reject, fill and position of its execution channels into its images.
+    public void ReadExecution()
     {
         ReadOnlySpan<byte> rsrc;
         ReadStatus readStatus;
@@ -467,161 +468,14 @@ public abstract class Client
                 OnSocketMessage(rsrc);
             }
         }
+    }
 
-        // pump each subscribed instrument's broadcast ring (deltas + trades) into our own book
-        Bitset64 instrumentIds = Context.InstrumentIds;
-        while (!instrumentIds.IsEmpty)
-        {
-            int instrumentId = instrumentIds.LowestSet;
-            instrumentIds.Clear(instrumentId);
-            ReadInstrumentData(instrumentId);
-        }
-
-        // Phase 2: everything queued is applied; raise once per changed book and position.
-        foreach (int instrumentId in _dirtyBooks)
-            Context.GetInstrument(instrumentId).RaiseChanged();
-        _dirtyBooks.ClearAll();
-
+    /// Phase 2, this client's part: one callback per position that changed, on its final state.
+    public void RaisePositionsChanged()
+    {
         foreach (int instrumentId in _dirtyPositions)
             Context.GetPosition(instrumentId).RaiseChanged();
         _dirtyPositions.ClearAll();
-    }
-
-    private void ReadInstrumentData(int instrumentId)
-    {
-        ReadOnlySocket? readOnlySocket = _instrumentData[instrumentId];
-        if (readOnlySocket == null)
-            return;
-
-        ReadOnlySpan<byte> bytes;
-        for (int reads = 0; reads < MaxReadsPerInstrumentPerPass; reads++)
-        {
-            using (Latency latency = new Latency(CallId.ClientReadData))
-            {
-                if (readOnlySocket.TryRead(out bytes) != ReadStatus.New)
-                {
-                    latency.Cancel();
-                    break;
-                }
-            }
-            OnInstrumentData(instrumentId, bytes);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void OnInstrumentData(int instrumentId, ReadOnlySpan<byte> bytes)
-    {
-        byte type = bytes[0];
-        switch (type)
-        {
-            case (byte)TickType.MarketByPriceSnapshot:
-            case (byte)TickType.MarketByPriceUpdate:
-            case (byte)TickType.MarketByPriceDelta:
-                OnMarketByPrice(instrumentId, bytes);
-                break;
-            case (byte)TickType.Trade:
-            {
-                ref readonly Trade trade = ref MemoryMarshal.AsRef<Trade>(bytes);
-                OnTrade(instrumentId, in trade, bytes);
-                break;
-            }
-            case (byte)TickType.Settlement:
-            {
-                ref readonly Settlement settlement = ref MemoryMarshal.AsRef<Settlement>(bytes);
-                Context.GetInstrument(instrumentId).OnSettlement(in settlement);
-                break;
-            }
-            case (byte)TickType.TradingStatus:
-            {
-                ref readonly TradingStatusUpdate tradingStatusUpdate = ref MemoryMarshal.AsRef<TradingStatusUpdate>(bytes);
-                Context.GetInstrument(instrumentId).OnTradingStatusUpdate(in tradingStatusUpdate);
-                // As on the server: the instrument's close starts its fills count again in this client's copy
-                if (tradingStatusUpdate.TradingStatus == TradingStatus.Closed)
-                    RiskLayer.OnSessionClosed(instrumentId);
-                break;
-            }
-            default:
-                throw new NotImplementedException($"Unknown instrument data type: {type}");
-        }
-    }
-
-    // A trade takes its lots off this process's own book exactly as the server took them off its book (see Spec.md "A trade moves the book").
-    private void OnTrade(int instrumentId, in Trade trade, ReadOnlySpan<byte> bytes)
-    {
-        NicTimestamp = trade.TickHeader.NicTimestamp;
-        ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp;
-
-        Instrument instrument = Context.GetInstrument(instrumentId);
-        instrument.OnTrade(in trade, bytes);
-
-        // Why no sequence bumps: this is the process's own book, read and written on this thread only
-        ref MarketByPrice64 mbp64 = ref instrument.MarketByPrice;
-        Span<byte> deltaSpan = stackalloc byte[trade.SizeOfDelta()];
-
-        bool isDeltas = mbp64.OnTrade(in trade, bytes, deltaSpan);
-        if (!isDeltas)
-            return;
-
-        ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
-        instrument.ApplyMarketByPriceDelta(in delta, deltaSpan.Slice(0, delta.SizeOf()));
-        _dirtyBooks.Set(instrumentId);
-    }
-
-    private void OnMarketByPrice(int instrumentId, ReadOnlySpan<byte> rsrc)
-    {
-        ref readonly MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(rsrc);
-        NicTimestamp = mbp.TickHeader.NicTimestamp;
-        ExchangeTimestamp = mbp.TickHeader.ExchangeTimestamp;
-
-        Instrument instrument = Context.GetInstrument(instrumentId);
-        // Why no sequence bumps: this is the process's own book, read and written on this thread only
-        ref MarketByPrice64 mbp64 = ref instrument.MarketByPrice;
-        if (mbp.TickHeader.TickType == TickType.MarketByPriceDelta)
-        {
-            ReadOnlySpan<byte> deltaSpan = rsrc;
-            
-            bool isDeltas = mbp64.TrySet(deltaSpan);
-            if (!isDeltas)
-                return;
-
-            instrument.ApplyMarketByPriceDelta(in mbp, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
-        }
-        else if (mbp.TickHeader.TickType == TickType.MarketByPriceUpdate)
-        {
-            Span<byte> deltaSpan = stackalloc byte[rsrc.Length];
-            rsrc.CopyTo(deltaSpan);
-
-            bool isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
-
-            if (!isDeltas)
-                return;
-
-            ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
-            instrument.ApplyMarketByPriceDelta(in delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
-        }
-        else if (mbp.TickHeader.TickType == TickType.MarketByPriceSnapshot)
-        {
-            ref readonly MarketByPrice future = ref MemoryMarshal.AsRef<MarketByPrice>(rsrc);
-            ReadOnlySpan<byte> futureSpan = rsrc;
-            Span<byte> pastSpan = stackalloc byte[MarketByPrice.SizeOf(64, 64)];
-            Span<byte> updateSpan = stackalloc byte[MarketByPrice.SizeOf(128, 128)];
-
-            mbp64.CopyToSnapshot(instrumentId, pastSpan);
-            ref MarketByPrice update = ref MarketByPrice.SnapshotAsUpdate(pastSpan, futureSpan, updateSpan);
-            
-            Span<byte> deltaSpan = updateSpan.Slice(0, update.SizeOf());
-
-            bool isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
-
-            if (!isDeltas)
-                return;
-
-            ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
-            instrument.ApplyMarketByPriceDelta(in delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
-        }
     }
 
     public ulong States { get; private set; }
@@ -860,9 +714,44 @@ public abstract class Client
 
     protected abstract bool Amend(ref OrderTarget orderTarget);
 
+    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
+    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
+    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
     public Position GetPosition(int instrumentId)
     {
-        return Context.GetPosition(instrumentId);
+        if (_positionIds[instrumentId])
+            return Context.GetPosition(instrumentId);
+
+        Instrument instrument = Context.GetInstrument(instrumentId);
+        if (instrument.Header.InstrumentType == InstrumentType.Spread)
+        {
+            foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
+                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+        }
+
+        if (!Context.PositionIds[instrumentId])
+        {
+            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentId = instrumentId };
+            _socket.Write(SocketChannel.Admin, in allocatePosition);
+            ReadAdmin();
+        }
+        return OnPositionAllocated(instrument);
+    }
+
+    private Position OnPositionAllocated(Instrument instrument)
+    {
+        int instrumentId = instrument.InstrumentId;
+        Position position = Context.GetPosition(instrumentId);
+
+        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
+        Context.GetWorkingRisk(instrumentId).Write(new WorkingRisk { Position = Context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
+
+        // Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process shares that strategy's Instrument and must not be called on its thread
+        if (this is AlgoClient)
+            instrument.TradingStatusUpdateEvent += RiskLayer.OnTradingStatusUpdate;
+        _coreGroupIds.Set(instrument.Header.CoreGroupId);
+        _positionIds.Set(instrumentId);
+        return position;
     }
 
     public virtual void Dispose()
@@ -871,9 +760,10 @@ public abstract class Client
             return;
 
         _isDisposed = true;
-        // Why: also called from a constructor that threw part-way, before these were built
-        foreach (ReadOnlySocket? reader in _instrumentData ?? [])
-            reader?.Dispose();
+        // Why: the process's book outlives this client, so it must stop calling this client's RiskLayer
+        foreach (int instrumentId in _positionIds)
+            Context.GetInstrument(instrumentId).TradingStatusUpdateEvent -= RiskLayer.OnTradingStatusUpdate;
+        _instrumentFeed?.Unsubscribe(this);
         _socket.Close();
         _socket.Dispose();
         Context?.Dispose();

@@ -1129,6 +1129,13 @@ public class AuditWriter : ObjectWriter
                     }
                     return Json.SerializeToLine(allocateInstrument);
                 }
+            case (byte)AllocateType.Position:
+                {
+                    ref readonly AllocatePosition allocatePosition = ref MemoryMarshal.AsRef<AllocatePosition>(rsrc);
+                    string symbol = GetSymbol(allocatePosition.InstrumentId);
+                    string json = Json.SerializeToLine(allocatePosition);
+                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                }
             case (byte)ControlType.AlgoStatus:
                 {
                     ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rsrc);

@@ -107,14 +107,16 @@ public class Strategy
     public FileSystemPath FactorsDirectoryPath => Path.Combine(Client.Context.DirectoryPath, "Factors");
 
     public string WorkspaceName { get; set; } = "default";
-    public Client Client => Scenario.Client;
+    public Client Client { get; }
     public Scenario Scenario { get; }
 
     public ClockMode Mode => Clock.Mode;
 
-    public Strategy(Scenario scenario)
+    /// A strategy on the client given: its positions, fills, statistics and workspace are that client's; with none given, the scenario's own.
+    public Strategy(Scenario scenario, Client? client = null)
     {
         Scenario = scenario;
+        Client = client ?? scenario.Clients[0];
         InitDirectories();
 
     }

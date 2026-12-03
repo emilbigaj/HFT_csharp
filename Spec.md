@@ -18,11 +18,13 @@ here; the reasoning lives here.
 
 - **Allocation invariant:** strategy 0 is provisioned with the **union of every allocation — algo
   and GUI alike**. Whenever any client is allocated an instrument, strategy 0 is allocated it too
-  (`Server.OnAllocateInstrument`).
-- **Why:** a server workspace can always trade whatever anyone can see, and `ValidateOrder` needs
+  (`Server.OnAllocateInstrument`); whenever any client is allocated a position, strategy 0 is allocated that position too
+  (`Server.OnAllocatePosition`). Since 2026-12-03 these are two requests (see "An instrument is read; a position is asked for").
+- **Why:** a server workspace can always trade whatever anyone holds a position in, and `ValidateOrder` needs
   no ServerStrategy special-case — a manual create with `StrategyId 0` passes the same
-  `InstrumentNotAllocated` check as any algo order. The invariant "every order's strategy is
-  provisioned for its instrument" holds uniformly.
+  `PositionNotAllocated` check as any algo order. The invariant "every order's strategy
+  holds a position in its instrument" holds uniformly. A server workspace's own GUI client asks for a position in every
+  instrument the server has, so with one open strategy 0 holds them all, as before.
 - Strategy 0 gets no core-group poll bit (it has no socket; order states route on the sender's
   channel, which registers itself on allocation) and no admin echo (nobody is listening).
 - **Files:** strategy 0 has no socket to take a name from. Its directory is
@@ -1473,8 +1475,9 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   Mirror, which copies it to a remote desk. A GUI's (and the server's) positions mark P&L to it through
   `Context.TryGetQuote(instrumentId)`, which reads the best bid and ask in place between two reads of the row's sequence,
   copying nothing, and returns false rather than spin when the row is mid-write (the caller asks again next refresh).
-- **A strategy's own book** is a plain `MarketByPrice64` field of each `Instrument` (`Instrument.MarketByPrice`). Its Client
-  fills it on the feed thread: the server's book as the snapshot when the instrument's data socket opens, then every
+- **A strategy's own book** is a plain `MarketByPrice64` field of each `Instrument` (`Instrument.MarketByPrice`). The
+  process's feed (since 2026-12-03 one per process, see "One feed per process"; before, each Client) fills it on the feed
+  thread: the server's book as the snapshot when the instrument is first subscribed, then every
   delta, update, snapshot and trade from the feed (a trade takes its lots off, see "A trade moves the book"). Only that thread reads it (the algo's quotes, `Position.TryGetQuote`, the
   queue estimate, and the strategy's own P&L), so it takes no sequence bumps. In a process with no feed (the server, a
   GUI) the field stays empty and nothing reads it.
@@ -1494,6 +1497,118 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   because a strategy workspace's P&L read it from the GUI process (through a retry loop that would have spun forever on
   a row left mid-write). That P&L now marks to the server's book, which also gives a remote strategy workspace its P&L
   (the strategy's region was never copied to a desk).
+
+## A strategy's book starts exactly at the server's (2026-12-03)
+
+- **The rule.** When a client opens an instrument's data socket, its own book equals the server's at one point in the
+  instrument's ring, and every ring message after that point is applied exactly once.
+- **What went wrong before.** The server changed its book under the row's lock, released the lock, then wrote the ring
+  message. The client emptied the ring, then copied the server's book. A change the server made between those two client
+  steps was in the copy and still unread in the ring, so the client applied it a second time. The book's own check (a
+  message older than the book is dropped) removed every such message but the newest, and any that shared its exchange
+  time. Nothing was ever lost; the only fault was the second application.
+- **Example.** Bid 10 at 100. The server takes it to 15 and the ring carries +5. A copy taken after that holds 15; the
+  client then reads the +5 and holds 20. When the level is deleted the server's book is empty and the client's keeps 5.
+  The ring carries changes only (the server turns a snapshot into its changes before writing), so nothing put it right
+  before the process restarted.
+- **Where.** Never in a backtest: one thread writes the feed and opens the socket. Live, at every start and every roll,
+  whenever an update landed in the window of one empty ring read plus one book copy.
+- **The server's half** (`Server.OnMarketByPrice`, `Server.OnTrade`): the ring write is inside the row's lock. A reader's
+  copy of the row is always taken between two locked sections, so every change in the copy already has its message on
+  the ring, and no change outside the copy has one there. A snapshot's diff is still worked out before the lock is taken.
+- **The client's half** (`InstrumentFeed.Subscribe`; until the feed, `Client.OpenInstrumentDataSocket`): empty the ring, copy the book, read the ring once more; if a
+  message arrived, do all three again. It ends on a pass in which the server wrote nothing between the last empty read
+  and the read after the copy. Then every message the copy holds was read and discarded, and every message still to
+  come is not in the copy.
+- **Both halves are needed.** With the server's half alone, a change made between the empty read and the copy is still
+  applied twice. With the client's half alone, a change whose ring write comes after the client's last read is.
+- **What the last read discards.** A message read by the check is discarded like the drained ones. A status or
+  settlement that arrives during the seeding is therefore treated as having arrived before it, as one that arrived a
+  moment earlier already was; the order gates read the instrument header's status, not the ring.
+- **The readers of the server's book.** The lock is now held for the ring write as well, so a reader that copies the row
+  (`Read`) waits a little longer and `Context.TryGetQuote` returns false a little more often.
+- **The older-than-the-book check stays** as it was: it still drops a message that is out of order for any other reason.
+
+## One feed per process (2026-12-03)
+
+- **The rule.** A process reads each instrument's ring once and keeps one book for it, however many of its algo clients
+  subscribe the instrument. `ContextManager.InstrumentFeed` (`Provider/InstrumentFeed.cs`) owns the ring readers, the
+  set of books that changed in this pass, and for each instrument the list of clients that subscribed it.
+- **Before.** Each algo client opened its own reader on the instrument's ring and kept its own `Instrument` object and
+  book. Two clients in one process reading ES read and applied every ES message twice, into two books, one after the
+  other on the strategy thread.
+- **The one book** is the `Instrument` of `ContextManager.ServerContext`. Every client context hands that object out
+  as its own (`Context.CreateInstrument`: a `ClientContext` takes the server context's, a `ServerContext` builds it), so
+  every client of the process, and every strategy on them, holds the same `Instrument` and gets its events once. There
+  is no flag: a process has one `Instrument` per instrument. In a GUI nothing feeds an `Instrument`, so sharing changes
+  nothing there: a GUI reads the server's shared book.
+- **One pass** (`Scenario.ReadSockets`, and `Client.ReadSocket` for a process with one client): each client's execution
+  channels (`Client.ReadExecution`), then the feed's phase 1 (`InstrumentFeed.ReadInstrumentData`: every queued message
+  into its book), then the feed's phase 2 (`InstrumentFeed.RaiseChanged`: one callback per changed book), then each
+  client's `RaisePositionsChanged`. The order within a pass is what it was for one client.
+- **What is still per client.** The times of the message an order is stamped as triggered by: the feed sets
+  `NicTimestamp` and `ExchangeTimestamp` on each client subscribed to the instrument the message is for. A client's
+  orders are therefore stamped by the last message of its own instruments, not of another client's.
+- **A client per strategy.** `Scenario.Clients` is every algo client of the process, the scenario's own first; a
+  strategy given no client takes `Clients[0]`. `Scenario.NewClient(name)` builds one more algo client on the scenario's server;
+  `CoreGroupScenario.NewStrategyClient(strategyName)` names it `<group>_<strategy>_Production` live and
+  `<group>_<strategy>_CoreGroup` in simulation. A `Strategy` built with a client (`new Strategy(scenario, client)`) keeps
+  its positions, fills, statistics, alert file, workspace and 64 order slots apart from the scenario's own client;
+  `GetFuture`, `GetSpread` and `GetFutureChain` take the client the instrument is for. The scenario's own client stays:
+  it carries the alert manager and the server-alive check, and is idle if every strategy has its own.
+- **A reject on any client** alerts through the scenario's one alert manager.
+- **Cost.** No allocation in a pass. A two-day backtest of both Equity strategies measured the same time a pass with
+  the feed as without it (see `patch_log.md` 2026-12-03).
+- **Not changed.** The wire, the rings, the shared arrays and the server.
+
+## An instrument is read; a position is asked for (2026-12-03)
+
+- **Two requests.** `AllocateInstrument` (admin channel, as before) asks the server for an instrument: its id, its ring
+  and its market data. `AllocatePosition` (new, `AllocateType.Position = 102`, `{ ClientId, InstrumentId }`) asks for the
+  client's position in an instrument it already reads: its position row from its file, its risk-limit and working-risk
+  rows, and the server reading the client's orders on the instrument's CoreGroup channel.
+- **Before.** `AllocateInstrument` did both, so a strategy that only read an instrument (a lead, a signal, a forecast
+  input) still had a position row, a risk-limit row and a line in the Positions and Risk Limits widgets for it.
+  Example: the SecondOutright strategy reads 8 instruments and trades 2; it had 8 of each.
+- **In the client.** `Client.GetInstrument(instrumentHeaderId)` is the instrument: it sends `AllocateInstrument` and
+  subscribes on the process's feed. `Client.GetPosition(instrumentId)` is the position: the first time it sends
+  `AllocatePosition`, seeds the working-risk row from the position, subscribes its `RiskLayer` to the instrument's
+  status (`Instrument.TradingStatusUpdateEvent`, so the fills count starts again at the close) and starts reading the
+  CoreGroup's execution channel. A spread's legs are asked for first, by both the client and the server.
+  Strategy code is unchanged: `Scenario.GetFuture` is the instrument and `Strategy.GetPosition` the position.
+- **Both block on the admin echo.** They are startup (or roll) calls. In a backtest the clock thread answers admin
+  requests once the clock runs, so neither can be called from a market-data callback there; this was already true
+  of `GetInstrument`.
+- **Two sets per client.** `InstrumentIdsByClientId` (`Context.InstrumentIds`) is every instrument the client reads.
+  `PositionIdsByClientId` (`Context.PositionIds`, a new shared array created right after `InstrumentIdsByClientId`,
+  so every later array's id moves up by one and both Mirror ends, the server and the C++ side are rebuilt together) is
+  the positions it holds. For the server's own context both are every instrument.
+- **A position implies its instrument.** `ServerContext.AllocatePosition` allocates the instrument to the client
+  first, so a position can never exist without its instrument: `PositionIds` is a subset of `InstrumentIds` by
+  construction, and "has the position" is the stronger of the two facts.
+- **A position id is its instrument's id.** A client has at most one position per instrument, so a position needs no
+  id of its own: position id 5 of a client is that client's position in instrument 5, and `PositionIds` is always a
+  subset of `InstrumentIds`. The position, risk-limit and working-risk rows are found the same way as before, by
+  client id and instrument id.
+- **Who reads which set.** Positions: the order check, the position transfer, the server's execution polling of a
+  reconnecting client, the Positions and Risk Limits widgets, and `Context.EnumeratePositions`. Instruments: a
+  workspace's ladder list (so a ladder still lists everything the strategy subscribed), the workspace's market-data
+  clock, and a GUI client following its strategy.
+- **An order on an instrument with no position** is refused with `OrderRejectedReason.PositionNotAllocated = 7` (new).
+  It is the order check's only allocation test: because a position implies its instrument, testing the instrument as
+  well would be redundant. `InstrumentNotAllocated = 6` is no longer set; the value stays in the enum so an older
+  record's reason 6 still has its name.
+- **A client's own sets.** `Client._instrumentIds` is the instruments `GetInstrument` has set up in this process (an
+  algo client is subscribed to each on the feed; having the id means being subscribed) and `Client._positionIds` the
+  positions `GetPosition` has set up.
+- **A GUI's manual client** reads every instrument its principal reads and asks for a position wherever the principal
+  holds one. `ManualClient.OnAllocateInstrument` (a workspace lighting up a book) asks for both.
+- **The fills-count reset** moved with the position: the client subscribes when it gets the position, and the feed knows
+  nothing about risk.
+- **Accepted residuals.** A ladder on an instrument the strategy only reads shows a flat position (its row was never
+  written). `Server.LoadInstruments`, which nothing calls in C#, restores instruments and not positions.
+- **Not run:** the GUI widgets (they compile; the manual client's two sets were checked headless), a live server, and
+  the Linux AOT build.
 
 ## Removing our own orders from the book: only states the book already shows (2026-10-21)
 

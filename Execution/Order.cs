@@ -72,7 +72,8 @@ public enum OrderRejectedReason : byte
     StrategyIdNotValid     = 3,
     StrategyIdNotAllocated = 4,
     InstrumentIdNotValid   = 5,
-    InstrumentNotAllocated = 6,
+    InstrumentNotAllocated = 6,   // not set since 2026-12-03 (PositionNotAllocated is the stronger check); kept so an older record's reason 6 still has its name
+    PositionNotAllocated   = 7,   // the strategy has no position in the instrument, whether or not it reads it: ask for one (GetPosition)
 
     // ---- 10..19: Wrong Amend/Cancel orderheader (mismatch with existing) ----
     ClientIdIsWrong        = 10,
