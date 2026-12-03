@@ -1620,6 +1620,27 @@ together (§10).
   client holds a position row only where it trades; an order on an instrument a client only reads is refused with
   `PositionNotAllocated`; results equal the same run before the change.
 
+### P56. MUST PORT: the server loads every position of its own that is not flat at startup (C# `Provider/Server.cs` `LoadPositions`, `Provider/Context.cs` `GetInstrumentHeaderIdBySymbol`; 2026-12-04)
+
+- **Why.** Since P55 a position is loaded only when a client asks for it. A position whose strategy is not started
+  would then be in its file and nowhere else: not shown, not counted in the firm's risk, not tradable.
+- **What C# does.** `Server.LoadPositions()` is called once at startup, after the instrument headers are published and
+  before the server accepts clients. For each `*.position` file in the server's own `Positions` folder it reads the last
+  line. Empty or `Quantity == 0`: nothing. Otherwise it finds the instrument header whose symbol is the file's name
+  (without the extension), then does, in this order: the server-wide instrument allocation (id, book row, ring, the
+  `AllocateInstrument` event that subscribes market data, strategy 0's instrument set; no admin reply), the server's
+  own position rows (P55), and strategy 0's position.
+- **A symbol that is not listed.** The file is skipped, every other file is still loaded, and then the call fails
+  loudly naming each such symbol. The host decides what to do with that failure; it must not be swallowed.
+- **Idempotent.** A position that is already allocated is left as it is (the live row is fresher than its file).
+- **It loads the server's net only.** A stopped strategy's own row is not loaded; that would need the server to give
+  the strategy's name a client id without a connecting process, which is not designed yet.
+- **Port:** the same routine and its call at the C++ server's startup. No layout, framing or enum change.
+- **Verification (C#, in a backtest, called by hand):** three files written into the server's folder: 7 lots in an
+  instrument nobody held a position in, a flat one, and one for a symbol that is not listed. After the call the server
+  held 5 position rows where it had 4, the new one with quantity 7; the flat one was not loaded; the call failed naming
+  the unlisted symbol.
+
 ---
 
 ## 8. Do not port (C#-only)

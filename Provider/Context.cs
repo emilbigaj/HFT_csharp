@@ -128,7 +128,12 @@ public abstract class Context
 
     public static FileSystemPath GetPositionFilePath(FileSystemPath directoryPath, string symbol)
     {
-        return Path.Combine(directoryPath, "Positions", $"{symbol}.position");
+        return Path.Combine(GetPositionsDirectoryPath(directoryPath), $"{symbol}.position");
+    }
+
+    public static FileSystemPath GetPositionsDirectoryPath(FileSystemPath directoryPath)
+    {
+        return Path.Combine(directoryPath, "Positions");
     }
 
     public static FileSystemPath GetFillsFilePath(FileSystemPath directoryPath, string symbol)
@@ -1350,7 +1355,6 @@ public sealed class ServerContext : Context
         instrumentIdsEntry.ReleaseLock();
         clientIdsEntry.ReleaseLock();
 
-
     }
 
 
@@ -1446,6 +1450,19 @@ public sealed class ServerContext : Context
         if ((uint)instrumentHeaderId >= (uint)symbolStrings.Length)
             return NewSymbolStrings(instrumentHeaderId);
         return symbolStrings[instrumentHeaderId] ??= NewSymbolStrings(instrumentHeaderId);   // a race computes the same value twice: benign
+    }
+
+    // Startup-only reverse lookup for Server.LoadPositions: a position file is named after its instrument's symbol.
+    // Returns -1 when no listed instrument has that symbol, so the caller can report it.
+    public int GetInstrumentHeaderIdBySymbol(string symbol)
+    {
+        int instrumentsCount = ServerHeader.GetReadonlyRef().InstrumentsCount;
+        for (int instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
+        {
+            if (GetSymbolStrings(instrumentHeaderId).Symbol == symbol)
+                return instrumentHeaderId;
+        }
+        return -1;
     }
 
     // Computes every written header's strings off-thread, so a grid opens against a warm cache. A GUI calls it when it connects.

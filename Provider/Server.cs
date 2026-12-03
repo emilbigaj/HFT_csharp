@@ -1043,6 +1043,40 @@ public class Server : IDisposable
         }
     }
 
+    /// At startup, loads the server's own position in every instrument whose position file is not flat, whether or not any
+    /// strategy asks for it: the instrument, the server's rows and strategy 0's, so a server workspace shows the position and can
+    /// trade it out (see Spec.md "A position the server holds is always loaded"). Call once the instrument headers are published
+    /// and before Connect(). Throws, after loading the rest, if a file names an instrument that is not listed.
+    public void LoadPositions()
+    {
+        List<string> _unlistedSymbols = new();
+        foreach (string positionFilePath in Directory.EnumerateFiles(ServerContext.GetPositionsDirectoryPath(_serverContext.DirectoryPath), "*.position"))
+        {
+            // Step 1: an empty or flat file loads nothing
+            string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
+            if (positionLine == null || Json.Deserialize<PositionHeader>(positionLine).Quantity == 0)
+                continue;
+
+            // Step 2: the instrument the file is named after; one that is not listed is reported once the rest are loaded
+            string symbol = Path.GetFileNameWithoutExtension(positionFilePath);
+            int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdBySymbol(symbol);
+            if (instrumentHeaderId < 0)
+            {
+                _unlistedSymbols.Add(symbol);
+                continue;
+            }
+
+            // Step 3: the instrument (its id, ring and market data), then the server's rows and strategy 0's
+            AllocateInstrument allocateInstrument = new AllocateInstrument() { InstrumentHeaderId = instrumentHeaderId, ClientId = OrderIdAllocator.ServerStrategyId };
+            OnAllocateInstrument(OrderIdAllocator.ServerStrategyId, ref allocateInstrument, writeAdminReply: false);
+            _serverContext.AllocatePosition(allocateInstrument.InstrumentId);
+            _serverContext.AllocatePosition(OrderIdAllocator.ServerStrategyId, allocateInstrument.InstrumentId);
+        }
+
+        if (_unlistedSymbols.Count > 0)
+            throw new InvalidOperationException($"Server.LoadPositions: {string.Join(", ", _unlistedSymbols)}, must be listed instruments: the server holds a position in each; flatten its position file if the contract has expired, or publish its instrument and restart");
+    }
+
     public void SaveClient(in SocketHeader socketHeader, Timestamp date)
     {
         FileSystemPath clientsFilePath = _serverContext.GetClientsFilePath(date);

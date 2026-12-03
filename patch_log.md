@@ -4,6 +4,24 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-04 — The server loads every position of its own that is not flat at startup
+
+- `Provider/Server.cs` — new `LoadPositions()`: for every file in the server's own `Positions` folder whose last line is
+  not flat, the instrument is allocated, the server's own rows are made and strategy 0 is given the position. A file
+  whose symbol is not listed is skipped, the rest are loaded, then the call throws naming each such symbol.
+- `Provider/Context.cs` — `ServerContext.GetInstrumentHeaderIdBySymbol(symbol)` (startup lookup, -1 when not listed)
+  and `Context.GetPositionsDirectoryPath(directoryPath)`, which `GetPositionFilePath` now builds on.
+- Why: a position is loaded only when a client asks for it, so one whose strategy is not started was on disk and
+  nowhere else. The user's rule: a server position that is not flat is always loaded at startup.
+- Nothing in C# calls it (as `LoadClients` and `LoadInstruments`): a backtest's server deletes its position files at
+  startup. The live server's startup must call it: P56 of `cpp_alignment_report_2026-10-12.md`.
+- It loads the server's net only. A stopped strategy's own row is still not loaded.
+- Tested in scratch, called by hand inside a backtest with three files written into the server's folder: 7 lots in
+  an instrument nobody held a position in, a flat one, and one for an unlisted symbol. The server went from 4 position
+  rows to 5, the new one with quantity 7; the flat one was not loaded; the call threw naming the unlisted symbol.
+- Not tested: a real startup (headers published, then the call, then clients), the live server.
+- Size: +53 −2 in the two code files.
+
 ## 2026-12-04 — `Scenario.Client` is gone; `RiskLayer.OnPosition`; the server's position rows follow the position; the GUI allocates an instrument or a position; SecondOutright on its own client
 
 - `Strategy/Scenario.cs` — the `Client` property is deleted; the scenario's own client is `Clients[0]`. A scenario's

@@ -1629,6 +1629,19 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   (`WorkspaceContext.AllocatePositionToManualClient`).
 - **The fills-count reset** moved with the position: the client subscribes when it gets the position, and the feed knows
   nothing about risk.
+- **A position the server holds is always loaded (2026-12-04).** A position is otherwise loaded only when a client asks
+  for it, so a position whose strategy is not running would be on disk and nowhere else. `Server.LoadPositions()`, called
+  at startup once the instrument headers are published and before `Connect()`, reads the last line of every file in the
+  server's own `Positions` folder. For each one that is not flat it finds the instrument by the file's symbol
+  (`ServerContext.GetInstrumentHeaderIdBySymbol`), allocates the instrument (its id, ring and market data), makes the
+  server's own rows, and gives strategy 0 the position, so a server workspace shows it, counts it and can trade it out.
+  A flat or empty file loads nothing. A file whose symbol is not listed cannot be loaded: every other file is loaded
+  first, then the call throws naming each such symbol (an expired contract whose file was never flattened, or an
+  instrument the feed did not publish). Example: the firm ends the week long 10 in a contract and the strategy that
+  holds them is not started the next week; the server's file says 10, so the server workspace shows 10 from startup.
+  It loads the server's net only: the stopped strategy's own row is still not loaded (that needs the server to give
+  the strategy's name a client id, which is not done). In a backtest the server deletes its position files at
+  startup, so there is nothing to load and the simulator does not call it; the live server's startup does.
 - **Accepted residuals.** A ladder on an instrument the strategy only reads shows a flat position (its row was never
   written). `Server.LoadInstruments`, which nothing calls in C#, restores instruments and not positions.
 - **Not run:** the GUI widgets (they compile; the manual client's two sets were checked headless), a live server, and
