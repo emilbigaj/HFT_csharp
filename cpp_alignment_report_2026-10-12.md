@@ -1633,13 +1633,21 @@ together (§10).
 - **A symbol that is not listed.** The file is skipped, every other file is still loaded, and then the call fails
   loudly naming each such symbol. The host decides what to do with that failure; it must not be swallowed.
 - **Idempotent.** A position that is already allocated is left as it is (the live row is fresher than its file).
-- **It loads the server's net only.** A stopped strategy's own row is not loaded; that would need the server to give
-  the strategy's name a client id without a connecting process, which is not designed yet.
+- **Then each stopped strategy's own position (same routine, second step).** Every line of a client's position files
+  now carries `"ServerName":"<the server's name>"`, written by the C# Logging right after `"Symbol"` inside
+  `"OrderHeader"` (nothing for C++ to write). The routine goes through every folder under the strategies folder of the
+  clock's mode, skipping strategy 0's own folder and any GUI name, and reads the last line of each `*.position` file in
+  its `Positions` folder. It takes a file when the line is not flat and its `ServerName` equals this server's name; a
+  line with another name or none is left alone. For a file it takes: the client id of that strategy name, creating the
+  client Detached if the server has not seen the name (a socket header built from the server's name, the strategy's
+  name, the standard channel lengths and process id 0; then exactly what `LoadClients` does with a persisted header);
+  the per-client instrument allocation with no admin reply; and the per-client position allocation of P55.
 - **Port:** the same routine and its call at the C++ server's startup. No layout, framing or enum change.
 - **Verification (C#, in a backtest, called by hand):** three files written into the server's folder: 7 lots in an
   instrument nobody held a position in, a flat one, and one for a symbol that is not listed. After the call the server
   held 5 position rows where it had 4, the new one with quantity 7; the flat one was not loaded; the call failed naming
-  the unlisted symbol.
+  the unlisted symbol. Three stopped strategies each with a position file: the one whose line named this server was
+  given a client id and its 10 lots; the one naming another server and the one naming none were not.
 
 ---
 

@@ -1639,9 +1639,23 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   first, then the call throws naming each such symbol (an expired contract whose file was never flattened, or an
   instrument the feed did not publish). Example: the firm ends the week long 10 in a contract and the strategy that
   holds them is not started the next week; the server's file says 10, so the server workspace shows 10 from startup.
-  It loads the server's net only: the stopped strategy's own row is still not loaded (that needs the server to give
-  the strategy's name a client id, which is not done). In a backtest the server deletes its position files at
-  startup, so there is nothing to load and the simulator does not call it; the live server's startup does.
+  In a backtest the server deletes its position files at startup, so there is nothing to load and the simulator does
+  not call it; the live server's startup does.
+- **A stopped strategy's own position is loaded too (2026-12-04).** A strategy's position files sit in the strategy's
+  folder, which every server shares, so a file alone does not say whose it is. Logging therefore writes the server's
+  name into every line of a client's position files, as `"ServerName"` right after `"Symbol"` in the `OrderHeader`
+  (`AuditWriter`, built once per client, so a line still allocates nothing). `Server.LoadPositions()` then goes through
+  every strategy folder (not strategy 0's, loaded above, and not a GUI's, which books to its principal) and takes each
+  position file whose last line is not flat and names this server. The strategy's name is given a client id with no
+  process behind it (`Server.AllocateDetachedClient`, a Detached client as `LoadClients` makes), and its instrument and
+  position are allocated as for any client; live, the row comes up Paused. When the strategy starts again it gets the
+  same id by name and carries on from the loaded row. Example: three stopped strategies hold RTY; the one whose last
+  line names this server is loaded with its 10 lots, the one another server wrote and the one whose line names no
+  server are left alone.
+- **What that leaves.** A line written before 2026-12-04 names no server, so such a position is loaded only after its
+  strategy has run once more. Each stopped strategy that is loaded holds one of the 64 client ids and its socket until
+  the server stops. If one strategy name is ever used on two servers they still share one position file, and the
+  last server to write it owns it.
 - **Accepted residuals.** A ladder on an instrument the strategy only reads shows a flat position (its row was never
   written). `Server.LoadInstruments`, which nothing calls in C#, restores instruments and not positions.
 - **Not run:** the GUI widgets (they compile; the manual client's two sets were checked headless), a live server, and

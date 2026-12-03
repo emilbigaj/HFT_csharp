@@ -1043,38 +1043,87 @@ public class Server : IDisposable
         }
     }
 
-    /// At startup, loads the server's own position in every instrument whose position file is not flat, whether or not any
-    /// strategy asks for it: the instrument, the server's rows and strategy 0's, so a server workspace shows the position and can
-    /// trade it out (see Spec.md "A position the server holds is always loaded"). Call once the instrument headers are published
-    /// and before Connect(). Throws, after loading the rest, if a file names an instrument that is not listed.
+    /// At startup, loads every position this server holds that is not flat, whether or not anyone asks for it: its own (the
+    /// instrument, the server's rows and strategy 0's) and each strategy's whose last position line this server wrote (the
+    /// strategy's name is given a client id with no process behind it), so a workspace shows the positions and can trade them
+    /// out (see Spec.md "A position the server holds is always loaded"). Call once the instrument headers are published and
+    /// before Connect(). Throws, after loading the rest, if a file names an instrument that is not listed.
     public void LoadPositions()
     {
         List<string> _unlistedSymbols = new();
+
+        // Step 1: the server's own positions (the instrument, then the server's rows and strategy 0's)
         foreach (string positionFilePath in Directory.EnumerateFiles(ServerContext.GetPositionsDirectoryPath(_serverContext.DirectoryPath), "*.position"))
         {
-            // Step 1: an empty or flat file loads nothing
-            string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
-            if (positionLine == null || Json.Deserialize<PositionHeader>(positionLine).Quantity == 0)
+            if (!TryGetLoadableInstrumentHeaderId(positionFilePath, isServerNameRequired: false, _unlistedSymbols, out int instrumentHeaderId))
                 continue;
-
-            // Step 2: the instrument the file is named after; one that is not listed is reported once the rest are loaded
-            string symbol = Path.GetFileNameWithoutExtension(positionFilePath);
-            int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdBySymbol(symbol);
-            if (instrumentHeaderId < 0)
-            {
-                _unlistedSymbols.Add(symbol);
-                continue;
-            }
-
-            // Step 3: the instrument (its id, ring and market data), then the server's rows and strategy 0's
             AllocateInstrument allocateInstrument = new AllocateInstrument() { InstrumentHeaderId = instrumentHeaderId, ClientId = OrderIdAllocator.ServerStrategyId };
             OnAllocateInstrument(OrderIdAllocator.ServerStrategyId, ref allocateInstrument, writeAdminReply: false);
             _serverContext.AllocatePosition(allocateInstrument.InstrumentId);
             _serverContext.AllocatePosition(OrderIdAllocator.ServerStrategyId, allocateInstrument.InstrumentId);
         }
 
+        // Step 2: each strategy's positions that this server wrote. Why not strategy 0's folder or a GUI's: strategy 0 is loaded above, and a GUI books to its principal
+        foreach (string clientName in Directory.EnumerateDirectories(ClientContext.DirectoriesPath))
+        {
+            string positionsDirectoryPath = ServerContext.GetPositionsDirectoryPath(clientName);
+            bool isStrategy = clientName != _serverContext.ServerStrategyName.ToString() && !ManualClient.IsGuiName(clientName) && Directory.Exists(positionsDirectoryPath);
+            if (!isStrategy)
+                continue;
+            foreach (string positionFilePath in Directory.EnumerateFiles(positionsDirectoryPath, "*.position"))
+            {
+                if (!TryGetLoadableInstrumentHeaderId(positionFilePath, isServerNameRequired: true, _unlistedSymbols, out int instrumentHeaderId))
+                    continue;
+                int clientId = AllocateDetachedClient(clientName);
+                AllocateInstrument allocateInstrument = new AllocateInstrument() { InstrumentHeaderId = instrumentHeaderId, ClientId = clientId };
+                OnAllocateInstrument(clientId, ref allocateInstrument, writeAdminReply: false);
+                OnAllocatePosition(clientId, allocateInstrument.InstrumentId);
+            }
+        }
+
         if (_unlistedSymbols.Count > 0)
             throw new InvalidOperationException($"Server.LoadPositions: {string.Join(", ", _unlistedSymbols)}, must be listed instruments: the server holds a position in each; flatten its position file if the contract has expired, or publish its instrument and restart");
+    }
+
+    // The instrument of a position file that is to be loaded. False for an empty or flat file; for a strategy's file whose last line
+    // another server wrote, or no server (a line from before 2026-12-04); and for a symbol that is not listed, which is added to unlistedSymbols.
+    private bool TryGetLoadableInstrumentHeaderId(string positionFilePath, bool isServerNameRequired, List<string> unlistedSymbols, out int instrumentHeaderId)
+    {
+        instrumentHeaderId = -1;
+        string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
+        if (positionLine == null || Json.Deserialize<PositionHeader>(positionLine).Quantity == 0)
+            return false;
+        if (isServerNameRequired && GetServerName(positionLine) != ServerName.ToString())
+            return false;
+
+        string symbol = Path.GetFileNameWithoutExtension(positionFilePath);
+        instrumentHeaderId = _serverContext.GetInstrumentHeaderIdBySymbol(symbol);
+        if (instrumentHeaderId < 0 && !unlistedSymbols.Contains(symbol))
+            unlistedSymbols.Add(symbol);
+        return instrumentHeaderId >= 0;
+    }
+
+    // The server that wrote a position line (Logging writes it into each line of a client's position files), or "" when the line names none.
+    private static string GetServerName(string positionLine)
+    {
+        using System.Text.Json.JsonDocument jsonDocument = System.Text.Json.JsonDocument.Parse(positionLine);
+        bool isServerNamed = jsonDocument.RootElement.TryGetProperty("OrderHeader", out System.Text.Json.JsonElement orderHeader) && orderHeader.TryGetProperty("ServerName", out System.Text.Json.JsonElement serverName);
+        return isServerNamed ? orderHeader.GetProperty("ServerName").GetString() ?? "" : "";
+    }
+
+    // The id of the client of this name; one the server has not seen is created Detached, with no process behind it, as LoadClients creates a persisted one.
+    private int AllocateDetachedClient(string clientName)
+    {
+        if (_serverContext.TryGetClientId(new String256(clientName), out int clientId))
+            return clientId;
+
+        SocketHeader socketHeader = new SocketHeader(ServerName.ToString(), clientName, SocketChannel.ChannelLengths, SocketChannel.ChannelLengths, clientProcessId: 0);
+        socketHeader.ClientId = _serverContext.AllocateClientId(in socketHeader);
+        if (socketHeader.ClientId < 0)
+            throw new InvalidOperationException($"Server.AllocateDetachedClient: {clientName} refused: {(ConnectRefusal)socketHeader.ClientId}, must be given a client id to load its positions; free a client id and restart");
+        _serverSocket.CreateDetatchedClient(in socketHeader);
+        OnClientAllocated(in socketHeader);
+        return socketHeader.ClientId;
     }
 
     public void SaveClient(in SocketHeader socketHeader, Timestamp date)

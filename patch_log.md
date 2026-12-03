@@ -4,6 +4,26 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-04 — A stopped strategy's position is loaded at startup too; each position line names its server
+
+- `Logging/LoggingServer.cs` — a client's `AuditWriter` is given the server's name and writes `"ServerName":"<server>"`
+  into every line of that client's position files, right after `"Symbol"`. The bytes are built once per client.
+- `Provider/Server.cs` — `LoadPositions()` has a second step: every strategy folder's position files whose last line
+  is not flat and names this server. The strategy's name is given a client id with no process behind it
+  (`AllocateDetachedClient`), then its instrument and position are allocated. `TryGetLoadableInstrumentHeaderId` is
+  the test both steps share.
+- Why: a strategy's position files sit in a folder every server shares, so nothing said which server a position
+  belonged to, and a stopped strategy's position could not be loaded safely. The user chose this over reading the
+  server's `Clients` folder.
+- What it leaves: a line from before today names no server, so that position is loaded only after its strategy has
+  run once more; each loaded stopped strategy holds a client id and its socket until the server stops.
+- Tested in scratch, called by hand inside a backtest: of three stopped strategies with RTY in their files, the one
+  whose line named this server got a client id and its 10 lots, the one naming another server and the one naming
+  none were left alone; a position line Logging wrote in that run carries the server's name.
+- Not tested: the strategy later starting and attaching to that client id, a workspace opened on a strategy with no
+  process, a real startup, the live server.
+- Size: +76 −24 in the two code files (Server.cs +67 −18, LoggingServer.cs +9 −6).
+
 ## 2026-12-04 — The server loads every position of its own that is not flat at startup
 
 - `Provider/Server.cs` — new `LoadPositions()`: for every file in the server's own `Positions` folder whose last line is

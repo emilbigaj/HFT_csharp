@@ -544,7 +544,7 @@ public class LoggingServer : IDisposable
             string directoryPath = socketHeader.ClientName.ToString();
 
             SocketListener socketListener = new SocketListener(socketHeader);
-            IObjectWriter fileWriter = new AuditWriter(directoryPath);
+            IObjectWriter fileWriter = new AuditWriter(directoryPath, socketHeader.ServerName.ToString());
 
             IReader reader = new ClientSocketReader(socketListener, uniqueName, fileWriter);
 
@@ -940,7 +940,7 @@ public abstract class ObjectWriter : IObjectWriter
 
     /// Appends one line: this JSON with the symbol's member written in as the first member of its OrderHeader.
     /// Throws if the JSON has no OrderHeader, so a line is never written without its symbol.
-    public void WriteLineWithSymbol(ReadOnlySpan<byte> json, ReadOnlySpan<byte> symbolJson)
+    public void WriteLineWithSymbol(ReadOnlySpan<byte> json, ReadOnlySpan<byte> symbolJson, ReadOnlySpan<byte> serverNameJson = default)
     {
         int orderHeaderIndex = json.IndexOf(OrderHeaderOpen);
         if (orderHeaderIndex < 0)
@@ -948,6 +948,7 @@ public abstract class ObjectWriter : IObjectWriter
         int insertIndex = orderHeaderIndex + OrderHeaderOpen.Length;
         _fileStream.Write(json[..insertIndex]);
         _fileStream.Write(symbolJson);
+        _fileStream.Write(serverNameJson);
         _fileStream.Write(json[insertIndex..]);
         _fileStream.Write(s_newLineBytes);
     }
@@ -1043,9 +1044,11 @@ public class AuditWriter : ObjectWriter
 
     private readonly Dictionary<int, string> _symbols = new Dictionary<int, string>();
     private readonly Dictionary<int, byte[]> _symbolJsons = new Dictionary<int, byte[]>();   // per instrument: "Symbol":"<symbol>", as UTF-8, built once when the symbol is learned
+    private readonly byte[] _serverNameJson;   // "ServerName":"<server>", as UTF-8, written into each line of a client's position files so the server can tell at startup which positions are its own; empty for a writer with no server
 
-    public AuditWriter(FileSystemPath filePath) : base(filePath.GetPathWithoutExtension())
+    public AuditWriter(FileSystemPath filePath, string serverName = "") : base(filePath.GetPathWithoutExtension())
     {
+        _serverNameJson = serverName == "" ? [] : Encoding.UTF8.GetBytes($"\"ServerName\":\"{JsonEncodedText.Encode(serverName)}\",");
     }
 
     protected void SetFileStreamLazy(string directoryPath)
@@ -1075,17 +1078,17 @@ public class AuditWriter : ObjectWriter
             case (byte)OrderType.OrderRejected: WriteWithSymbol<OrderRejected>(src); break;
             case (byte)OrderType.OrderTarget: WriteWithSymbol<OrderTarget>(src); break;
             case (byte)OrderType.Fill: WriteWithSymbol<Fill>(src, GetSymbolWriter<Fill>(_fillWriters, Context.GetFillsFilePath, GetSymbol(src))); break;
-            case (byte)OrderType.Position: WriteWithSymbol<PositionHeader>(src, GetSymbolWriter<PositionHeader>(_positionWriters, Context.GetPositionFilePath, GetSymbol(src))); break;
+            case (byte)OrderType.Position: WriteWithSymbol<PositionHeader>(src, GetSymbolWriter<PositionHeader>(_positionWriters, Context.GetPositionFilePath, GetSymbol(src)), _serverNameJson); break;
             default: base.Write(src); break;
         }
     }
 
     /// Writes an order record's line, symbol included, to its own per-symbol file when it has one and then to the audit file.
-    private void WriteWithSymbol<T>(ReadOnlySpan<byte> src, ObjectWriter? symbolWriter = null) where T : unmanaged
+    private void WriteWithSymbol<T>(ReadOnlySpan<byte> src, ObjectWriter? symbolWriter = null, ReadOnlySpan<byte> serverNameJson = default) where T : unmanaged
     {
         ReadOnlySpan<byte> json = SerializeToUtf8(in MemoryMarshal.AsRef<T>(src));
         ReadOnlySpan<byte> symbolJson = GetSymbolJson(GetInstrumentId(src));
-        symbolWriter?.WriteLineWithSymbol(json, symbolJson);
+        symbolWriter?.WriteLineWithSymbol(json, symbolJson, serverNameJson);
         WriteLineWithSymbol(json, symbolJson);
     }
 
