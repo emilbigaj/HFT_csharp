@@ -716,6 +716,8 @@ public class Server : IDisposable
 
     private void OnAllocatePosition(int clientId, int instrumentId)
     {
+        // The server's own position rows first: the instrument's first position makes them
+        _serverContext.AllocatePosition(instrumentId);
         _serverContext.AllocatePosition(clientId, instrumentId);
 
         // Strategy 0 is the ServerStrategy: it holds the union of every client's positions (see Spec.md).

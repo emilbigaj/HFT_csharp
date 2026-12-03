@@ -4,6 +4,48 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-04 — `Scenario.Client` is gone; `RiskLayer.OnPosition`; the server's position rows follow the position; the GUI allocates an instrument or a position; SecondOutright on its own client
+
+- `Strategy/Scenario.cs` — the `Client` property is deleted; the scenario's own client is `Clients[0]`. A scenario's
+  Build method adds it (`Clients.Add(new AlgoClient(ClientName, ServerName))`) and its clock handler calls
+  `ReadSockets()`. Changed with it: `Strategy/CoreGroupScenario.cs`, `Strategy/Program.cs`, `Proxy/Scenario.cs`,
+  `Testing/Scenario.cs`.
+- `Provider/RiskLayer.cs` — new `OnPosition(position, isAlgoClient)`: seeds the working-risk row from the position and,
+  for an algo client only, subscribes to the instrument's status. `Provider/Client.cs` — `OnPositionAllocated` calls
+  it, and `GetPosition` and `OnPositionAllocated` now sit right under `GetInstrument` and `OnInstrumentAllocated`.
+- Before this (2026-12-03, same day's work): `Context.CreateInstrument` hands out the server context's `Instrument`
+  for every client context (the `HasSharedInstruments` flag is gone), and only an algo client hooks the status event.
+- `Provider/Context.cs`, `Provider/Server.cs` — the server's own rows for an instrument (the firm's risk limit, the
+  server's position, its working risk) are made by the new `ServerContext.AllocatePosition(instrumentId)` when the
+  first client takes a position in it, not when the instrument is allocated. `ServerContext.PositionIds` is strategy
+  0's set. An instrument that is only read has no server position row and no server files are read for it.
+- `Provider/Allocate.cs` — `AllocatePosition` gains `InstrumentHeaderId` (a remote desk's GUI sends it by header id).
+- The GUI's two actions: `IManualClient.OnAllocateInstrument` (the instrument only) and `OnAllocatePosition` (the
+  instrument, then the position), in `ManualClient`, `RemoteClient` and `Mirror/LocalMirror.cs`.
+  `Widget/InstrumentHeadersWidget` has "Allocate Instrument" and "Allocate Position" on a row and an "Allocated" column
+  ("", "Instrument", "Position", for the workspace's principal); "Create Order" needs the position.
+  `WorkspaceContext.AllocateToManualClient` is `AllocatePositionToManualClient`. `Widget/TransferPositionDialog` lists
+  only instruments and books that hold a position (a book that only reads the instrument has no row, and reading it
+  threw).
+- Tested headless for the above: the server showed 12 instruments and 4 with a position row; a GUI client's
+  "allocate instrument" on a new one took it to 9 instruments and still 2 positions, the server still 4 rows; its
+  "allocate position" on the same one to 3 positions and the server to 5 rows.
+- Sibling solutions, edited to match (none is a git repository):
+  - `PRODUCTION` — the five `Scenario.cs` (MicroOutright, Nikkei_Testing, SecondMicroOutright, SecondOutright,
+    SecondOutrightBackup), three lines each. The solution had 11 compile errors before this, from 2026-12-02's
+    `TradeEvent` and `Trade` change; those are not touched.
+  - `PRODUCTION_Forex` — `FxMakerBuilder.cs`, two lines (`scenario.Clients[0]`).
+  - `PRODUCTION_Equity` — SecondOutright runs on its own client (`scenario.NewStrategyClient("Second")`:
+    `Equity_Second_Production` live, `Equity_Second_CoreGroup` in simulation). Nikkei stays on the group's client,
+    so its live name `Equity_Production`, its positions and its saved statistics do not move. SecondOutright is
+    still commented out in `EquityScenario`.
+- Why: one name for the scenario's client; the risk layer owns what happens when a position is taken; and the two
+  Equity strategies no longer share a client's positions, statistics, workspace and 64 order slots.
+- Tested in scratch: an exact copy of the repo builds with 0 errors; `PRODUCTION_Forex` and `PRODUCTION_Equity` build
+  with 0 errors against it and `PRODUCTION` with its 11 earlier errors only; the quick run (the order on a data-only
+  instrument refused with `PositionNotAllocated`; a GUI client reads 8 instruments and holds 2 positions) passes.
+- Not tested: a workspace on screen, live, the Linux AOT build.
+
 ## 2026-12-03 — One feed per process; an instrument and a position are two requests
 
 - `Provider/InstrumentFeed.cs` (new) — the process's market data: one ring reader and one book per instrument, the list

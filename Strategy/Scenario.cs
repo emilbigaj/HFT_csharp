@@ -25,8 +25,7 @@ public class Scenario
     public string CoreGroupName { get; set; } = "";
     public virtual FileSystemPath ClientName { get; }
 
-    public Client Client { get; protected set; } = null!;
-    public readonly List<Client> Clients = new();   // every algo client of the process: the scenario's own (Client) first, then those NewClient added
+    public readonly List<Client> Clients = new();   // every algo client of the process: the scenario's own first (its Build method adds it), then those NewClient added
     public Timestamp SimulationBegin { get; set; } = Timestamp.MinValue;
     public Timestamp SimulationEnd { get; set; } = Timestamp.MaxValue;
     public ServerSimulator? ServerSimulator { get; private set; }
@@ -85,7 +84,7 @@ public class Scenario
                 ref readonly FutureHeader @shortLegHeader = ref context.GetInstrumentHeader(shortLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
                 if (longLegHeader.MaturityDate >= longMaturity && shortLegHeader.MaturityDate >= shortMaturity)
                 {
-                    return ((client ?? Client).GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
+                    return ((client ?? Clients[0]).GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
                 }
             }
         }
@@ -113,7 +112,7 @@ public class Scenario
 
                 if (futureHeader.MaturityDate >= maturity)
                 {
-                    return ((client ?? Client).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!;
+                    return ((client ?? Clients[0]).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!;
                 }
             }
         }
@@ -141,7 +140,7 @@ public class Scenario
 
                 if (futureHeader.MaturityDate >= maturity)
                 {
-                    futures.Add(((client ?? Client).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!);
+                    futures.Add(((client ?? Clients[0]).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!);
                 }
             }
         }
@@ -166,10 +165,9 @@ public class Scenario
             Clock.End = SimulationEnd;
             ServerSimulator = BuildSimulation();
         }
-        Clients.Add(Client);
-        AlertManager = new AlertManager(Client.Context);
+        AlertManager = new AlertManager(Clients[0].Context);
         Clock.Exception += AlertManager.OnException;
-        Client.OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
+        Clients[0].OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
         // Why before the strategies: at each second this check runs ahead of their timers, which would read a server that is gone
         if (Clock.Mode == ClockMode.Realtime)
             new TickTocker("Server", (int)Frequency.Second, PollServerProcessId);
@@ -192,7 +190,7 @@ public class Scenario
             
 
 
-            Thread.CurrentThread.Name = Client.ClientName;
+            Thread.CurrentThread.Name = Clients[0].ClientName;
             while (!Application.IsExiting && _isServerAlive)
             {
                 try
@@ -220,7 +218,7 @@ public class Scenario
     }
 
     /// Builds one more algo client on this scenario's server, for a strategy that keeps its positions, fills, statistics and
-    /// workspace apart from Client's; its rejected orders alert through the scenario's alert manager. Call from BuildStrategies. Startup.
+    /// workspace apart from the scenario's own client's; its rejected orders alert through the scenario's alert manager. Call from BuildStrategies. Startup.
     public Client NewClient(FileSystemPath clientName)
     {
         AlgoClient client = new AlgoClient(clientName, ServerName);
@@ -244,9 +242,9 @@ public class Scenario
     // Once a second on the clock thread: when the server this strategy connected to has stopped or been replaced, one alert and the strategy ends (see Spec.md "A strategy ends when its server goes").
     private void PollServerProcessId(Timestamp timestamp)
     {
-        if (!_isServerAlive || Client.IsServerAlive)
+        if (!_isServerAlive || Clients[0].IsServerAlive)
             return;
-        AlertManager.OnException(new InvalidOperationException($"Scenario.PollServerProcessId: server {ServerName} has stopped or restarted; {Client.ClientName} ends: start it again once the server is up"));
+        AlertManager.OnException(new InvalidOperationException($"Scenario.PollServerProcessId: server {ServerName} has stopped or restarted; {Clients[0].ClientName} ends: start it again once the server is up"));
         _isServerAlive = false;
     }
 

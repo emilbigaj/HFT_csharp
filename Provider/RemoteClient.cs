@@ -11,7 +11,8 @@ public interface IManualClient : IDisposable
     ClientContext Context { get; }
     int ClientId();
     bool OnOrderTarget(ref OrderTarget orderTarget);
-    void OnAllocateInstrument(int instrumentHeaderId);
+    void OnAllocateInstrument(int instrumentHeaderId);   // the instrument and its data only
+    void OnAllocatePosition(int instrumentHeaderId);     // the instrument, then this client's position in it
     void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus);
     void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit);
     void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition);
@@ -76,6 +77,8 @@ public sealed class RemoteClient : IManualClient
     }
 
     public void OnAllocateInstrument(int instrumentHeaderId) => _clientSocket.Write(new AllocateInstrument() { InstrumentHeaderId = instrumentHeaderId });
+
+    public void OnAllocatePosition(int instrumentHeaderId) => _clientSocket.Write(new AllocatePosition() { InstrumentHeaderId = instrumentHeaderId });
 
     public void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus) => _clientSocket.Write(in controlAlgoStatus);
 

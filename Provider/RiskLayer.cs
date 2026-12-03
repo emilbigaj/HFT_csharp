@@ -302,6 +302,19 @@ public class RiskLayer
         return Math.Abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(in orderTarget, isFillsRoom);
     }
 
+    // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
+    // each close of the instrument. Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process
+    // shares that strategy's Instrument and must not be called on its thread. Startup.
+    public void OnPosition(Position position, bool isAlgoClient)
+    {
+        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
+        int instrumentId = position.Instrument.InstrumentId;
+        _context.GetWorkingRisk(instrumentId).Write(new WorkingRisk { Position = _context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
+
+        if (isAlgoClient)
+            position.Instrument.TradingStatusUpdateEvent += OnTradingStatusUpdate;
+    }
+
     // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
     public void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
     {

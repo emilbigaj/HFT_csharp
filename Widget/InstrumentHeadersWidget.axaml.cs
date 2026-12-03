@@ -29,6 +29,7 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     // sizes stay numeric. Enum names sort alphabetically, ISO dates sort chronologically.
     public string InstrumentType { get; private set; } = "";
     public int? InstrumentId { get; private set; }
+    public string Allocated { get; private set; } = "";   // what the workspace's principal holds: "" nothing, "Instrument" its data only, "Position" a position in it
     public int ExchangeInstrumentId { get; private set; }
     public int CoreGroupId { get; private set; }
     public string Exchange { get; private set; } = "";
@@ -59,6 +60,15 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         Symbol = symbols.Symbol;
         ShortSymbol = symbols.ShortSymbol;
         Update(in header256);
+    }
+
+    /// What the workspace's principal holds of this instrument: nothing, the instrument (its data only) or a position in it.
+    public void UpdateAllocated(string allocated)
+    {
+        if (Allocated == allocated)
+            return;
+        Allocated = allocated;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Allocated)));
     }
 
     /// Recomputes every cached value from the header and re-evaluates every binding.
@@ -128,6 +138,8 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
     private Bitset64 _previousInstrumentIds;   // the server's allocated instruments at the last pass; refresh timer thread only
+    private Bitset64 _previousPrincipalInstrumentIds = new Bitset64();   // the principal's instruments at the last pass; refresh timer thread only
+    private Bitset64 _previousPrincipalPositionIds = new Bitset64();     // the principal's positions at the last pass; refresh timer thread only
 
     public string Title { get; private set; } = "Instrument Headers";
     public double DefaultWidth => 900;
@@ -241,6 +253,28 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
             }
             catch { }
         }
+
+        // Step 3: the rows whose instrument or position the principal took or lost since the last pass
+        Bitset64 principalInstrumentIds = _context.Primary.InstrumentIds;
+        Bitset64 principalPositionIds = _context.Primary.PositionIds;
+        Bitset64 changedIds = new Bitset64((principalInstrumentIds.Raw ^ _previousPrincipalInstrumentIds.Raw) | (principalPositionIds.Raw ^ _previousPrincipalPositionIds.Raw));
+        foreach (int instrumentId in changedIds)
+        {
+            // Why the catch: as Step 2
+            try
+            {
+                int instrumentHeaderId = ContextManager.ServerContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
+                if (_headersById.TryGetValue(instrumentHeaderId, out WidgetInstrumentHeader? widgetInstrumentHeader))
+                {
+                    string allocated = principalPositionIds[instrumentId] ? "Position" : principalInstrumentIds[instrumentId] ? "Instrument" : "";
+                    rowUpdates.Add(() => widgetInstrumentHeader.UpdateAllocated(allocated));
+                }
+            }
+            catch { }
+        }
+        _previousPrincipalInstrumentIds = principalInstrumentIds;
+        _previousPrincipalPositionIds = principalPositionIds;
+
         if (rowUpdates.Count > 0)
         {
             Dispatcher.UIThread.Post(() =>
@@ -271,16 +305,19 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
             return;
         }
 
-        // Step 2: allocate. Why: allocating to the GUI client makes the server open the instrument's data feed, so any header can be lit up and laddered from here; idempotent
+        // Step 2: allocate, to the GUI client. Why two actions: the instrument alone makes the server open its data feed, so any header can be lit up and laddered from here; a position is what orders and controls on it need. Both idempotent
         WidgetInstrumentHeader? widgetInstrumentHeader = dataGridHit.RowItem as WidgetInstrumentHeader ?? HeadersGrid.SelectedItem as WidgetInstrumentHeader;
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate {widgetInstrumentHeader.Symbol}" : "Allocate Instrument", iconText: "",
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Instrument {widgetInstrumentHeader.Symbol}" : "Allocate Instrument", iconText: "",
             () => _context.Manual.OnAllocateInstrument(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Position {widgetInstrumentHeader.Symbol}" : "Allocate Position", iconText: "",
+            () => _context.Manual.OnAllocatePosition(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
 
-        // Step 3: order entry and the ladder. Why only when allocated: they need the instrument's id in this workspace's principal
+        // Step 3: order entry and the ladder. Why only when allocated: the ladder needs the instrument's id in this workspace's principal, an order its position
         int instrumentId = -1;
         bool isAllocated = widgetInstrumentHeader != null && _context.Primary.TryGetInstrumentId(widgetInstrumentHeader.InstrumentHeaderId, out instrumentId) && _context.Primary.InstrumentIds[instrumentId];
+        bool isPositionAllocated = isAllocated && _context.Primary.PositionIds[instrumentId];
         contextMenu.Items.Add(new Separator());
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Order", "📝", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, _context.Primary.GetInstrument(instrumentId))), isAllocated));
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Order", "📝", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, _context.Primary.GetInstrument(instrumentId))), isPositionAllocated));
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Open Ladder", "🪜", () => this.AddToHost(LadderWidget.NewLadder(_context, instrumentId)), isAllocated));
     }
 

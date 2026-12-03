@@ -1571,8 +1571,16 @@ together (§10).
 
 - **The wire.** `AllocateType` gains `Position = 102` (`Client = 100` and `Instrument = 101` are unchanged). The new
   admin message is `AllocatePosition`, `Pack = 1`: the one-byte header (`AllocateType.Position`), `int ClientId`,
-  `int InstrumentId`. The client sends it on the admin channel; the server echoes it back to that client with
-  `ClientId` set. `AllocateInstrument` keeps its layout.
+  `int InstrumentHeaderId`, `int InstrumentId` (13 bytes). The client sends it on the admin channel with all three
+  set; the server reads `InstrumentId` and echoes the message back to that client with `ClientId` set.
+  `InstrumentHeaderId` is what a remote desk's GUI sets when it sends the message to the Local Mirror, as it does with
+  `AllocateInstrument`. `AllocateInstrument` keeps its layout.
+- **The server's own rows move to the position (2026-12-04).** The server's risk-limit row, its position row (both
+  from the server's files, `AlgoStatus` forced Live as before) and its working-risk row for an instrument are no
+  longer written when the instrument is allocated. They are written once, when the first position in the instrument
+  is allocated: the server-wide part runs first, then the client's, then strategy 0's. "Already written" is strategy
+  0's bit for the instrument in `PositionIdsByClientId`. Allocating an instrument is now only its id, its book row,
+  its header fields, its product group and its ring.
 - **The shared arrays.** One new array, `PositionIdsByClientId`: a `Bitset64` per client id, same row type
   and capacity as `InstrumentIdsByClientId`. It is created **right after `InstrumentIdsByClientId`** and before
   `ClientIdsByInstrumentId`, so the id of every array from `ClientIdsByInstrumentId` on moves up by one; the Mirror's

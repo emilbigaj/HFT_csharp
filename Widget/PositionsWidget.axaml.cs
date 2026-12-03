@@ -151,7 +151,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
     private void PerformChangeAlgoStatus(WidgetPosition widgetPosition, AlgoStatus targetAlgoStatus)
     {
         // Step 1: the server polls the control's execution channel only once the manual client holds the instrument
-        _context.AllocateToManualClient(widgetPosition.InstrumentId);
+        _context.AllocatePositionToManualClient(widgetPosition.InstrumentId);
 
         // Step 2: send the control
         ControlAlgoStatus controlAlgoStatus = new ControlAlgoStatus()
@@ -179,7 +179,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
                 return;
 
             // Step 2: send it on the instrument's execution channel; the server moves both rows, the grid shows them on its next refresh
-            _context.AllocateToManualClient(widgetPosition.InstrumentId);
+            _context.AllocatePositionToManualClient(widgetPosition.InstrumentId);
             ControlTransferPosition controlTransferPosition = typedControlTransferPosition.Value;
             controlTransferPosition.ClientId = _context.Manual.Context.ClientId;
             _context.Manual.OnControlTransferPosition(in controlTransferPosition);

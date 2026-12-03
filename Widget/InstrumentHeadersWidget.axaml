@@ -42,6 +42,7 @@
 			<DataGridTextColumn Header="CoreGroupId" Binding="{Binding CoreGroupId}" SortMemberPath="CoreGroupId" />
 			<DataGridTextColumn Header="InstrumentHeaderId" Binding="{Binding InstrumentHeaderId}" SortMemberPath="InstrumentHeaderId" />
 			<DataGridTextColumn Header="InstrumentId" Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId" />
+			<DataGridTextColumn Header="Allocated" Binding="{Binding Allocated}" SortMemberPath="Allocated" />
 			<DataGridTextColumn Header="ExchangeInstrumentId" Binding="{Binding ExchangeInstrumentId}" SortMemberPath="ExchangeInstrumentId" />
 			<DataGridTextColumn Header="Exchange" Binding="{Binding Exchange}" SortMemberPath="Exchange" />
 			<DataGridTextColumn Header="Root" Binding="{Binding Root}" SortMemberPath="Root" />

@@ -224,6 +224,9 @@ public sealed class LocalMirror
             case (byte)AllocateType.Instrument:
                 manualClient.OnAllocateInstrument(MemoryMarshal.AsRef<AllocateInstrument>(message).InstrumentHeaderId);
                 break;
+            case (byte)AllocateType.Position:
+                manualClient.OnAllocatePosition(MemoryMarshal.AsRef<AllocatePosition>(message).InstrumentHeaderId);
+                break;
             case (byte)OrderType.OrderTarget:
             {
                 OrderTarget orderTarget = MemoryMarshal.Read<OrderTarget>(message);

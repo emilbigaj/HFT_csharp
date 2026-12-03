@@ -55,13 +55,15 @@ public struct AllocateInstrument()
 }
 
 /// A client's request for a position in an instrument it already reads: the server makes its position, risk-limit and
-/// working-risk rows and reads its orders on the instrument's CoreGroup. Sent on the admin channel and echoed back.
+/// working-risk rows and reads its orders on the instrument's CoreGroup. Sent on the admin channel and echoed back. A remote
+/// desk's GUI sends it to the Local Mirror with the header id alone, as it sends AllocateInstrument.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct AllocatePosition()
 {
     public readonly Header<AllocateType> Header = new(AllocateType.Position);
     public int ClientId = -1;
+    public int InstrumentHeaderId = -1;
     public int InstrumentId = -1;
     public override string ToString()
     {

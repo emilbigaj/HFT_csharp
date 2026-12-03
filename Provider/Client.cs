@@ -170,8 +170,16 @@ public sealed class ManualClient : Client, IManualClient
     // instrument is what makes the server open its data feed, so this is how a workspace lights up
     // a book it wants to ladder. GetInstrument blocks on the admin echo, so it runs on the owner
     // thread via the write queue like every other socket mutation; the server side is idempotent,
-    // and OpenInstrumentDataSocket is a no-op here — the GUI reads the server's book directly.
+    // and SubscribeInstrumentData is a no-op here — the GUI reads the server's book directly.
+    // The instrument and its data only: no position, so no order or control can be sent on it yet.
     public void OnAllocateInstrument(int instrumentHeaderId)
+    {
+        _writeQueue.Enqueue(() => GetInstrument(instrumentHeaderId));
+    }
+
+    // Any-thread API: this GUI client's position in an instrument, allocating the instrument first if need be. A position
+    // is what lets its manual orders and controls travel on the instrument's channel. Owner thread, as OnAllocateInstrument.
+    public void OnAllocatePosition(int instrumentHeaderId)
     {
         _writeQueue.Enqueue(() => GetPosition(GetInstrument(instrumentHeaderId).InstrumentId));
     }
@@ -417,6 +425,40 @@ public abstract class Client
         _instrumentIds.Set(instrumentId);
         Instrument?.Invoke(instrument);
         return instrument;
+    }
+
+    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
+    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
+    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
+    public Position GetPosition(int instrumentId)
+    {
+        if (_positionIds[instrumentId])
+            return Context.GetPosition(instrumentId);
+
+        Instrument instrument = Context.GetInstrument(instrumentId);
+        if (instrument.Header.InstrumentType == InstrumentType.Spread)
+        {
+            foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
+                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+        }
+
+        if (!Context.PositionIds[instrumentId])
+        {
+            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentHeaderId = instrument.Header.InstrumentHeaderId, InstrumentId = instrumentId };
+            _socket.Write(SocketChannel.Admin, in allocatePosition);
+            ReadAdmin();
+        }
+        return OnPositionAllocated(instrument);
+    }
+
+    private Position OnPositionAllocated(Instrument instrument)
+    {
+        int instrumentId = instrument.InstrumentId;
+        Position position = Context.GetPosition(instrumentId);
+        RiskLayer.OnPosition(position, isAlgoClient: this is AlgoClient);
+        _coreGroupIds.Set(instrument.Header.CoreGroupId);
+        _positionIds.Set(instrumentId);
+        return position;
     }
 
     // Strategy: subscribe the instrument on the process's feed, which opens its ring and seeds its book for the first client that asks.
@@ -713,46 +755,6 @@ public abstract class Client
     }
 
     protected abstract bool Amend(ref OrderTarget orderTarget);
-
-    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
-    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
-    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
-    public Position GetPosition(int instrumentId)
-    {
-        if (_positionIds[instrumentId])
-            return Context.GetPosition(instrumentId);
-
-        Instrument instrument = Context.GetInstrument(instrumentId);
-        if (instrument.Header.InstrumentType == InstrumentType.Spread)
-        {
-            foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
-                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
-        }
-
-        if (!Context.PositionIds[instrumentId])
-        {
-            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentId = instrumentId };
-            _socket.Write(SocketChannel.Admin, in allocatePosition);
-            ReadAdmin();
-        }
-        return OnPositionAllocated(instrument);
-    }
-
-    private Position OnPositionAllocated(Instrument instrument)
-    {
-        int instrumentId = instrument.InstrumentId;
-        Position position = Context.GetPosition(instrumentId);
-
-        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
-        Context.GetWorkingRisk(instrumentId).Write(new WorkingRisk { Position = Context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
-
-        // Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process shares that strategy's Instrument and must not be called on its thread
-        if (this is AlgoClient)
-            instrument.TradingStatusUpdateEvent += RiskLayer.OnTradingStatusUpdate;
-        _coreGroupIds.Set(instrument.Header.CoreGroupId);
-        _positionIds.Set(instrumentId);
-        return position;
-    }
 
     public virtual void Dispose()
     {

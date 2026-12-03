@@ -180,7 +180,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                 return;
 
             // Step 2: send the request on the instrument's execution channel; the server stamps and applies it, the logging server appends the .risklimit line, the grid shows it on its next refresh
-            _context.AllocateToManualClient(widgetRiskLimit.InstrumentId);
+            _context.AllocatePositionToManualClient(widgetRiskLimit.InstrumentId);
             ControlRiskLimit controlRiskLimit = editedControlRiskLimit.Value;
             controlRiskLimit.ClientId = _context.Manual.Context.ClientId;
             controlRiskLimit.StrategyId = _context.Primary.StrategyId;

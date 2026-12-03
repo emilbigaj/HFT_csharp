@@ -59,8 +59,8 @@ public class TestScenario : Scenario
         server.Connect();
 
 
-        Client = new AlgoClient("S:\\Strategies\\Simulation\\Strategy", "Simulator");
-        Clock.TickTock += timestamp => Client.ReadSocket();
+        Clients.Add(new AlgoClient("S:\\Strategies\\Simulation\\Strategy", "Simulator"));
+        Clock.TickTock += timestamp => ReadSockets();
 
         return server;
 

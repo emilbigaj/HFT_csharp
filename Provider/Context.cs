@@ -481,7 +481,7 @@ public abstract class Context
 
     public abstract bool TryGetInstrumentId(int instrumentHeaderId, out int instrumentId);
     public abstract Bitset64 InstrumentIds { get; }
-    public abstract Bitset64 PositionIds { get; }   // the positions held here; a position id maps directly to its instrument's id: a client's own positions, every instrument for the server
+    public abstract Bitset64 PositionIds { get; }   // the positions held here; a position id maps directly to its instrument's id: a client's own positions; for the server, every instrument some client holds one in
 
 
 
@@ -1102,7 +1102,8 @@ public sealed class ServerContext : Context
         }
     }
 
-    public override Bitset64 PositionIds => InstrumentIds;
+    // Why strategy 0's: it holds a position wherever any client does, which is exactly where the server has its own position rows
+    public override Bitset64 PositionIds => _positionIdsByClientId[OrderIdAllocator.ServerStrategyId].GetReadonlyRef();
 
     // --- Specific Server Expositions ---
     public ref readonly SharedArrayEntry<SocketHeader> GetSocketHeader(int clientId)
@@ -1227,21 +1228,6 @@ public sealed class ServerContext : Context
         _clientIdsByInstrumentId[instrumentId].Write(new Bitset64());
         _instrumentHeaderIdByInstrumentId[instrumentId].Write(instrumentHeaderId);
 
-        Symbology symbology = header256.Symbology;
-
-        _serverRiskLimits.GetEntry(instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(DirectoryPath, symbology.Symbol).ToString(), instrumentId));
-
-
-        string positionPath = GetPositionFilePath(DirectoryPath, symbology.Symbol).ToString();
-        string? positionLine = Tools.Tools.ReadLastLine(positionPath);
-        PositionHeader positionHeader = positionLine != null ? Json.Deserialize<PositionHeader>(positionLine) : new PositionHeader();
-        // Server-wide row: no owning order; template id carries the ids (clientId 0 stands in for the old -1 sentinel)
-        positionHeader.OrderHeader.OrderId = new OrderId { InstrumentId = instrumentId };
-        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace pauses it
-        positionHeader.AlgoStatus = AlgoStatus.Live;
-        _serverPositionHeaders.GetEntry(instrumentId).Write(positionHeader);
-        _serverWorkingRisks.GetEntry(instrumentId).Write(new WorkingRisk { Position = positionHeader.Quantity });
-
         header.ProductGroupId = (sbyte)AllocateProductGroupId(in header);   // Why a byte fits: one row per instrument id, at most 64
         header.InstrumentId = instrumentId;
         serverHeader.InstrumentIds.Set(instrumentId);
@@ -1279,6 +1265,28 @@ public sealed class ServerContext : Context
         messageEfficiency.Reset(Session.CME.ConvertToLocal(Clock.Now));
         _messageEfficiency.GetEntry(productGroupId).Write(in messageEfficiency);
         return productGroupId;
+    }
+
+    // The server's own position in an instrument, made when the first client takes a position in it: the firm's risk limit and the
+    // server's position row from its files, and its working-risk row. Once per instrument; an instrument that is only read has none.
+    public void AllocatePosition(int instrumentId)
+    {
+        // Already allocated: strategy 0 holds a position wherever any client does, so its set is the server's (see Spec.md)
+        if (PositionIds[instrumentId])
+            return;
+
+        Symbology symbology = GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef()).GetReadonlyRef().Symbology;
+        _serverRiskLimits.GetEntry(instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(DirectoryPath, symbology.Symbol).ToString(), instrumentId));
+
+        string positionPath = GetPositionFilePath(DirectoryPath, symbology.Symbol).ToString();
+        string? positionLine = Tools.Tools.ReadLastLine(positionPath);
+        PositionHeader positionHeader = positionLine != null ? Json.Deserialize<PositionHeader>(positionLine) : new PositionHeader();
+        // Server-wide row: no owning order; template id carries the ids (clientId 0 stands in for the old -1 sentinel)
+        positionHeader.OrderHeader.OrderId = new OrderId { InstrumentId = instrumentId };
+        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace pauses it
+        positionHeader.AlgoStatus = AlgoStatus.Live;
+        _serverPositionHeaders.GetEntry(instrumentId).Write(positionHeader);
+        _serverWorkingRisks.GetEntry(instrumentId).Write(new WorkingRisk { Position = positionHeader.Quantity });
     }
 
     // The client's position in an instrument it reads: its position row from its file, its working-risk and risk-limit rows. Once per client and instrument.
@@ -1927,13 +1935,13 @@ public class WorkspaceContext
     public OrderEnumerable EnumerateOrders(int instrumentId = -1)
         => Primary.EnumerateOrders(instrumentId, (Primary as ClientContext)?.ClientId ?? -1, Manual.Context.ClientId);
 
-    // Allocates the instrument to this workspace's manual client unless it already holds it. Why: a control travels on the
-    // instrument's execution channel, which the server polls only for clients allocated in that CoreGroup (queued ahead of the
-    // control on the manual client's owner thread).
-    public void AllocateToManualClient(int instrumentId)
+    // Allocates a position in the instrument to this workspace's manual client unless it already holds one. Why: a control travels
+    // on the instrument's execution channel, which the server polls only for clients holding a position in that CoreGroup (queued
+    // ahead of the control on the manual client's owner thread).
+    public void AllocatePositionToManualClient(int instrumentId)
     {
         if (!Manual.Context.PositionIds[instrumentId])
-            Manual.OnAllocateInstrument(Primary.GetInstrument(instrumentId).Header.InstrumentHeaderId);
+            Manual.OnAllocatePosition(Primary.GetInstrument(instrumentId).Header.InstrumentHeaderId);
     }
 }
 //END_FILE HFT/Provider/Context.cs

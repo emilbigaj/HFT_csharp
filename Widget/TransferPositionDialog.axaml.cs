@@ -43,9 +43,9 @@ public partial class TransferPositionDialog : Window
 
     public TransferPositionDialog(ServerContext serverContext, Instrument instrument) : this()
     {
-        // Step 1: every instrument the server trades, the row's picked
+        // Step 1: every instrument somebody holds a position in (one that is only read has no book to transfer), the row's picked
         _serverContext = serverContext;
-        foreach (int instrumentId in serverContext.InstrumentIds)
+        foreach (int instrumentId in serverContext.PositionIds)
             _instruments.Add(serverContext.GetInstrument(instrumentId));
         InstrumentPicker.ItemsSource = _instruments;
         SetInstrument(instrument);
@@ -93,6 +93,9 @@ public partial class TransferPositionDialog : Window
         {
             string clientName = serverContext.GetClientName(clientId);
             if (clientId == OrderIdAllocator.ServerStrategyId || ManualClient.IsGuiName(clientName))
+                continue;
+            // Why: a strategy that only reads the instrument has no position row to transfer to or from
+            if (!serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef()[instrumentId])
                 continue;
             transferBooks.Add(new TransferBook(clientId, Path.GetFileName(clientName.TrimEnd('\\', '/'))));
         }

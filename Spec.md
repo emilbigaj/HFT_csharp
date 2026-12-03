@@ -23,8 +23,8 @@ here; the reasoning lives here.
 - **Why:** a server workspace can always trade whatever anyone holds a position in, and `ValidateOrder` needs
   no ServerStrategy special-case — a manual create with `StrategyId 0` passes the same
   `PositionNotAllocated` check as any algo order. The invariant "every order's strategy
-  holds a position in its instrument" holds uniformly. A server workspace's own GUI client asks for a position in every
-  instrument the server has, so with one open strategy 0 holds them all, as before.
+  holds a position in its instrument" holds uniformly. Strategy 0 holds a position wherever some client does; for any
+  other instrument a server workspace asks for one with the Instrument Headers widget's "Allocate Position".
 - Strategy 0 gets no core-group poll bit (it has no socket; order states route on the sender's
   channel, which registers itself on allocation) and no admin echo (nobody is listening).
 - **Files:** strategy 0 has no socket to take a name from. Its directory is
@@ -1554,8 +1554,10 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   `CoreGroupScenario.NewStrategyClient(strategyName)` names it `<group>_<strategy>_Production` live and
   `<group>_<strategy>_CoreGroup` in simulation. A `Strategy` built with a client (`new Strategy(scenario, client)`) keeps
   its positions, fills, statistics, alert file, workspace and 64 order slots apart from the scenario's own client;
-  `GetFuture`, `GetSpread` and `GetFutureChain` take the client the instrument is for. The scenario's own client stays:
-  it carries the alert manager and the server-alive check, and is idle if every strategy has its own.
+  `GetFuture`, `GetSpread` and `GetFutureChain` take the client the instrument is for. The scenario's own client is
+  `Clients[0]` (there is no `Scenario.Client` since 2026-12-04; a scenario's Build method adds it with
+  `Clients.Add(new AlgoClient(ClientName, ServerName))` and its clock handler calls `ReadSockets()`): it carries the
+  alert manager and the server-alive check, and is idle if every strategy has its own.
 - **A reject on any client** alerts through the scenario's one alert manager.
 - **Cost.** No allocation in a pass. A two-day backtest of both Equity strategies measured the same time a pass with
   the feed as without it (see `patch_log.md` 2026-12-03).
@@ -1572,9 +1574,16 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   Example: the SecondOutright strategy reads 8 instruments and trades 2; it had 8 of each.
 - **In the client.** `Client.GetInstrument(instrumentHeaderId)` is the instrument: it sends `AllocateInstrument` and
   subscribes on the process's feed. `Client.GetPosition(instrumentId)` is the position: the first time it sends
-  `AllocatePosition`, seeds the working-risk row from the position, subscribes its `RiskLayer` to the instrument's
-  status (`Instrument.TradingStatusUpdateEvent`, so the fills count starts again at the close) and starts reading the
-  CoreGroup's execution channel. A spread's legs are asked for first, by both the client and the server.
+  `AllocatePosition`, hands the position to its risk layer (`RiskLayer.OnPosition`: the working-risk row is seeded from
+  the position, and an algo client's risk layer subscribes to the instrument's status,
+  `Instrument.TradingStatusUpdateEvent`, so the fills count starts again at the close) and starts reading the
+  CoreGroup's execution channel. A GUI's manual client goes through the same call (it holds positions where its
+  principal does) but does not subscribe: manual fills never count, and a workspace hosted in a strategy's process
+  shares that strategy's `Instrument` and must not be called on its thread.
+- **The working-risk row has two writers, never at once.** The server writes a client's row once, when it allocates
+  the position and before it replies (strategy 0 has no client, so this is the only seed it gets). The client writes
+  it after the reply, which is what clears a restarted strategy's leftover working quantities while the server stays
+  up, and from then on only the client's risk layer writes it. The server's own checks use `ServerWorkingRisks`. A spread's legs are asked for first, by both the client and the server.
   Strategy code is unchanged: `Scenario.GetFuture` is the instrument and `Strategy.GetPosition` the position.
 - **Both block on the admin echo.** They are startup (or roll) calls. In a backtest the clock thread answers admin
   requests once the clock runs, so neither can be called from a market-data callback there; this was already true
@@ -1582,7 +1591,14 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
 - **Two sets per client.** `InstrumentIdsByClientId` (`Context.InstrumentIds`) is every instrument the client reads.
   `PositionIdsByClientId` (`Context.PositionIds`, a new shared array created right after `InstrumentIdsByClientId`,
   so every later array's id moves up by one and both Mirror ends, the server and the C++ side are rebuilt together) is
-  the positions it holds. For the server's own context both are every instrument.
+  the positions it holds. For the server's own context `InstrumentIds` is every instrument it has and `PositionIds` is
+  strategy 0's set, since strategy 0 holds a position wherever any client does.
+- **The server's own position rows belong to the position too (2026-12-04).** The server keeps one row per instrument of
+  its own: the firm's risk limit and the server's position (both from its files) and its working risk. Until 2026-12-04
+  they were made when the instrument was allocated, so an instrument that was only read still had them. Now
+  `ServerContext.AllocatePosition(instrumentId)` makes them when the first client takes a position in the instrument
+  (`Server.OnAllocatePosition` calls it first), and `ServerContext.AllocateInstrument(instrumentHeaderId)` is only the
+  id, the book, the header and the product group.
 - **A position implies its instrument.** `ServerContext.AllocatePosition` allocates the instrument to the client
   first, so a position can never exist without its instrument: `PositionIds` is a subset of `InstrumentIds` by
   construction, and "has the position" is the stronger of the two facts.
@@ -1602,7 +1618,15 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   algo client is subscribed to each on the feed; having the id means being subscribed) and `Client._positionIds` the
   positions `GetPosition` has set up.
 - **A GUI's manual client** reads every instrument its principal reads and asks for a position wherever the principal
-  holds one. `ManualClient.OnAllocateInstrument` (a workspace lighting up a book) asks for both.
+  holds one. It has the two calls apart: `OnAllocateInstrument` (the instrument and its data, which is how a workspace
+  lights up a book) and `OnAllocatePosition` (the instrument, then the position, which orders and controls on it need).
+  A remote desk sends the same two messages to the Local Mirror, each with the header id alone.
+- **In the GUI.** The Instrument Headers widget has both actions on a row, "Allocate Instrument" and "Allocate
+  Position", and an "Allocated" column that says what the workspace's principal holds: nothing, "Instrument" (data
+  only) or "Position". "Open Ladder" needs the instrument; "Create Order" needs the position. The Positions and Risk
+  Limits widgets list positions; a ladder's picker lists instruments; the transfer dialog lists only instruments and
+  books that hold a position. A widget that sends a control first makes sure its GUI client holds the position
+  (`WorkspaceContext.AllocatePositionToManualClient`).
 - **The fills-count reset** moved with the position: the client subscribes when it gets the position, and the feed knows
   nothing about risk.
 - **Accepted residuals.** A ladder on an instrument the strategy only reads shows a flat position (its row was never

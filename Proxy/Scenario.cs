@@ -28,8 +28,8 @@ public class ClientScenario : Scenario
     public override ServerSimulator BuildSimulation()
     {
         Clock.SimulationSpeed = double.MaxValue;
-        Client = new AlgoClient(ClientName, ServerName);
-        Clock.TickTock += _ => Client.ReadSocket();
+        Clients.Add(new AlgoClient(ClientName, ServerName));
+        Clock.TickTock += _ => ReadSockets();
         return null!;
     }
 
