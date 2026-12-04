@@ -4,6 +4,35 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-04 — Two faults found by the full test pass, fixed
+
+- `Provider/Server.cs` — `LoadPositions()` allocates a stopped strategy's instrument with its admin reply. Without the
+  reply Logging never learned the client's symbols: after a restart the strategy's fills and positions were written
+  to `UnknownSymbol_<id>.fill` and `.position`, and the next startup would have failed on that name.
+- `Widget/InstrumentHeadersWidget.axaml.cs` — the new Allocated column was missing from the filter table, so it could
+  not be filtered; and the view is refreshed when a row's Allocated changes, so a row enters or leaves a filter on it.
+- The test pass (scratch; the repo's exact code plus test hooks):
+  - Regression, two days of both Equity strategies against the library as it was on 2026-12-02: one client, each
+    strategy on its own client, and the real layout. All reports identical; the only files that differ are the four
+    position files, by the new `"ServerName"` member alone, and the two wall-clock series. 1,654 to 1,726 ns a pass,
+    about 654 KB allocated in 529 million passes, as before.
+  - Restart with real files: a run killed mid-trading left Nikkei short 5 MNI and 6 MNK and SecondOutright short 1 MES
+    and 1 MNQ. A new server on the same folders loaded all four from the files before any client connected (6 to 9 s
+    over about 500 strategy folders on S:), with the server's nets matching. Nikkei then started alone, attached to the
+    client id made for it, kept its positions and traded on; its files carry on from the last quantity; SecondOutright's
+    rows stayed loaded and its files untouched.
+  - A spread: getting it gives the spread and its two legs as instruments; its position gives all three positions and
+    the server's rows for them.
+  - Transfers: refused while the algo is Live, allowed once paused between two books that hold the position, refused
+    to or from a book that only reads the instrument; after moving 4 of 10 the books read 6 and 4 and the net is unchanged.
+  - A second `LoadPositions()` changes nothing; a GUI-named folder, another server's line and a line with no server
+    are ignored; an unlisted symbol is named in the error after the rest are loaded.
+  - On screen (workspaces opened from a backtest, screenshots saved): the Allocated column reads Instrument or Position
+    per row and filters; "allocate instrument" adds a row there only; "allocate position" adds it to Positions and Risk
+    Limits; a strategy's workspace lists only its own positions.
+  - What is in git builds, but for `Testing/Scenario.cs` (three lines, fixed locally and never committed).
+- Not tested: a live server, the C++ side, a remote desk's Mirror path for the two allocate requests.
+
 ## 2026-12-04 — A stopped strategy's position is loaded at startup too; each position line names its server
 
 - `Logging/LoggingServer.cs` — a client's `AuditWriter` is given the server's name and writes `"ServerName":"<server>"`

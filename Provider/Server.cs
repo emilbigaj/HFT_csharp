@@ -1076,7 +1076,8 @@ public class Server : IDisposable
                     continue;
                 int clientId = AllocateDetachedClient(clientName);
                 AllocateInstrument allocateInstrument = new AllocateInstrument() { InstrumentHeaderId = instrumentHeaderId, ClientId = clientId };
-                OnAllocateInstrument(clientId, ref allocateInstrument, writeAdminReply: false);
+                // Why with its admin reply, though no process reads it: Logging's tap names the client's fill and position files from it
+                OnAllocateInstrument(clientId, ref allocateInstrument);
                 OnAllocatePosition(clientId, allocateInstrument.InstrumentId);
             }
         }

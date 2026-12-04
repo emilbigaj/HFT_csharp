@@ -1641,7 +1641,9 @@ together (§10).
   line with another name or none is left alone. For a file it takes: the client id of that strategy name, creating the
   client Detached if the server has not seen the name (a socket header built from the server's name, the strategy's
   name, the standard channel lengths and process id 0; then exactly what `LoadClients` does with a persisted header);
-  the per-client instrument allocation with no admin reply; and the per-client position allocation of P55.
+  the per-client instrument allocation **with** its admin reply, though no process reads it (Logging's tap names that
+  client's fill and position files from the reply; without it they are written as `UnknownSymbol_<id>`); and the
+  per-client position allocation of P55.
 - **Port:** the same routine and its call at the C++ server's startup. No layout, framing or enum change.
 - **Verification (C#, in a backtest, called by hand):** three files written into the server's folder: 7 lots in an
   instrument nobody held a position in, a flat one, and one for a symbol that is not listed. After the call the server

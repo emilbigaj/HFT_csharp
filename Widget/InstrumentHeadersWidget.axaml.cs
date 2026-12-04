@@ -164,6 +164,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["CoreGroupId"] = r => r.CoreGroupId.ToString(),
         ["InstrumentHeaderId"] = r => r.InstrumentHeaderId.ToString(),
         ["InstrumentId"] = r => r.InstrumentId?.ToString() ?? "",
+        ["Allocated"] = r => r.Allocated,
         ["ExchangeInstrumentId"] = r => r.ExchangeInstrumentId.ToString(),
         ["Exchange"] = r => r.Exchange,
         ["Root"] = r => r.Root,
@@ -274,6 +275,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         }
         _previousPrincipalInstrumentIds = principalInstrumentIds;
         _previousPrincipalPositionIds = principalPositionIds;
+        bool isAllocatedChanged = !changedIds.IsEmpty;
 
         if (rowUpdates.Count > 0)
         {
@@ -283,6 +285,9 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
                     return;
                 foreach (Action rowUpdate in rowUpdates)
                     rowUpdate();
+                // Why: a row that just changed must enter or leave a filter on its Allocated column
+                if (isAllocatedChanged)
+                    _view?.Refresh();
             });
         }
 

@@ -1648,7 +1648,8 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   every strategy folder (not strategy 0's, loaded above, and not a GUI's, which books to its principal) and takes each
   position file whose last line is not flat and names this server. The strategy's name is given a client id with no
   process behind it (`Server.AllocateDetachedClient`, a Detached client as `LoadClients` makes), and its instrument and
-  position are allocated as for any client; live, the row comes up Paused. When the strategy starts again it gets the
+  position are allocated as for any client, the instrument with its admin reply although no process reads it (Logging's
+  tap names the client's fill and position files from that reply); live, the row comes up Paused. When the strategy starts again it gets the
   same id by name and carries on from the loaded row. Example: three stopped strategies hold RTY; the one whose last
   line names this server is loaded with its 10 lots, the one another server wrote and the one whose line names no
   server are left alone.
