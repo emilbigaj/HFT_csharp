@@ -158,6 +158,14 @@ public sealed class ManualClient : Client, IManualClient
         _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.CoreGroupId, in copy));
     }
 
+    // Ask for new limits or answer a waiting ask, on the instrument's execution channel so the CoreGroup thread that owns the request
+    // row applies it. The row shows the result.
+    public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest)
+    {
+        RiskLimitRequest copy = riskLimitRequest;
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.RiskLimit.InstrumentId).Header.CoreGroupId, in copy));
+    }
+
     // Request a position transfer between two books, on the instrument's execution channel so the CoreGroup thread that owns both
     // rows applies it. The rows show the result.
     public void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition)

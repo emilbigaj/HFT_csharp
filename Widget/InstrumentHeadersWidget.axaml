@@ -49,6 +49,8 @@
 			<DataGridTextColumn Header="TradingStatus" Binding="{Binding TradingStatus}" SortMemberPath="TradingStatus" />
 
 			<DataGridTextColumn Header="TickSize" Binding="{Binding TickSize}" SortMemberPath="TickSize" />
+			<DataGridTextColumn Header="TickValue" Binding="{Binding TickValue}" SortMemberPath="TickValue" />
+			<DataGridTextColumn Header="PointValue" Binding="{Binding PointValue}" SortMemberPath="PointValue" />
 			<DataGridTextColumn Header="InverseTickSize" Binding="{Binding InverseTickSize}" SortMemberPath="InverseTickSize" IsVisible="False" />
 
 			<DataGridTextColumn Header="Multiplier" Binding="{Binding Multiplier}" SortMemberPath="Multiplier" IsVisible="True" />

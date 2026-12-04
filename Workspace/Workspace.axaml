@@ -47,6 +47,7 @@
 						<MenuItem Header="Send Order" Tag="SendOrderWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Audit Trail" Tag="AuditTrailWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Risk Limits" Tag="RiskLimitsWidget" Click="OnAddWidgetClick"/>
+						<MenuItem Header="Risk Limit Requests" Tag="RiskLimitRequestsWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Message Efficiency" Tag="MessageEfficiencyWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Rate Limits" Tag="RateLimitWidget" Click="OnAddWidgetClick"/>
 					</MenuItem>

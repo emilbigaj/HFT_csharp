@@ -1651,6 +1651,61 @@ together (§10).
   the unlisted symbol. Three stopped strategies each with a position file: the one whose line named this server was
   given a client id and its 10 lots; the one naming another server and the one naming none were not.
 
+### P57. MUST PORT: profit is valued by PointValue; Multiplier stays the contract size (C# `Data/Instrument.cs`, `Provider/Context.cs`, `Execution/Order.cs`, `Provider/Server.cs`; 2026-12-04)
+
+- **Why.** Profit was the price move × `Multiplier`, the contract's size in its own unit. For a product quoted in cents
+  (grains, soybean oil, livestock) or in percent of face (ZN, ZB, ZF) that is 100× the money: MZC bought 2 at 450.00 and
+  sold at 453.00 read 3 000, where the truth is 3 × $5 × 2 = $30. This supersedes "The grains … not to be fixed in C++"
+  in section 9.
+- **Layout.** `InstrumentHeader` gains `double PointValue` at offset 32, right after `TickSize`: what a price move of
+  1.0 is worth in the contract's `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. The nine fields after it move by
+  8: `InverseTickSize` @40, `DisplayFactor` @48, `InstrumentHeaderId` @56, `InstrumentId` @60, `ExchangeInstrumentId`
+  @64, `ProductGroupRoot` @68, `TradingStatusTimestamp` @72, `Currency` @80, `ExchangeFee` @81, `ClearingFee` @89. Still
+  128 bytes; `FutureHeader` (145), `LeggedHeader` (192) and `InstrumentHeader256` (256) keep their sizes, and
+  `Multiplier` keeps its place in both. `DisplayFactor` is kept. Measured on .NET 10. A reader on the old layout misreads
+  every field after `TickSize`, so C#, C++ and every Mirror end deploy together.
+- **Not a tick value.** The tick's worth is `PointValue × TickSize` and is derived where it is shown, never stored: a
+  stored one would need rescaling at every tick-size change.
+- **Who writes it.** Whoever builds the header: the CME server, from the security definition. The definition gives a
+  tick value (`MinPriceIncrementAmount`), so the point value is that over the tick size, and that field is wrong for
+  some products as Databento ships it (ZC, ZS, ZW, ZO, KE, XC, XK, XW, ZN, ZB, ZF, SI and others; Spec.md "Profit is
+  valued by PointValue"). The Databento import is taking a per-product point value table for that reason; the C++
+  server needs the same numbers. The source is the user's decision.
+- **Instrument.** `Multiplier` unchanged (the contract size, from `FutureHeader.Multiplier`). New `PointValue`, the
+  header's, read once in the `Future` constructor; spreads and Forex keep 1.0. `UsdMultiplier` becomes `UsdPointValue`
+  = `PointValue × rate`; `GetValue` and `GetProfit` go through it, and both `PositionHeader::OnFill` calls in `OnFill`
+  and the position transfer pass `UsdPointValue` where they passed `UsdMultiplier`. Same cost per fill.
+- **Refusal.** `AllocateInstrument` refuses a future whose `PointValue` is not > 0, beside the exchange-rate check and
+  above `AcquireLock()`: `ServerContext.ThrowIfPointValueIsNotValid(<root>): PointValue is <value>, must be greater
+  than 0; re-import its InstrumentDetails with a PointValue.`
+- **Port:** the field and the moved offsets, `PointValue` written into every header the server builds,
+  `PointValue`/`UsdPointValue`, the refusal.
+- **Verification (C#):** a scratch program on the built libraries measured the offsets above; allocated MZC (Multiplier
+  500, PointValue 5, 2 lots 450 → 453 = $30), ES (50 and 50) and ZN (100 000 and 1 000); refused a future with
+  `PointValue` 0 and allocated the next one normally; a scheduled tick halving left `PointValue` at 50.
+
+### P58. MUST PORT: risk limit requests (C# `Provider/Allocate.cs`, `Provider/Context.cs`, `Provider/Server.cs`; 2026-12-04)
+
+- **Why.** A workspace asks for new limits and a workspace approves or denies the ask; see Spec.md "Risk limit
+  requests". There are no permission checks.
+- **Wire.** `ControlType::RiskLimitRequest = 203`. `RiskLimitRequest`, packed, 41 bytes (measured on .NET 10): the
+  4-byte control header (type 203) @0, `int32 ClientId` @4, `int32 StrategyId` @8 (0 the firm's limit, otherwise that
+  strategy's), `uint8 State` @12 (`None` 0, `Requested` 1, `Approved` 2, `Denied` 3), and the existing 28-byte
+  `RiskLimit` @13 (`InstrumentId` @17, `Timestamp` @21, the three limits @29, @33, @37). It arrives on the instrument's
+  execution channel, like `ControlRiskLimit`.
+- **Array.** `<server>/RiskLimitRequests`, `LocalPositionsCapacity` rows of `RiskLimitRequest`, indexed by
+  `GetLocalPositionIndex(strategyId, instrumentId)`, created right after `LocalRiskLimits` (every later array id moves
+  by one, so the Mirror layout hash changes). The per-client position allocation writes a blank row (State 0,
+  `RiskLimit.InstrumentId` -1, Timestamp MinValue, the header set) right after it loads that strategy's limit row.
+- **Server.** The execution channel's switch hands type 203 to `OnRiskLimitRequest`: (1) the row for the request's
+  `StrategyId` and `RiskLimit.InstrumentId`; (2) `Requested`: write the request with `RiskLimit.Timestamp = Clock.Now`
+  over whatever was there, done; (3) otherwise, unless the row's State is `Requested` and its `RiskLimit.Timestamp`
+  equals the message's, do nothing; (4) `Approved`: apply the row's three limits exactly as the risk-limit edit does
+  (the firm's row for strategy 0, otherwise the strategy's; stamp `Clock.Now`; put it on record), then for either answer
+  write a blank row. The edit (`ControlRiskLimit`) and the approval now share that one write (`SetRiskLimit`).
+- **Not on the C++ side:** the widgets, the Logging line.
+- **Verification (C#):** see Spec.md; 19 checks on the real path, all passed.
+
 ---
 
 ## 8. Do not port (C#-only)
@@ -2069,3 +2124,4 @@ acknowledgement, not an instruction: the change originates on the C++ side.
   over one contract; C# only builds a header for an instrument somebody is allocating, where pricing it silently in the
   wrong currency is worse than refusing it. Leave both as they are.
 - **The grains.** Still 100x on both sides, still a Databento import bug, still not to be "fixed" in C++.
+  **Superseded 2026-12-04 by P57:** profit is valued by `PointValue`.

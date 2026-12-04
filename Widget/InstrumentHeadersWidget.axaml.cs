@@ -35,6 +35,8 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public string Exchange { get; private set; } = "";
     public string Root { get; private set; } = "";
     public decimal TickSize { get; private set; }
+    public double TickValue { get; private set; }
+    public double PointValue { get; private set; }
     public double InverseTickSize { get; private set; }
     public string TradingStatus { get; private set; } = "";
     public double Multiplier { get; private set; }
@@ -85,6 +87,8 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         Exchange = header.Exchange.ToString();
         Root = header.Root.ToString();
         TickSize = (decimal)header.TickSize;
+        TickValue = header.TickValue;
+        PointValue = header.PointValue;
         InverseTickSize = header.InverseTickSize;
         TradingStatus = header.TradingStatus.ToString();
         Currency = header.Currency.ToString();
@@ -170,6 +174,8 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["Root"] = r => r.Root,
         ["TradingStatus"] = r => r.TradingStatus,
         ["TickSize"] = r => r.TickSize.ToString(),
+        ["TickValue"] = r => r.TickValue.ToString(),
+        ["PointValue"] = r => r.PointValue.ToString(),
         ["InverseTickSize"] = r => r.InverseTickSize.ToString(),
         ["Multiplier"] = r => r.Multiplier.ToString(),
         ["MaturityDate"] = r => r.MaturityDate,

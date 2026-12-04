@@ -169,3 +169,5 @@ Mask Lifecycle Summary
   Historical trade on a side                                     Mask on that side -= min(trade_quantity, mask)
   A print of our own live order's aggression (OwnTakerTrade)     The same, and nothing else: it fills nobody
   Session close                                                  Mask = 0 on both sides
+
+PointValue (2026-12-04, see Spec.md "Profit is valued by PointValue"): ServerSimulator copies InstrumentDetails.PointValue into each instrument header. A scheduled tick-size change writes only TickSize and InverseTickSize: the point value does not depend on the tick size, so a future allocated after the change values a price move exactly as one allocated before it.

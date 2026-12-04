@@ -162,7 +162,7 @@ public partial class TransferPositionDialog : Window
     private void ShowPreviewRow(TransferBook transferBook, in PositionHeader positionHeader, Fill transferFill, TextBlock nameText, TextBlock beforeText, TextBlock afterText, TextBlock realizedText)
     {
         PositionHeader positionHeaderAfter = positionHeader;
-        positionHeaderAfter.OnFill(in transferFill, _instrument.UsdMultiplier);
+        positionHeaderAfter.OnFill(in transferFill, _instrument.UsdPointValue);
         nameText.Text = transferBook.Name;
         beforeText.Text = $"{positionHeader.Quantity:+0;-0;0}";
         afterText.Text = $"{positionHeaderAfter.Quantity:+0;-0;0}";

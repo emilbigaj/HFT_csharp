@@ -261,6 +261,12 @@ public class Server : IDisposable
                         OnControlRiskLimit(in controlRiskLimit);
                         break;
                     }
+                    case (byte)ControlType.RiskLimitRequest:
+                    {
+                        ref readonly RiskLimitRequest riskLimitRequest = ref MemoryMarshal.AsRef<RiskLimitRequest>(rdst);
+                        OnRiskLimitRequest(in riskLimitRequest);
+                        break;
+                    }
                     case (byte)ControlType.AlgoStatus:
                     {
                         ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rdst);
@@ -323,24 +329,56 @@ public class Server : IDisposable
 
     // CoreGroup thread only — the row's sole writer. Config fields in place under the seq bump; the working quantities live on
     // WorkingRisk, so an edit cannot rewind a reservation (see Spec.md). Strategy 0's (a server workspace's) is the firm's limit.
-    public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit)
+    public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit) => SetRiskLimit(controlRiskLimit.StrategyId, controlRiskLimit.NewRiskLimit());
+
+    // CoreGroup thread only — the request row's sole writer. A request replaces the one waiting; an answer counts only for the request
+    // it copies, and either answer clears the row, so it leaves every widget (see Spec.md "Risk limit requests").
+    public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest)
+    {
+        // Step 1: the request waiting on this strategy's row (strategy 0's asks for the firm's limit)
+        int strategyId = riskLimitRequest.StrategyId;
+        ref SharedArrayEntry<RiskLimitRequest> pendingEntry = ref _serverContext.GetRiskLimitRequest(strategyId, riskLimitRequest.RiskLimit.InstrumentId);
+        ref readonly RiskLimitRequest pending = ref pendingEntry.GetReadonlyRef();
+
+        // Step 2: a request replaces whatever was waiting, stamped so an answer can name it
+        if (riskLimitRequest.State == RiskLimitRequestState.Requested)
+        {
+            RiskLimitRequest stampedRequest = riskLimitRequest;
+            stampedRequest.RiskLimit.Timestamp = Clock.Now;
+            pendingEntry.Write(in stampedRequest);
+            return;
+        }
+
+        // Step 3: an answer to a request since replaced or already answered changes nothing
+        bool isAnswerToPending = pending.State == RiskLimitRequestState.Requested && pending.RiskLimit.Timestamp == riskLimitRequest.RiskLimit.Timestamp;
+        if (!isAnswerToPending)
+            return;
+
+        // Step 4: approved applies the waiting limits as an edit does; either answer clears the row
+        if (riskLimitRequest.State == RiskLimitRequestState.Approved)
+            SetRiskLimit(strategyId, in pending.RiskLimit);
+        pendingEntry.Write(new RiskLimitRequest());
+    }
+
+    // Sets a limit row's config fields from these limits and puts the row on record. CoreGroup thread only.
+    private void SetRiskLimit(int strategyId, in RiskLimit limits)
     {
         // Step 1: the row: the firm's for strategy 0, never a strategy's (the ServerStrategy's orders are manual, checked by the firm's alone)
-        int strategyId = controlRiskLimit.StrategyId;
+        int instrumentId = limits.InstrumentId;
         bool isServerRiskLimit = strategyId == OrderIdAllocator.ServerStrategyId;
-        ref SharedArrayEntry<RiskLimit> riskLimitEntry = ref isServerRiskLimit ? ref _serverContext.GetRiskLimit(controlRiskLimit.InstrumentId) : ref _serverContext.GetRiskLimit(strategyId, controlRiskLimit.InstrumentId);
+        ref SharedArrayEntry<RiskLimit> riskLimitEntry = ref isServerRiskLimit ? ref _serverContext.GetRiskLimit(instrumentId) : ref _serverContext.GetRiskLimit(strategyId, instrumentId);
 
         // Step 2: its config fields
         ref RiskLimit riskLimit = ref riskLimitEntry.GetRef();
         riskLimitEntry.AcquireLock();
-        riskLimit.MaxOrderQuantity = controlRiskLimit.MaxOrderQuantity;
-        riskLimit.MaxPositionQuantity = controlRiskLimit.MaxPositionQuantity;
-        riskLimit.MaxFillsPerSession = controlRiskLimit.MaxFillsPerSession;
+        riskLimit.MaxOrderQuantity = limits.MaxOrderQuantity;
+        riskLimit.MaxPositionQuantity = limits.MaxPositionQuantity;
+        riskLimit.MaxFillsPerSession = limits.MaxFillsPerSession;
         riskLimit.Timestamp = Clock.Now;
         riskLimitEntry.ReleaseLock();
 
         // Step 3: on record, where its file is read back at allocation
-        WriteToRecord(strategyId, _serverContext.GetInstrument(controlRiskLimit.InstrumentId).Header.CoreGroupId, in riskLimit);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.CoreGroupId, in riskLimit);
     }
 
     // Puts a server-owned row on record: strategy 0's (the server's) on the audit channel, Logging keeping it under <server>; any
@@ -391,13 +429,13 @@ public class Server : IDisposable
 
         // Step 3: both rows under both locks, acquired from-to and released in reverse, as OnFill does with its two rows
         int instrumentId = controlTransferPosition.InstrumentId;
-        double usdMultiplier = _serverContext.GetInstrument(instrumentId).UsdMultiplier;
+        double usdPointValue = _serverContext.GetInstrument(instrumentId).UsdPointValue;
         ref SharedArrayEntry<PositionHeader> fromPositionEntry = ref _serverContext.GetPositionHeader(controlTransferPosition.FromStrategyId, instrumentId);
         ref SharedArrayEntry<PositionHeader> toPositionEntry = ref _serverContext.GetPositionHeader(controlTransferPosition.ToStrategyId, instrumentId);
         fromPositionEntry.AcquireLock();
         toPositionEntry.AcquireLock();
-        fromPositionEntry.GetRef().OnFill(in fromFill, usdMultiplier);
-        toPositionEntry.GetRef().OnFill(in toFill, usdMultiplier);
+        fromPositionEntry.GetRef().OnFill(in fromFill, usdPointValue);
+        toPositionEntry.GetRef().OnFill(in toFill, usdPointValue);
         toPositionEntry.ReleaseLock();
         fromPositionEntry.ReleaseLock();
 
@@ -778,8 +816,8 @@ public class Server : IDisposable
         {
             int instrumentId = fill.OrderHeader.OrderId.InstrumentId;
             Instrument instrument = _serverContext.GetInstrument(instrumentId);
-            _serverContext.GetPositionHeader(instrumentId).GetRef().OnFill(in fill, instrument.UsdMultiplier);
-            _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef().OnFill(in fill, instrument.UsdMultiplier);
+            _serverContext.GetPositionHeader(instrumentId).GetRef().OnFill(in fill, instrument.UsdPointValue);
+            _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef().OnFill(in fill, instrument.UsdPointValue);
             _riskLayer.OnFill(in fill);
         }
 

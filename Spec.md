@@ -2714,6 +2714,7 @@ are quoted in cents a bushel — ZC's tick of 0.25 is a quarter of a cent — so
 dollars, 100× too big. The Refinitiv catalog at `Z:\InstrumentDetails` labels them `USc` correctly; the Databento catalog
 the simulator actually reads labels them `USD`. The two disagree, and until the Databento import writes `USc` the grains
 are untouched by this work: `USD` has rate 1.0, so they compute exactly what they computed before. No regression, no fix.
+(Superseded 2026-12-04: profit is now valued by `PointValue`; see "Profit is valued by PointValue".)
 
 The header carries the **currency**, which is a fact about the contract and never changes; a separate shared array carries
 the **rate**, which is volatile. That split is the whole design: one write to a rate row revalues every instrument in that
@@ -2736,13 +2737,14 @@ hash moves again — which costs nothing here, since the currency work itself ha
 covers both. A server that already holds a 16-row region must have it deleted while stopped: `CreateOrOpenShared`
 refuses a region of another length. A mixed-currency spread needs no rule of its own — NKD–NIY is tag 15 `USD` with one
 USD leg and one JPY leg, and since a fill posts under its own leg's `InstrumentId`, `Server.OnFill` already takes that
-leg's `UsdMultiplier`.
+leg's `UsdPointValue`.
 
-`Instrument.UsdMultiplier` is `Multiplier` times its currency's row, read live and never cached, because a GUI open for a
+`Instrument.UsdPointValue` (named `UsdMultiplier` before 2026-12-04) is `PointValue` times its currency's row, read live
+and never cached, because a GUI open for a
 week must see a new rate; `GetValue` goes through it, so `GetProfit` and every caller convert without knowing it. The
 instrument is handed its rate entry at construction, as it already is its header entry — `Data` cannot reference
 `Provider`, and it is one load with no lookup on a path that runs per fill. `PositionHeader.OnFill` takes the converted
-multiplier, so `RealizedProfit` banks in dollars at the rate that applied when it was earned and never moves again, which
+point value, so `RealizedProfit` banks in dollars at the rate that applied when it was earned and never moves again, which
 is what the clearer does when it sweeps the day's yen; floating P&L revalues at the current rate, because it should.
 `Currency.USD = 0` is deliberate: an unstamped header reads dollars, exactly what every header meant before.
 
@@ -2760,7 +2762,7 @@ currency has no rate rather than pricing it at zero. The test is `!(usdRate > 0)
 comparison against NaN is false and the `<= 0` form would let a missing rate straight through; NaN means the file is empty
 and 0 means nothing ever wrote the row, and one test catches both. In `AllocateInstrument` it sits above
 `AcquireLock()`, beside the `InstrumentIds.IsFull` throw: a throw past the lock would leave the `ServerHeader` row
-mid-write forever. Nothing checks on the hot path — in `Server.OnFill` the `UsdMultiplier` expression is evaluated between
+mid-write forever. Nothing checks on the hot path — in `Server.OnFill` the `UsdPointValue` expression is evaluated between
 `AcquireLock()` on two position rows and their release, where a throw would brick both rows for every reader.
 
 Hot path: one extra 8-byte load and one multiply per profit figure, no allocation. Risk limits are quantity-only, so no
@@ -3429,6 +3431,106 @@ files hold secrets and live under the directories root, outside source control.
 - **Not built (the user's plan, 2026-12-02):** a strategy's own `Telegram` folder, so its alerts go to its own chat, and
   a `Notification` channel for info messages a strategy sends through Logging. Each is a file plus a
   `GetTelegramFilePath(folder, channel)` call in Logging.
+
+## Profit is valued by PointValue; Multiplier stays the contract size (2026-12-04)
+
+Profit was the price move times `Multiplier`, and `Multiplier` is the contract's size in its own unit: 500 bushels for
+MZC, $100 000 of face for ZN. That is money only when the price is quoted in the currency per that unit. It is not for a
+product quoted in cents (ZC, ZS, ZW, ZL, MZC, MZS, MZW, MZL, LE, HE, GF) or in percent of face (ZN, ZB, ZF): each was
+100× too big. MZC bought 2 at 450.00 and sold at 453.00 read 3 × 500 × 2 = 3 000; the truth is 3 × $5 × 2 = $30. The
+contract size and what a price move is worth are different facts, and both are kept.
+
+- `InstrumentHeader.PointValue` sits right after `TickSize` (@32): what a price move of 1.0 is worth in the contract's
+  `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. The nine fields after it move by 8 bytes — `InverseTickSize`
+  @40, `DisplayFactor` @48, `InstrumentHeaderId` @56, `InstrumentId` @60, `ExchangeInstrumentId` @64, `ProductGroupRoot`
+  @68, `TradingStatusTimestamp` @72, `Currency` @80, `ExchangeFee` @81, `ClearingFee` @89 — and the struct stays 128
+  bytes, so no overlay changes size. `DisplayFactor` stays: the C++ CME server uses it.
+- Why the point value is stored and not the tick's worth: the tick value is `PointValue × TickSize`, not a fact of its
+  own, and a contract's tick size changes over its life (the catalog holds the first tick size and a schedule of
+  changes). A stored tick value must be rescaled at every change, in the import, in the catalog's replay and in the
+  simulator, and one miss halves or doubles every profit figure. SR3's tick halves from 0.005 to 0.0025 and its tick
+  value from 12.50 to 6.25; its point value is 2 500 throughout. So `InstrumentHeader.TickValue` is that product,
+  derived and never stored or serialized, and cannot disagree with the tick size; the Instrument Headers widget shows
+  both. (First built the same day as a stored `TickValue` with the rescaling, and replaced before it was committed, on
+  the Databento import's finding.)
+- `Multiplier` is unchanged everywhere: the catalog, `FutureHeader`, `LeggedHeader`, `Instrument.Multiplier`, the
+  Instrument Headers column. It means the contract size, and hedge ratios (lots of one contract per lot of another)
+  compare it.
+- `Instrument.PointValue` is the header's, read once in the `Future` constructor, because profit reads it per fill and
+  it never changes for a contract. Spreads and Forex keep 1.0, as their `Multiplier` always was; a spread's fills post
+  to its legs.
+- `UsdMultiplier` is renamed `UsdPointValue` (`PointValue` × the currency's rate), since it is no longer the multiplier.
+  `GetValue`, `GetProfit`, both `PositionHeader.OnFill` calls in `Server.OnFill`, the position transfer and the markouts
+  go through it. Per fill the cost is what it was: one field times the rate, no allocation.
+- `ServerContext.AllocateInstrument` refuses a future whose `PointValue` is not positive
+  (`ThrowIfPointValueIsNotValid`, beside the exchange-rate check and above the lock; `!(x > 0)`, so NaN is refused too).
+  There is no fallback to `Multiplier`: it would keep the grains 100× wrong without a word. Until the Databento import
+  writes `PointValue` and the catalog is regenerated, a backtest refuses every future.
+- The simulator copies `InstrumentDetails.PointValue` into the header. A scheduled tick-size change touches only
+  `TickSize` and `InverseTickSize`, in the simulator and in `InstrumentDetails.OnInstrumentDetail` alike.
+- Where `PointValue` comes from (the Databento import, a separate codebase): a point value per product in its config.
+  Databento's `min_price_increment_amount ÷ display_factor` is a tick value and agrees with the contract specs for most
+  products (ES 12.50, NQ 5, CL 10, GC 10, HG 12.50, LE 10, ZL 6, MZC 2.50, NIY ¥2 500, 6E 6.25), but not for ZC, ZS, ZW,
+  ZO and KE (it gives 1, the truth is 12.50), XC, XK and XW (0.01 for 1.25), ZN, ZB and ZF (0.001 or less) or SI (5 for
+  25); the Databento session counts 45 such roots of 308, among them ZT, UB, 6S, 6M, TTF and the trade-at-settlement
+  variants, and every spread row is empty. Those take CME's published specs. Its update binaries must be rebuilt on the
+  new `Data.dll` before anything writes the field, or each re-save of a catalog file drops it; and every catalog file,
+  expired contracts included, needs a one-off backfill.
+- `Currency.USc` (above) has no job once the grains carry `USD` and a real `PointValue`. The value stays, because it is
+  on the wire, and its 0.01 rate is still seeded.
+- For everything traded today (equity index, Nikkei, FX) the point value equals the multiplier, so their figures do not
+  change.
+- Verified in a scratch program on the built libraries: the offsets above, as measured; MZC Multiplier 500, PointValue 5,
+  derived TickValue 2.50, 2 lots 450 → 453 = $30; ES 50, 50 and 12.50; ZN Multiplier 100 000, PointValue 1 000, derived
+  TickValue 15.625, half a point on 1 lot = $500; a future with `PointValue` 0 refused with the message, and the next
+  future allocated normally after it; a scheduled halving of a 0.25 tick left `PointValue` at 50 and the derived
+  TickValue went from 12.50 to 6.25, and the instrument allocated after it read PointValue 50; the header's JSON holds
+  `PointValue` and no `TickValue`; a catalog file without `PointValue` reads 0.
+
+## Risk limit requests (2026-12-04)
+
+A workspace can ask for new limits instead of setting them, and a workspace answers the ask. It is a process, not a
+permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets a limit at once in every workspace.
+
+- `RiskLimitRequest` (`Provider/Allocate.cs`, `ControlType.RiskLimitRequest = 203`) carries `ClientId` (the GUI that
+  sent it), `StrategyId` (the limit asked for: 0 the firm's, otherwise that strategy's), `State` (`None` 0, `Requested`
+  1, `Approved` 2, `Denied` 3) and a `RiskLimit` holding the limits asked for, 0s and `Timestamp` MinValue until the
+  server stamps it. It travels on the instrument's execution channel, like `ControlRiskLimit`, so the CoreGroup thread
+  that owns the limit row also owns the request row. `State` is written by name in the audit, so renaming a value breaks
+  old audit lines.
+- The waiting request lives in `<server>/RiskLimitRequests`: one row per strategy and instrument, indexed like
+  `LocalRiskLimits` and created right after it, strategy 0's row being the firm's. The server's CoreGroup thread is its
+  only writer; every context reads it (`GetRiskLimitRequest(instrumentId)` is the context's own principal's), and the
+  Mirror copies it like any other array. A blank row is written at position allocation, beside the limit row, so a
+  reused row never shows the request its last owner left.
+- `Server.OnRiskLimitRequest`: a `Requested` replaces whatever was waiting and is stamped `Clock.Now`. `Approved` and
+  `Denied` are copies of the request they answer (`RiskLimitRequest.NewAnswer`), and count only while the row still
+  waits with the same stamp, so an answer to a request since replaced or already answered changes nothing. Approved
+  applies the waiting limits through `SetRiskLimit`, the write `OnControlRiskLimit` makes (one `.risklimit` line, as
+  an edit writes); either answer clears the row, so it leaves every widget showing it on that widget's next refresh.
+  Example: a strategy asks for MaxPosition 20 at 10:00:00 and the desk sees 20; it asks for 50 at 10:00:01; the desk's ✓
+  on the 20 at 10:00:01.1 carries the 10:00:00 stamp and is ignored; the 50 stays waiting and shows on the next refresh.
+- The Risk Limits widget's row menu has "Request RiskLimit" under "Edit RiskLimit": the same dialog, the request built
+  from its result by `ControlRiskLimit.NewRiskLimitRequest()`. `OnControlRiskLimit` and an approval share
+  `SetRiskLimit(strategyId, in RiskLimit)`, fed by `ControlRiskLimit.NewRiskLimit()` and by the waiting row.
+- The Risk Limit Requests widget lists the principal's waiting requests on the rows Risk Limits lists
+  (`Primary.PositionIds`), refreshed every 250 ms: a strategy workspace its strategy's, a server workspace the firm's.
+  Each row shows the limits now beside the limits asked for, with ✓ and ✗; ✓ All and ✗ All above the grid answer every
+  row shown. The row buttons sit in a cell template, and their clicks bubble to one handler on the grid.
+- Accepted: a waiting request is not reloaded after a server restart; the strategy asks again. Every request and answer
+  is in the sending GUI's audit. Two requests on one row stamped in the same nanosecond would share a stamp, so an
+  answer to the first would answer the second; that needs a simulation whose clock does not move between them.
+- Verified in a scratch program on the built libraries, on the real path (a strategy client; a strategy workspace and a
+  server workspace, each window showing Risk Limits and Risk Limit Requests; their manual clients; the socket; the
+  server's CoreGroup read), 19 checks, all passed: a request waits, stamped; a new one overwrites it with a new stamp
+  and leaves the firm's row alone; an approval of the overwritten one changes nothing; each widget shows only its own
+  principal's requests (2 and 0, then 2 and 2); a row's ✓ applies the limits and clears the row; a second approval of
+  an answered request changes nothing; a row's ✗ clears the row and leaves the limit; ✓ All applies both of the
+  strategy's; ✗ All clears both of the firm's and leaves its limits; both widgets are then empty; Edit still applies at
+  once; the server workspace's ✓ sets the firm's limit. The `.risklimit` files gained exactly one line per applied
+  change (strategy MZC 3, strategy ES 1, firm ES 1) and none for a denied, stale or repeated answer; the strategy GUI's
+  audit holds all 11 requests and answers. Layout measured: 41 bytes, `ClientId` @4, `StrategyId` @8, `State` @12,
+  `RiskLimit` @13.
 
 ## Open items
 

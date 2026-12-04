@@ -239,6 +239,9 @@ public sealed class LocalMirror
             case (byte)ControlType.RiskLimit:
                 manualClient.OnControlRiskLimit(in MemoryMarshal.AsRef<ControlRiskLimit>(message));
                 break;
+            case (byte)ControlType.RiskLimitRequest:
+                manualClient.OnRiskLimitRequest(in MemoryMarshal.AsRef<RiskLimitRequest>(message));
+                break;
             case (byte)ControlType.TransferPosition:
                 manualClient.OnControlTransferPosition(in MemoryMarshal.AsRef<ControlTransferPosition>(message));
                 break;

@@ -1,0 +1,66 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Widget"
+             x:Class="Widget.RiskLimitRequestsWidget"
+             x:DataType="local:WidgetRiskLimitRequest">
+
+	<UserControl.Styles>
+		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
+	</UserControl.Styles>
+
+	<DockPanel>
+		<StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="4" Margin="2">
+			<Button Content="✓ All" Click="OnApproveAllClick" ToolTip.Tip="Approve every request shown"/>
+			<Button Content="✗ All" Click="OnDenyAllClick" ToolTip.Tip="Deny every request shown"/>
+		</StackPanel>
+
+		<DataGrid x:Name="RiskLimitRequestsGrid"
+				  Background="Transparent"
+				  AutoGenerateColumns="False"
+				  IsReadOnly="True"
+				  GridLinesVisibility="All"
+				  BorderThickness="1"
+				  BorderBrush="Gray"
+				  RowBackground="White"
+				  HeadersVisibility="Column"
+				  CanUserSortColumns="True"
+				  CanUserResizeColumns="True"
+				  CanUserReorderColumns="True"
+				  MinColumnWidth="80"
+				  RowHeight="24">
+
+			<DataGrid.Styles>
+				<Style Selector="DataGridRow:nth-child(2n)">
+					<Setter Property="Background" Value="#F0F0F0" />
+				</Style>
+			</DataGrid.Styles>
+
+			<DataGrid.ContextMenu>
+				<ContextMenu Opened="OnContextMenuOpened" />
+			</DataGrid.ContextMenu>
+
+			<DataGrid.Columns>
+				<DataGridTemplateColumn Header="Answer" Width="Auto">
+					<DataGridTemplateColumn.CellTemplate>
+						<DataTemplate x:DataType="local:WidgetRiskLimitRequest">
+							<StackPanel Orientation="Horizontal" Spacing="2">
+								<Button Content="✓" Tag="Approved" Padding="6,0" ToolTip.Tip="Approve"/>
+								<Button Content="✗" Tag="Denied" Padding="6,0" ToolTip.Tip="Deny"/>
+							</StackPanel>
+						</DataTemplate>
+					</DataGridTemplateColumn.CellTemplate>
+				</DataGridTemplateColumn>
+				<DataGridTextColumn Header="ShortSymbol"                 Binding="{Binding ShortSymbol}" SortMemberPath="ShortSymbol"                                 Width="Auto"/>
+				<DataGridTextColumn Header="Symbol"                      Binding="{Binding Symbol}" SortMemberPath="Symbol"                                           Width="Auto" IsVisible="False"/>
+				<DataGridTextColumn Header="InstrumentId"                Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId"                               Width="Auto" IsVisible="False"/>
+				<DataGridTextColumn Header="MaxOrderQuantity"            Binding="{Binding MaxOrderQuantity}" SortMemberPath="MaxOrderQuantity"                       Width="Auto"/>
+				<DataGridTextColumn Header="RequestedMaxOrderQuantity"   Binding="{Binding RequestedMaxOrderQuantity}" SortMemberPath="RequestedMaxOrderQuantity"     Width="Auto"/>
+				<DataGridTextColumn Header="MaxPositionQuantity"         Binding="{Binding MaxPositionQuantity}" SortMemberPath="MaxPositionQuantity"                 Width="Auto"/>
+				<DataGridTextColumn Header="RequestedMaxPositionQuantity" Binding="{Binding RequestedMaxPositionQuantity}" SortMemberPath="RequestedMaxPositionQuantity" Width="Auto"/>
+				<DataGridTextColumn Header="MaxFillsPerSession"          Binding="{Binding MaxFillsPerSession}" SortMemberPath="MaxFillsPerSession"                   Width="Auto"/>
+				<DataGridTextColumn Header="RequestedMaxFillsPerSession" Binding="{Binding RequestedMaxFillsPerSession}" SortMemberPath="RequestedMaxFillsPerSession" Width="Auto"/>
+				<DataGridTextColumn Header="RequestTimestamp"            Binding="{Binding RequestTimestamp}" SortMemberPath="RequestTimestamp"                       Width="*"/>
+			</DataGrid.Columns>
+		</DataGrid>
+	</DockPanel>
+</UserControl>

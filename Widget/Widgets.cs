@@ -31,6 +31,7 @@ public static class Widgets
         nameof(SendOrderWidget) => new SendOrderWidget(workspaceContext),
         nameof(InstrumentHeadersWidget) => new InstrumentHeadersWidget(workspaceContext),
         nameof(RiskLimitsWidget) => new RiskLimitsWidget(workspaceContext),
+        nameof(RiskLimitRequestsWidget) => new RiskLimitRequestsWidget(workspaceContext),
         nameof(MessageEfficiencyWidget) => new MessageEfficiencyWidget(workspaceContext),
         nameof(RateLimitWidget) => new RateLimitWidget(workspaceContext),
         nameof(MarkoutsWidget) => new MarkoutsWidget(workspaceContext.Primary),

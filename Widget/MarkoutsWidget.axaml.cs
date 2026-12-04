@@ -201,7 +201,7 @@ public sealed class WidgetMarkoutGroup(string group, Duration markoutDuration) :
 
     /// Adds one observation of a fill: how far, in price, the measured value stood from what it is measured against, in
     /// the fill's favour.
-    public void Add(MarkoutFill markoutFill, double points, double tickSize, double usdMultiplier)
+    public void Add(MarkoutFill markoutFill, double points, double tickSize, double usdPointValue)
     {
         // Step 1: an observation with no quote, or no fair value, is not counted
         if (double.IsNaN(points))
@@ -214,7 +214,7 @@ public sealed class WidgetMarkoutGroup(string group, Duration markoutDuration) :
         Quantity += absQuantity;
         TicksTotal += ticks * absQuantity;
         _ticksSquaredTimesQuantity += ticks * ticks * absQuantity;
-        UsdTotal += points * usdMultiplier * absQuantity;
+        UsdTotal += points * usdPointValue * absQuantity;
         _markoutObservations.Add(new MarkoutObservation(markoutFill, points));
 
         // Step 3: the fill joins its bucket of time: the bucket's old share comes out of the three sums and its new share goes in
@@ -568,7 +568,7 @@ public sealed partial class MarkoutsWidget : UserControl, IWidget, IDisposable
                 Rows.Add(widgetMarkoutGroup);
                 _hasNewRow = true;
             }
-            widgetMarkoutGroup.Add(markoutFill, fill.Sign * (valuePrice - referencePrice), instrument.TickSize, instrument.UsdMultiplier);
+            widgetMarkoutGroup.Add(markoutFill, fill.Sign * (valuePrice - referencePrice), instrument.TickSize, instrument.UsdPointValue);
         }
     }
 

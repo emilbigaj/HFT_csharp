@@ -241,6 +241,7 @@ public abstract class Context
     protected readonly SharedArray<PositionHeader> _localPositionHeaders;
     protected readonly SharedArray<RiskLimit> _serverRiskLimits;             // the firm's limit, every order the server reads
     protected readonly SharedArray<RiskLimit> _localRiskLimits;              // the strategy's limit, its own algo orders
+    protected readonly SharedArray<RiskLimitRequest> _riskLimitRequests;     // each strategy's waiting request for new limits, strategy 0's for the firm's; the server's CoreGroup thread writes
     protected readonly SharedArray<WorkingRisk> _serverWorkingRisks;         // every order on the instrument, written by the server's RiskLayer
     protected readonly SharedArray<WorkingRisk> _localWorkingRisks;          // the strategy's own orders, written by its RiskLayer
 
@@ -325,6 +326,7 @@ public abstract class Context
         _serverRiskLimits = NewSharedArray<RiskLimit>(serverName / "ServerRiskLimits", serverHeader.InstrumentIds.Length, ServerAccess);
         // The server loads and edits every row, a strategy's RiskLayer reads its own
         _localRiskLimits = NewSharedArray<RiskLimit>(serverName / "LocalRiskLimits", serverHeader.LocalPositionsCapacity, ServerAccess, false);
+        _riskLimitRequests = NewSharedArray<RiskLimitRequest>(serverName / "RiskLimitRequests", serverHeader.LocalPositionsCapacity, ServerAccess, false);
         _serverWorkingRisks = NewSharedArray<WorkingRisk>(serverName / "ServerWorkingRisks", serverHeader.InstrumentIds.Length, ServerAccess);
         // Under the server's name so the Mirror copies them to a remote desk. Why writable on both sides: the server seeds each row at allocation, the strategy moves it
         _localWorkingRisks = NewSharedArray<WorkingRisk>(serverName / "LocalWorkingRisks", serverHeader.LocalPositionsCapacity, ServerAccess == Access.Write ? Access.Write : ClientAccess, false);
@@ -499,6 +501,12 @@ public abstract class Context
     // Any strategy's limit on the instrument: the server loads and edits them; read-only on a client.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<RiskLimit> GetRiskLimit(int clientId, int instrumentId) => ref _localRiskLimits.GetEntry(GetLocalPositionIndex(clientId, instrumentId));
+
+    // A strategy's waiting request for new limits on the instrument, strategy 0's for the firm's: the server writes it, every context reads it.
+    public ref SharedArrayEntry<RiskLimitRequest> GetRiskLimitRequest(int strategyId, int instrumentId) => ref _riskLimitRequests.GetEntry(GetLocalPositionIndex(strategyId, instrumentId));
+
+    // This context's own waiting request: its strategy's on a client, the firm's on the server.
+    public ref SharedArrayEntry<RiskLimitRequest> GetRiskLimitRequest(int instrumentId) => ref GetRiskLimitRequest(StrategyId, instrumentId);
 
     // This context's own exposure, the one its RiskLayer moves and checks: the firm's on the server, the strategy's on a client.
     public abstract ref SharedArrayEntry<WorkingRisk> GetWorkingRisk(int instrumentId);
@@ -1032,6 +1040,14 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"ServerContext.ThrowIfExchangeRateIsNotValid({currency}): rate is {usdRate}, must be greater than 0; add {currency}.exchangerate to the server's ExchangeRates folder and restart.");
     }
 
+    // A future's point value must be positive: 0 means its catalog file was imported before PointValue existed.
+    private static void ThrowIfPointValueIsNotValid(in InstrumentHeader header)
+    {
+        // Why only a future: a spread's fills post to its legs, so its own point value prices nothing
+        if (header.InstrumentType == InstrumentType.Future && !(header.PointValue > 0))
+            throw new InvalidOperationException($"ServerContext.ThrowIfPointValueIsNotValid({header.Root}): PointValue is {header.PointValue}, must be greater than 0; re-import its InstrumentDetails with a PointValue.");
+    }
+
     public static void ThrowIfInvalidServerName(FileSystemPath serverName)
     {
         string validDirectoryPath = GetDirectoryPath("");
@@ -1225,6 +1241,7 @@ public sealed class ServerContext : Context
         }
         // The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
         ThrowIfExchangeRateIsNotValid(header.Currency, GetExchangeRate(header.Currency).GetReadonlyRef());
+        ThrowIfPointValueIsNotValid(in header);
         instrumentId = serverHeader.InstrumentIds.LowestClear;
 
         serverHeaderEntry.AcquireLock();
@@ -1330,6 +1347,7 @@ public sealed class ServerContext : Context
         // Why the server seeds it too: the row is then readable (a remote desk's Risk Limits) before the strategy first runs; the strategy reseeds it at its start
         _localWorkingRisks.GetEntry(GetLocalPositionIndex(clientId, instrumentId)).Write(new WorkingRisk { Position = positionHeader.Quantity });
         GetRiskLimit(clientId, instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(clientName, symbology.Symbol).ToString(), instrumentId));
+        GetRiskLimitRequest(clientId, instrumentId).Write(new RiskLimitRequest());   // Why: a reused row must not show the request its last owner left
 
         ref SharedArrayEntry<Bitset64> positionIdsEntry = ref GetPositionIdsByClientId(clientId);
         positionIdsEntry.AcquireLock();

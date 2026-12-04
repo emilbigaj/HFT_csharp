@@ -207,6 +207,7 @@ public sealed class InstrumentDetails
         }
     }
     public double InverseTickSize => _inverseTickSize;
+    public double PointValue { get; set; }   // what a price move of 1.0 is worth, in Currency (ES 50, MZC 5); 0 = not imported, and allocation refuses the future
 
     /// <summary>Fill allocation at a price level — not FIFO for ~3,100 CME contracts, which changes queue modelling.</summary>
     public MatchType MatchType { get; set; } = MatchType.Unknown;

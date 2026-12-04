@@ -15,6 +15,7 @@ public interface IManualClient : IDisposable
     void OnAllocatePosition(int instrumentHeaderId);     // the instrument, then this client's position in it
     void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus);
     void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit);
+    void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest);
     void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition);
     void WriteSocket();
     void ReadSocket();
@@ -83,6 +84,8 @@ public sealed class RemoteClient : IManualClient
     public void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus) => _clientSocket.Write(in controlAlgoStatus);
 
     public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit) => _clientSocket.Write(in controlRiskLimit);
+
+    public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest) => _clientSocket.Write(in riskLimitRequest);
 
     public void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition) => _clientSocket.Write(in controlTransferPosition);
 

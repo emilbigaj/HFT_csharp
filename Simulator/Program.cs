@@ -132,6 +132,7 @@ namespace Simulator
                 Exchange = "XCME",
                 Root = "ES",
                 TickSize = 0.25,
+                PointValue = 50,
                 MaturityDate = Timestamp.MaxValue
             };
 

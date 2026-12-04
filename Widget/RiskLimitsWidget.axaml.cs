@@ -160,12 +160,14 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         {
             contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetRiskLimit.ShortSymbol));
             contextMenu.Items.Add(new Separator());
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Edit RiskLimit", "✏", async () => await EditRiskLimit(widgetRiskLimit)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Edit RiskLimit", "✏", async () => await EditRiskLimit(widgetRiskLimit, isRequest: false)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Request RiskLimit", "✉", async () => await EditRiskLimit(widgetRiskLimit, isRequest: true)));
         }
     }
 
-    /// Opens the edit dialog on the instrument's current limits and sends the edit to the server as a ControlRiskLimit; logs a failure.
-    private async System.Threading.Tasks.Task EditRiskLimit(WidgetRiskLimit widgetRiskLimit)
+    /// Opens the edit dialog on the instrument's current limits and sends the edit to the server: applied at once as a
+    /// ControlRiskLimit, or left waiting for an answer as a RiskLimitRequest; logs a failure.
+    private async System.Threading.Tasks.Task EditRiskLimit(WidgetRiskLimit widgetRiskLimit, bool isRequest)
     {
         // Why the catch: a failed edit must not take down the GUI; it is logged and the limits stay as they were
         try
@@ -184,7 +186,10 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             ControlRiskLimit controlRiskLimit = editedControlRiskLimit.Value;
             controlRiskLimit.ClientId = _context.Manual.Context.ClientId;
             controlRiskLimit.StrategyId = _context.Primary.StrategyId;
-            _context.Manual.OnControlRiskLimit(in controlRiskLimit);
+            if (isRequest)
+                _context.Manual.OnRiskLimitRequest(controlRiskLimit.NewRiskLimitRequest());
+            else
+                _context.Manual.OnControlRiskLimit(in controlRiskLimit);
         }
         catch (Exception exception)
         {

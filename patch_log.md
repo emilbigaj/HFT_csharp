@@ -4,6 +4,52 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-04 — Risk limit requests: ask for limits, answer the ask
+
+- `Provider/Allocate.cs` — `ControlType.RiskLimitRequest = 203`, `RiskLimitRequestState` (None 0, Requested 1,
+  Approved 2, Denied 3) and the `RiskLimitRequest` struct with `NewAnswer`; `ControlRiskLimit` gains `NewRiskLimit` and
+  `NewRiskLimitRequest`.
+- `Provider/Context.cs` — `<server>/RiskLimitRequests`, created right after `LocalRiskLimits`, the two
+  `GetRiskLimitRequest` getters, and a blank row written at position allocation.
+- `Provider/Server.cs` — `OnRiskLimitRequest` on the execution channel's switch; `OnControlRiskLimit` and an approval
+  share the new `SetRiskLimit`.
+- `Provider/Client.cs`, `Provider/RemoteClient.cs`, `Mirror/LocalMirror.cs`, `Logging/LoggingServer.cs` — sending it
+  from a GUI or a remote desk, and its audit line.
+- `Widget/RiskLimitsWidget.axaml.cs` — "Request RiskLimit" under "Edit RiskLimit"; `Widget/RiskLimitRequestsWidget`
+  (new) with a row ✓/✗ and ✓ All/✗ All; registered in `Widgets.cs`, the desk's Widgets menu and the phone's list.
+- Why: the user's process for changing limits (see Spec.md "Risk limit requests"). No permission checks: anyone may
+  request or answer, and Edit stays everywhere.
+- Breaks: the new shared array moves every later array id, so the Mirror's layout hash changes and C#, C++ and every
+  Mirror end deploy together (already required by P54 to P57). C++: P58.
+- Tested: the full solution builds; a scratch program on the real path with two workspace windows, 19 checks, all
+  passed (Spec.md). Not tested: a remote desk, the phone, the C++ side.
+
+## 2026-12-04 — Profit is valued by PointValue; Multiplier stays the contract size
+
+- `Data/Instrument.cs` — `InstrumentHeader.PointValue` right after `TickSize` (@32; the nine fields after it move by 8,
+  the struct stays 128; `DisplayFactor` kept), and `InstrumentHeader.TickValue` derived from it (`PointValue ×
+  TickSize`, not serialized). `Instrument.PointValue` is the header's, read in the `Future` constructor;
+  `UsdMultiplier` renamed `UsdPointValue`, and `GetValue` goes through it. `Multiplier` is unchanged: the contract size.
+- `Execution/Order.cs`, `Provider/Server.cs`, `Widget/MarkoutsWidget.axaml.cs`, `Widget/TransferPositionDialog.axaml.cs`
+  — the rename (`PositionHeader.OnFill` takes `usdPointValue`).
+- `Provider/Context.cs` — `AllocateInstrument` refuses a future whose `PointValue` is not positive
+  (`ThrowIfPointValueIsNotValid`).
+- `Data/InstrumentDetails.cs`, `Simulator/ServerSimulator.cs` — the catalog's `PointValue`, copied into the header.
+  `Simulator/Program.cs` — its test ES has `PointValue = 50`.
+- `Widget/InstrumentHeadersWidget` — TickValue and PointValue columns beside TickSize.
+- Why: profit was price move × contract size, 100× too big for every product quoted in cents (grains, ZL, livestock) or
+  in percent of face (ZN, ZB, ZF). Why the point value and not the tick value: a tick value has to be rescaled whenever
+  the tick size changes; first built that way the same day and replaced before commit. See Spec.md "Profit is valued by
+  PointValue".
+- Breaks: every backtest refuses every future until the Databento import writes `PointValue` and the catalog is
+  regenerated (its plan is in Spec.md). `PRODUCTION_Forex` (`FxMaker/HedgeLeg.cs:138`, `MonthLeg.cs:88` and `:94`) reads
+  `UsdMultiplier` and stops compiling once Staging is rebuilt; it becomes `UsdPointValue`. Recommended, same numbers for
+  what they trade today: the fee-in-price divisions (`fee / Multiplier`) in MicroOutright, SecondMicroOutright,
+  SecondOutrightBackup, Nikkei_Testing and SecondOutright's HalfSpreadModel, and Nikkei's DailyReport cash, should use
+  `PointValue`. C++: P57. C#, C++ and every Mirror end deploy together (the header's field offsets move).
+- Tested: the full solution builds; the scratch check recorded in Spec.md. Not tested: a backtest (none can run until
+  the catalog has `PointValue`), the C++ side.
+
 ## 2026-12-04 — Two faults found by the full test pass, fixed
 
 - `Provider/Server.cs` — `LoadPositions()` allocates a stopped strategy's instrument with its admin reply. Without the

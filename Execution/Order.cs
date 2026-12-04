@@ -584,7 +584,7 @@ public struct PositionHeader()
 
     // RealizedProfit banks in dollars at the rate that applied when it was earned, as the clearer sweeps the day's yen: a
     // realized figure never changes afterwards, so an audit line means the same tomorrow (see Spec.md).
-    public void OnFill(in Fill fill, double usdMultiplier)
+    public void OnFill(in Fill fill, double usdPointValue)
     {
         int quantity = fill.Quantity;
         double price = fill.Price;
@@ -605,7 +605,7 @@ public struct PositionHeader()
         {
             // Opposite-side trade: close some or all of the existing position
             int closed = Math.Min(Math.Abs(oldQty), Math.Abs(quantity));
-            double pnl = (price - AvgPrice) * closed * oldSide * usdMultiplier;
+            double pnl = (price - AvgPrice) * closed * oldSide * usdPointValue;
             RealizedProfit += pnl;
 
             if (newQty == 0)

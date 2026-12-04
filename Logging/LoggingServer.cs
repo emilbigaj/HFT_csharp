@@ -129,6 +129,7 @@ public class ClientSocketReader : IReader
             case (byte)OrderType.MessageEfficiency:
             case (byte)ControlType.AlgoStatus:
             case (byte)ControlType.RiskLimit:
+            case (byte)ControlType.RiskLimitRequest:
             case (byte)ControlType.TransferPosition:
                 return @default; // requests and message-efficiency rows carry no timestamp: sort at the high-water mark, arrival order kept
             default:
@@ -1151,6 +1152,13 @@ public class AuditWriter : ObjectWriter
                     ref readonly ControlRiskLimit controlRiskLimit = ref MemoryMarshal.AsRef<ControlRiskLimit>(rsrc);
                     string symbol = GetSymbol(controlRiskLimit.InstrumentId);
                     string json = Json.SerializeToLine(controlRiskLimit);
+                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                }
+            case (byte)ControlType.RiskLimitRequest:
+                {
+                    ref readonly RiskLimitRequest riskLimitRequest = ref MemoryMarshal.AsRef<RiskLimitRequest>(rsrc);
+                    string symbol = GetSymbol(riskLimitRequest.RiskLimit.InstrumentId);
+                    string json = Json.SerializeToLine(riskLimitRequest);
                     return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
                 }
             case (byte)ControlType.TransferPosition:

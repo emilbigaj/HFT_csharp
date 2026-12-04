@@ -23,6 +23,7 @@ public enum ControlType : byte
     AlgoStatus = 200,
     RiskLimit = 201,
     TransferPosition = 202,
+    RiskLimitRequest = 203,
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -98,6 +99,55 @@ public struct ControlRiskLimit()
     public int MaxOrderQuantity = 0;
     public int MaxPositionQuantity = 0;
     public int MaxFillsPerSession = 0;
+
+    /// These limits as an unstamped limit row for the instrument.
+    public readonly RiskLimit NewRiskLimit() => new(InstrumentId)
+    {
+        MaxOrderQuantity = MaxOrderQuantity,
+        MaxPositionQuantity = MaxPositionQuantity,
+        MaxFillsPerSession = MaxFillsPerSession,
+    };
+
+    /// The same limits on the same row as a request, left waiting for an answer instead of applied.
+    public readonly RiskLimitRequest NewRiskLimitRequest() => new()
+    {
+        ClientId = ClientId,
+        StrategyId = StrategyId,
+        State = RiskLimitRequestState.Requested,
+        RiskLimit = NewRiskLimit(),
+    };
+
+    public override string ToString()
+    {
+        return Json.Serialize(this);
+    }
+}
+
+// Where a risk-limit request stands: asked for, then answered once (see Spec.md "Risk limit requests").
+[RegisterJson]
+public enum RiskLimitRequestState : byte
+{
+    None = 0,        // an empty row: nothing waiting
+    Requested = 1,
+    Approved = 2,
+    Denied = 3,
+}
+
+// GUI -> server: asks for new limits (Requested), or answers the waiting ask with a copy of it (Approved, Denied). The server keeps one
+// waiting ask per strategy and instrument, a new ask replacing it, and applies an answer only to the ask it copies (see Spec.md).
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+[RegisterJson]
+public struct RiskLimitRequest()
+{
+    public readonly Header<ControlType> Header = new(ControlType.RiskLimitRequest);
+    public int ClientId = -1;     // the GUI that sent it
+    public int StrategyId = -1;   // the limit asked for: 0 the firm's, otherwise that strategy's
+    public RiskLimitRequestState State = RiskLimitRequestState.None;
+    public RiskLimit RiskLimit = new(-1);   // the limits asked for: 0s and Timestamp MinValue until the server stamps it on arrival; an answer echoes that stamp
+
+    /// This GUI's answer to the request: a copy of it in the given state.
+    public readonly RiskLimitRequest NewAnswer(RiskLimitRequestState state, int clientId) => this with { State = state, ClientId = clientId };
+
     public override string ToString()
     {
         return Json.Serialize(this);

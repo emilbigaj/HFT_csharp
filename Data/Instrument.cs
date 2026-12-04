@@ -52,16 +52,20 @@ public struct InstrumentHeader()
     public String8 Exchange;
     public String8 Root;
     public double TickSize;
+    public double PointValue;   // @32: what a price move of 1.0 is worth, in Currency (ES 50, MZC 5, ZN 1 000); 0 unstamped, set by whoever builds the header
     public double InverseTickSize;
     public double DisplayFactor;
     public int InstrumentHeaderId;
     public int InstrumentId;
     public int ExchangeInstrumentId;
     public String4 ProductGroupRoot;   // the group CME counts its message efficiency under (MDP3 SecurityGroup), set by whoever builds the header
-    public Timestamp TradingStatusTimestamp;   // @64: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
-    public Currency Currency;   // @72: what the contract pays in, from the catalog; USD unstamped, set by whoever builds the header
-    public double ExchangeFee;   // @73: the exchange's fee for one contract, in Currency; 0 unstamped, set by whoever builds the header
-    public double ClearingFee;   // @81: the clearing fee for one contract, in Currency; 0 unstamped, set by whoever builds the header
+    public Timestamp TradingStatusTimestamp;   // @72: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
+    public Currency Currency;   // @80: what the contract pays in, from the catalog; USD unstamped, set by whoever builds the header
+    public double ExchangeFee;   // @81: the exchange's fee for one contract, in Currency; 0 unstamped, set by whoever builds the header
+    public double ClearingFee;   // @89: the clearing fee for one contract, in Currency; 0 unstamped, set by whoever builds the header
+
+    [JsonIgnore]   // derived: PointValue and TickSize are the serialized facts
+    public readonly double TickValue => PointValue * TickSize;   // what one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50)
 }
 
 // Why every member is readonly: rows are read through ref readonly, where a non-readonly call copies the row and its As* ref points into the dead copy
@@ -343,7 +347,8 @@ public abstract class Instrument
     public double TickSize => Header.TickSize;
     public int TickDecimals { get; }
     public string PriceFormat { get; }   // "N<TickDecimals>": a price to the tick's decimals, with thousands separators
-    public double Multiplier { get; protected set; } = 1.0;
+    public double Multiplier { get; protected set; } = 1.0;   // the contract's size in its unit: 500 bushels for MZC, 50 for ES
+    public double PointValue { get; protected set; } = 1.0;   // what a price move of 1.0 is worth, in Currency (MZC 5, ES 50, ZN 1 000); a tick-size change never moves it
 
     // Legs view for risk decomposition: an outright is its own single leg (weight +1); a Spread
     // overwrites with its resolved legs. Frozen at construction — header identity is immutable.
@@ -364,15 +369,15 @@ public abstract class Instrument
     }
 
     // --- Core HFT Helpers ---
-    // The contract's multiplier in dollars: its own, times its currency's rate. Read live, never cached: a GUI open for a
+    // A price move of 1.0 in dollars: the point value times its currency's rate. The rate is read live, never cached: a GUI open for a
     // week must see a new rate, and every profit figure in the system is USD whatever the contract quotes in (see Spec.md).
-    public double UsdMultiplier => Multiplier * _exchangeRateEntry.GetReadonlyRef();
+    public double UsdPointValue => PointValue * _exchangeRateEntry.GetReadonlyRef();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double GetProfit(double buyPrice, double sellPrice, int quantity) => quantity == 0 ? 0 : GetValue(sellPrice - buyPrice) * quantity;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public double GetValue(double price) => price * UsdMultiplier;
+    public double GetValue(double price) => price * UsdPointValue;
 
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -414,6 +419,7 @@ public class Future : Instrument
         : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
     {
         Multiplier = FutureHeader.Multiplier;
+        PointValue = Header.PointValue;   // Why at construction: profit reads it per fill, and it never changes for a contract
     }
 }
 

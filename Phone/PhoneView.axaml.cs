@@ -23,7 +23,7 @@ public partial class PhoneView : UserControl, IWidgetHost
 {
     private const int s_passIntervalMilliseconds = 20;   // Why: the Mirror and client loops pass less often than a desk's 1 ms, for the battery
     private const string s_serverViewName = "Server";    // the view picker's first entry: the server as principal
-    private static readonly string[] s_widgetTypeKeys = [nameof(OrdersWidget), nameof(PositionsWidget), nameof(LadderWidget), nameof(InstrumentHeadersWidget), nameof(RiskLimitsWidget), nameof(MessageEfficiencyWidget), nameof(RateLimitWidget)];   // the row-fed widgets (no files) and the ladder, which picks its instrument; Send Order opens from their menus
+    private static readonly string[] s_widgetTypeKeys = [nameof(OrdersWidget), nameof(PositionsWidget), nameof(LadderWidget), nameof(InstrumentHeadersWidget), nameof(RiskLimitsWidget), nameof(RiskLimitRequestsWidget), nameof(MessageEfficiencyWidget), nameof(RateLimitWidget)];   // the row-fed widgets (no files) and the ladder, which picks its instrument; Send Order opens from their menus
 
     private readonly System.Timers.Timer _refreshTimer = new(100);
     private readonly LatencyText _latencyText = new();
