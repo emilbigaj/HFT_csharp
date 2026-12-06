@@ -4,6 +4,195 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-06 — Market by price from orders
+
+- `Data/MarketByPriceFromOrders.cs` (new):
+  - `MarketByPriceFromOrders` turns MBO messages into a `MarketByPrice64`.
+  - `PriceLevelsByTicks` holds each side's full depth.
+  - `IPriceLevelChanged` and `NoPriceLevelChanged` let a caller hear every level written.
+  - Refills the window from full depth when the best level empties.
+  - Not valid, with the book emptied, on a feed it cannot apply.
+- `Simulator/ServerSimulator.cs` — `InstrumentSimulator` uses it, through a struct receiver, for the recorded book and for
+  full-depth quantities; it throws on a corrupt recorded feed.
+- `Data/MarketByOrder.cs` — `MarketByPriceByOrder` and `SideByPriceByOrder` are deleted. `Data/MarketByOrderBookTest.cs`
+  checks the new class instead.
+- Why: the old path forwarded only changed levels, so after the best level emptied the levels the 64-tick window newly
+  reached were missing (EMD 2025-11-24: best level wrong 71 times, best ten 65,779); and live needs a hot-path converter. See
+  Spec.md "Market by price from orders".
+- Behaviour change: simulated books (and what clients see) now hold those levels.
+- C++: P66. Tested: builds; 0 wrong books on 2.9M real messages; the fuzz test passed; a one-day replay ran clean.
+
+## 2026-12-05 — Tick rules 17 and 18; every CME match algorithm
+
+- `Data/Instrument.cs` — `TickRuleType` gains `Rule17` (ES options) and `Rule18` (NQ options).
+- `Data/InstrumentDetails.cs` — `MatchType` gains `ThresholdProRata` ('O', grain and rates options), `FifoTopLmm` ('S'),
+  `ProRata` ('C') and `InstitutionalPrioritization` ('V'), appended, so every tag 1142 value on CME's "Supported Matching
+  Algorithms" page has a member.
+- Why: the Databento session found them in the raw definitions of 2026-11-24 (tick rules 1-4 and 13-18; match algorithms F,
+  K, Q, O, T, S, A, C); an unknown rule would be an undefined enum value, and an unknown algorithm would read Unknown.
+- Tested: builds.
+
+## 2026-12-05 — Variable tick bands in every header row
+
+- `Data/Instrument.cs`:
+  - New `TickBand` (`FromTicks`, `StepTicks`, 8 B) and `TickBands` (8 bands, 64 B, `GetStepTicks`, `FromBands`).
+  - `InstrumentHeader256.TickBands` @192 of every row.
+  - `Instrument.GetStepTicks(priceTicks)`.
+- `Data/InstrumentDetails.cs`: a `TickBands` schedule entry (`InstrumentDetailTickBands`). `ApplyScheduled` writes it, and
+  refuses a `TickSize` entry on an instrument with bands.
+- `Widget/InstrumentHeadersWidget`: a TickBands column, in prices.
+- Why: CME's variable tick rules (tag 6350) set the tradable step by price, and they change over time; see Spec.md
+  "Instruments: definitions, periods, names and venues", "Tick bands".
+- Hot path: `GetStepTicks` 0.48 ns on a fixed grid, 1.6 ns on three bands, no allocation.
+- C++: P65. Tested: builds; a scratch program, 23 checks, all passed.
+
+## 2026-12-05 — The Testing strategy relies on ProfitSeries
+
+- `Testing/Strategy.cs` — its own profit series (`Profit`, `Profit By <root>`, `Profit By <symbol>`, `<symbol> Profit`), the
+  1-second TickTocker that drove them and the unused `_positions` list are deleted; the library's ProfitSeries records the
+  same figures. The Latency series stays.
+- Why: both wrote `Series\Profit.point`, so the Testing scenario threw `Duplicate filePath` at its first `GetPosition`.
+- Tested: the solution builds.
+
+## 2026-12-05 — Instruments: definitions, periods, names and venues
+
+- `Data/Instrument.cs`:
+  - `InstrumentDefinition`, shared by catalog and header, holds `Multiplier`, `PointValue` and `TickRuleType`.
+  - The header's run-time part holds `TickSize`, `InverseTickSize` and `SetTickSize`.
+  - New definitions: `FutureDefinition`, `OptionDefinition`, `StockDefinition` and `PerpetualDefinition`.
+  - Headers per type; `ForexHeader` and `SpreadDefinition` are gone.
+  - One generic `As<T>` behind the accessors.
+  - Instrument classes `Option`, `Stock`, `Index` and `Perpetual` are new. `Future` gains `Contract`,
+    `LastTradeTimestamp`, `FirstPositionTimestamp` and `FlatByTimestamp`. `Spread` takes any legs.
+  - `SettlementType`, `ExerciseType` and `TickRuleType` are new enums.
+- `Data/Symbology.cs`:
+  - `ContractPeriod` (with `PeriodType`) replaces the maturity date in names.
+  - New symbologies: `OptionSymbology`, `StockSymbology`, `IndexSymbology`, `ForexSymbology` and `PerpetualSymbology`.
+  - New enum `OptionType`; `InstrumentType` gains `Index` 57 and `Perpetual` 58.
+- `Data/InstrumentDetails.cs`:
+  - One record holding the definition structs, plus the catalog-only fields.
+  - One builder, `NewInstrumentHeader256`, and `ApplyScheduled`.
+  - Schedule entries for `IsFrontMonth`; `IsDerived` per entry; `DerivedFields`.
+- `Data/Venue.cs` (new): `TickHeader.Venue` @1 and `OrderTarget.Venue`. `Data/Currency.cs` gains USDT, USDC, BTC and ETH.
+  `Data/TickHistory.cs` reads file names from the right.
+- `Provider/Context.cs`:
+  - Creates every instrument type.
+  - The allocation check covers every traded type and refuses inverse perpetuals.
+- `Simulator/ServerSimulator.cs`:
+  - Builds headers with the one builder.
+  - `ApplySchedules` replaces `SetFrontMonths`.
+- `Strategy/Scenario.cs`:
+  - `GetFuture` and `GetFutureChain` share one lookup with a `PeriodType` filter.
+  - `months` means contract months.
+- Widget: the Contract, LastTradeDate, FirstPositionDate, StrikePrice and OptionType columns replace MaturityDate,
+  BaseCurrency and QuoteCurrency.
+- Why: one owner per fact, names that never move, every instrument type; see Spec.md "Instruments: definitions, periods,
+  names and venues".
+- Breaks:
+  - The catalog format: the old files do not load until they are rewritten from raw (Databento).
+  - Header layout: C++ P64; deploy with the Mirror and the box.
+  - Names, so tick and S: files are renamed with the map.
+  - Front month comes only from catalog entries.
+  - `MaturityDate` → `LastTradeTimestamp` in sibling solutions.
+- Tested: builds; 149 checks; NKD/EMD conversion with 0 failures; a one-day replay with identical header fields;
+  132,265-record conversion.
+
+## 2026-12-05 — Fees per contract or in basis points
+
+- `Data/Fees.cs` — new `FeeType` (`PerContract` 0, `BasisPoints` 1) and `Fee` (`Rate`, `FeeType`, 9 bytes packed,
+  `GetCost(contractValue)`); `Fees` holds three `Fee`s.
+- `Data/Instrument.cs` — the header's three fees are `Fee`s at @84, @93, @102; `GetExchangeFee` returns the `Fee` by reference.
+- `Execution/Order.cs` — `PositionHeader.OnFill` charges each fee on one contract's dollar value at the fill price.
+- Why: forex venues and clearers charge basis points of the traded value; see Spec.md "Fees per contract or in basis points".
+- Fees files change format (each fee an object); none existed yet. C++: P63. Tested: solution builds; a scratch program,
+  16 checks, all passed; BenchmarkDotNet, per contract 1.99 ns vs 2.09 ns before, basis points 2.28 ns, no allocation.
+
+## 2026-12-05 — Who started a trade: AggressorSide
+
+- `Data/Tick.cs` — `Trade.Direction` (sbyte) becomes `Trade.AggressorSide`, an enum in the same byte: `Sell` −1, `None` 0,
+  `Buy` 1, `Auction` 2, `Hidden` 3; `AggressorSides.GetSign()`.
+- `Data/MarketByPrice.cs` — `OnTrade` takes levels only for a `Buy` or a `Sell`.
+- `Simulator/ServerSimulator.cs` — `PublishTrade` and `FromExchangeToNicToClient_Trade` take the enum.
+- Outside the repo: `PRODUCTION_Equity` (2 files), `PRODUCTION_Metals` (2 files), `Features` (1 file) sign trades through
+  `GetSign`; backups in the scratchpad. `PRODUCTION_Second` not touched: it is already on the pre-2026-12-02 trade.
+- Why: stocks need "no aggressor because hidden", which must not move the book; see Spec.md "Who started a trade".
+- Behaviour unchanged for existing data. C++: P62. Tested: builds (library, Equity, Metals); a scratch program, 7 checks,
+  all passed.
+
+## 2026-12-05 — The future header carries the contract's own month
+
+- `Data/Instrument.cs` — `FutureHeader` gains `ContractYear` @145 (years since 2000), `ContractMonth` @146 and
+  `ContractDay` @147 (0 for a monthly contract), after `IsFrontMonth`: 148 bytes, nothing moves. First built in
+  `InstrumentHeader`'s three reserved bytes and moved the same day: only a future has a contract month.
+- `Data/InstrumentDetails.cs` — `ContractYear` (the full year), `ContractMonth`, `ContractDay`, 0 until the Databento
+  import writes them.
+- `Simulator/ServerSimulator.cs` — copies them into a future's header, beside `MaturityDate`.
+- Why: the user's; CME names a contract by its contract month (tag 200), which the last trade date does not give for
+  energy or SOFR. See Spec.md "The future header carries the contract's own month". Nothing reads them yet.
+- C++: P61. Tested: the full solution builds; a scratch program, 5 checks, all passed (Spec.md).
+
+## 2026-12-05 — Profit series: the position too, by contract and by root
+
+- `Strategy/ProfitSeries.cs` — beside each contract's and root's profit series, a position series (`Position ES Dec26`,
+  `Position ES`); none for the whole book. A root's position is its contracts' quantities summed each pass, not a
+  running total. The pass's two repeated steps are one helper each (`AppendIfChanged`, `AppendChange`); the nested
+  types are `ContractSeries` and `RootSeries`.
+- Why: the user's. See Spec.md "Profit series".
+- Tested: the full solution builds; the scratch program's two runs, 16 checks, all passed, with two contracts of a
+  root open at once.
+
+## 2026-12-04 — Profit series: a strategy's profit by contract, by root and in total
+
+- `Strategy/ProfitSeries.cs` (new) — one per client: a `Point` series for each contract (`Profit ES Dec26`), each root
+  (`Profit ES`) and the book (`Profit`), a point each time a value changed at its frequency (`ProfitSeries.Frequency`,
+  a minute unless the scenario sets another), each a running total fed by changes so a rolled-off contract keeps what
+  it made in its root's and the book's series.
+- `Strategy/Strategy.cs` — `GetPosition` adds a position to its client's `ProfitSeries` the first time it is got.
+- `Strategy/Scenario.cs` — `GetProfitSeries(strategy)`, one per client.
+- Why: the user's; see Spec.md "Profit series".
+- Behaviour: every strategy now writes these series. On the first live day each root and the book step up by what
+  their current contracts have already made. Nothing for the C++ server.
+- Tested: the full solution builds; a scratch program, two runs (the second a restart with a rolled contract), 12
+  checks, all passed (Spec.md). Not tested: a live process, a full backtest (none can run until the catalog has
+  `PointValue`).
+
+## 2026-12-04 — Fees: a file per product, stamped on its headers, taken out of profit at each fill
+
+- `Data/Fees.cs` (new) — the `Fees` struct: `Exchange`, `Root`, `ClearingFee`, `ExchangeMakerFee`, `ExchangeTakerFee`;
+  static JSON.
+- `Provider/Context.cs` — `FeesDirectoryPath`, `GetFeesFilePath` (`<server>/Fees/<exchange> <root>.fees`), and
+  `ServerContext.OnInstrumentHeader` stamps the three fees on each published header from `GetFees`, which reads a
+  product's file once and keeps it in `_feesByExchangeAndRoot`.
+- `Data/Instrument.cs` — `InstrumentHeader.ExchangeFee` becomes `ExchangeMakerFee` @84 and `ExchangeTakerFee` @92,
+  `ClearingFee` moves to @100; `Instrument.GetExchangeFee(fillType)` picks the maker's or the taker's. All fees are in
+  dollars (the user's), so no rate is applied to them.
+- `Execution/Order.cs` — `PositionHeader` is 128 bytes with `ExchangeFees` @64 and `ClearingFees` @72 (seven reserved
+  bytes after `AlgoStatus` keep the first cache line as it was). `OnFill` takes the instrument, adds each fill's fees to
+  the two totals and takes them out of `RealizedProfit`; a `Transfer` fill pays nothing.
+- `Provider/Server.cs`, `Widget/TransferPositionDialog.axaml.cs` — the three callers pass the instrument.
+- `Widget/PositionsWidget` — ExchangeFees and ClearingFees columns.
+- Why: the header's fee fields had no source and no profit figure knew a fee. See Spec.md "Fees".
+- Behaviour: profit figures are now after fees wherever a fees file exists; with no file nothing changes. A strategy
+  that subtracts its own fee estimate counts fees twice.
+- Breaks: the position row grows from 57 to 128 bytes (192 a row in its shared array), so the old position regions
+  must be deleted while the server is stopped, and C#, C++ and every Mirror end deploy together. C++: P59, P60.
+- Tested: the full solution builds; a scratch program, 13 checks, all passed (Spec.md). Not tested: a live exchange
+  fill through `Server.OnFill`, a backtest (none can run until the catalog has `PointValue`), the C++ side.
+
+## 2026-12-04 — InstrumentHeader: Currency sits with the other one-byte fields
+
+- `Data/Instrument.cs` — `Currency` moves from after `TradingStatusTimestamp` to right after `ProductGroupId` (@8),
+  followed by three reserved bytes (`_reserved[3]`, the padding idiom `LeggedHeader` uses). Every field from `Exchange`
+  on moves: `Exchange` @12, `Root` @20, `TickSize` @28, `PointValue` @36, `InverseTickSize` @44, `DisplayFactor` @52,
+  `InstrumentHeaderId` @60, `InstrumentId` @64, `ExchangeInstrumentId` @68, `ProductGroupRoot` @72,
+  `TradingStatusTimestamp` @76, then the fees (`ExchangeMakerFee` @84, `ExchangeTakerFee` @92, `ClearingFee` @100 once
+  the entry above split the exchange fee). Still 128 bytes.
+- Why: the user's layout, the one-byte fields together.
+- Note: the 8-byte fields are now 4 bytes off an 8-byte boundary, where the four doubles and the timestamp were on one.
+- Breaks: nothing new; the header's offsets already moved in P57, and C#, C++ and every Mirror end deploy together.
+- Tested: the full solution builds; the offsets above measured on the built struct; a header's JSON round trip keeps
+  `Currency` and `PointValue` and holds no reserved field.
+
 ## 2026-12-04 — Risk limit requests: ask for limits, answer the ask
 
 - `Provider/Allocate.cs` — `ControlType.RiskLimitRequest = 203`, `RiskLimitRequestState` (None 0, Requested 1,

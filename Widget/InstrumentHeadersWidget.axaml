@@ -55,7 +55,12 @@
 
 			<DataGridTextColumn Header="Multiplier" Binding="{Binding Multiplier}" SortMemberPath="Multiplier" IsVisible="True" />
 			<DataGridTextColumn Header="Currency" Binding="{Binding Currency}" SortMemberPath="Currency" IsVisible="True" />
-			<DataGridTextColumn Header="MaturityDate" Binding="{Binding MaturityDate}" SortMemberPath="MaturityDate" IsVisible="False" />
+			<DataGridTextColumn Header="Contract" Binding="{Binding Contract}" SortMemberPath="Contract" IsVisible="True" />
+			<DataGridTextColumn Header="LastTradeDate" Binding="{Binding LastTradeDate}" SortMemberPath="LastTradeDate" IsVisible="False" />
+			<DataGridTextColumn Header="FirstPositionDate" Binding="{Binding FirstPositionDate}" SortMemberPath="FirstPositionDate" IsVisible="False" />
+			<DataGridTextColumn Header="StrikePrice" Binding="{Binding StrikePrice}" SortMemberPath="StrikePrice" IsVisible="False" />
+			<DataGridTextColumn Header="OptionType" Binding="{Binding OptionType}" SortMemberPath="OptionType" IsVisible="False" />
+			<DataGridTextColumn Header="TickBands" Binding="{Binding TickBands}" SortMemberPath="TickBands" IsVisible="False" />
 
 			<DataGridTextColumn Header="Leg0" Binding="{Binding Leg0}" SortMemberPath="Leg0" IsVisible="False" />
 			<DataGridTextColumn Header="Leg1" Binding="{Binding Leg1}" SortMemberPath="Leg1" IsVisible="False" />
@@ -64,8 +69,6 @@
 			<DataGridTextColumn Header="Leg4" Binding="{Binding Leg4}" SortMemberPath="Leg4" IsVisible="False" />
 			<DataGridTextColumn Header="Leg5" Binding="{Binding Leg5}" SortMemberPath="Leg5" IsVisible="False" />
 
-			<DataGridTextColumn Header="BaseCurrency" Binding="{Binding BaseCurrency}" SortMemberPath="BaseCurrency" IsVisible="False" />
-			<DataGridTextColumn Header="QuoteCurrency" Binding="{Binding QuoteCurrency}" SortMemberPath="QuoteCurrency" IsVisible="False" />
 		</DataGrid.Columns>
 	</DataGrid>
 </UserControl>

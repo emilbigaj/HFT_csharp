@@ -37,9 +37,10 @@ public class InstrumentSimulator
     public int _bidMask = 0;
     public int _askMask = 0;
     private MarketByPrice64 _marketByPrice64 = new MarketByPrice64();
-    private readonly MarketByPriceByOrder _marketByPriceByOrder = new MarketByPriceByOrder();
-    private readonly ArrayList<Level> _marketByPriceByOrderBidsChanged = new ArrayList<Level>(64);
-    private readonly ArrayList<Level> _marketByPriceByOrderAsksChanged = new ArrayList<Level>(64);
+    private readonly MarketByPriceFromOrders _marketByPriceFromOrders = new MarketByPriceFromOrders();   // the recorded MBO's full depth
+    private MarketByPrice64 _recordedMarketByPrice64 = new MarketByPrice64();   // the recorded market alone, without our orders: the window the converter keeps and refills
+    private readonly ArrayList<Level> _changedBids = new ArrayList<Level>(64);   // the levels the recorded message wrote, last total per price; one message at a time
+    private readonly ArrayList<Level> _changedAsks = new ArrayList<Level>(64);
     private Timestamp _exchangeEventTimestamp;   // the exchange time of the recorded event being applied: every message with it is one aggressor's doing
     private int _exchangeEventBestBidTicks, _exchangeEventBestAskTicks;   // the recorded best just before that event; int.MinValue and int.MaxValue for an empty side
     private readonly ArrayList<Level> _printedBids = new ArrayList<Level>(8);   // lots an exchange event's recorded prints took at each bid price that the recording's book has not told of yet
@@ -58,12 +59,11 @@ public class InstrumentSimulator
         return quote;
     }
 
-    // Ahead-blob seeding: full-depth totals when MBO data drives this instrument (aggregation non-empty), the windowed book otherwise
+    // Ahead-blob seeding: full-depth totals when MBO data drives this instrument (the side has levels), the windowed book otherwise
     internal int GetMarketQuantity(Side side, int ticks)
     {
-        SideByPriceByOrder sideByPriceByOrder = _marketByPriceByOrder.GetSide(side);
-        if (sideByPriceByOrder.OrdersCount > 0)
-            return sideByPriceByOrder.GetQuantity(ticks);
+        if (_marketByPriceFromOrders.HasLevels(side))
+            return _marketByPriceFromOrders.GetQuantity(side, ticks);
         return side == Side.Buy ? _marketByPrice64.GetBidQuantity(ticks) : _marketByPrice64.GetAskQuantity(ticks);
     }
 
@@ -78,9 +78,6 @@ public class InstrumentSimulator
         _minClientOrderId = new ulong[ExchangeSimulator.ServerSimulator.ServerHeader.ClientIds.Length];
         Buys = new OrderManager(this, Side.Buy);
         Sells = new OrderManager(this, Side.Sell);
-
-        _marketByPriceByOrder.Bids.Changed += OnBidChanged;
-        _marketByPriceByOrder.Asks.Changed += OnAskChanged;
     }
 
     // The exchange's own state changes at once; the server hears it after the exchange-to-NIC latency.
@@ -128,29 +125,25 @@ public class InstrumentSimulator
             OnTradingStatus(timestamp, tradingStatus);
     }
 
-    private void OnBidChanged(Level level)
+    // Collects the levels one recorded message writes, last total per price: a struct so the converter calls it without a delegate
+    private readonly struct ChangedLevelsCollector(InstrumentSimulator instrumentSimulator) : IPriceLevelChanged
     {
-        for (int i = 0; i < _marketByPriceByOrderBidsChanged.Count; i++)
-        {
-            if (_marketByPriceByOrderBidsChanged[i].Ticks == level.Ticks)
-            {
-                _marketByPriceByOrderBidsChanged[i] = level;   // aggregate: last total per level wins
-                return;
-            }
-        }
-        _marketByPriceByOrderBidsChanged.Add(level);
+        public void OnPriceLevelChanged(Side side, int ticks, int quantity) => instrumentSimulator.OnLevelChanged(side, new Level(ticks, quantity));
     }
-    private void OnAskChanged(Level level)
+
+    // A level the recorded message wrote: its last total replaces an earlier one at the same price
+    private void OnLevelChanged(Side side, Level level)
     {
-        for (int i = 0; i < _marketByPriceByOrderAsksChanged.Count; i++)
+        ArrayList<Level> changedLevels = side == Side.Buy ? _changedBids : _changedAsks;
+        for (int levelIndex = 0; levelIndex < changedLevels.Count; levelIndex++)
         {
-            if (_marketByPriceByOrderAsksChanged[i].Ticks == level.Ticks)
+            if (changedLevels[levelIndex].Ticks == level.Ticks)
             {
-                _marketByPriceByOrderAsksChanged[i] = level;   // aggregate: last total per level wins
+                changedLevels[levelIndex] = level;
                 return;
             }
         }
-        _marketByPriceByOrderAsksChanged.Add(level);
+        changedLevels.Add(level);
     }
     protected ulong _fillId { get; set; } = 0;
 
@@ -188,12 +181,13 @@ public class InstrumentSimulator
         _inOnMarketByOrder = true;
         if (mbo.TickHeader.TickType == TickType.MarketByOrderSnapshot)
         {
-            // hooks stay silent (Clear does not report removals); the derived snapshot diffs through the MBP path instead
-            _marketByPriceByOrder.ApplySnapshot(src);
+            // the converter rebuilds the recorded book silently; its snapshot diffs through the MBP path instead
+            _marketByPriceFromOrders.Apply(src, ref _recordedMarketByPrice64);
+            ThrowIfRecordedFeedNotValid(in mbo.TickHeader);
 
-            int size = _marketByPriceByOrder.MarketByPriceSizeOf(SideByPrice64.Capacity);
+            int size = MarketByPrice.SizeOf(_recordedMarketByPrice64.BidsCount, _recordedMarketByPrice64.AsksCount);
             byte[] rented = ExchangeSimulator.ByteArrayPool.Rent(size);
-            ref MarketByPrice snapshot = ref _marketByPriceByOrder.CopyToMarketByPriceSnapshot(InstrumentId, rented.AsSpan(0, size), SideByPrice64.Capacity);
+            ref MarketByPrice snapshot = ref _recordedMarketByPrice64.CopyToSnapshot(InstrumentId, rented.AsSpan(0, size));
             OnMarketByPrice(in snapshot, rented.AsSpan(0, size));
             ExchangeSimulator.ByteArrayPool.Return(rented);
         }
@@ -210,32 +204,42 @@ public class InstrumentSimulator
                 _exchangeEventBestAskTicks = _marketByPrice64.AsksCount > 0 ? _marketByPrice64.BestAsk.Ticks : int.MaxValue;
             }
             OnMarketByOrderTrades(in mbo, mbo.BidsAsSpan(src));
-            PublishTrade(in mbo.TickHeader, direction: +1);
+            PublishTrade(in mbo.TickHeader, AggressorSide.Buy);
             OnMarketByOrderTrades(in mbo, mbo.AsksAsSpan(src));
-            PublishTrade(in mbo.TickHeader, direction: -1);
+            PublishTrade(in mbo.TickHeader, AggressorSide.Sell);
             OnMarketByOrder(mbo.BidsAsSpan(src), Buys);
             OnMarketByOrder(mbo.AsksAsSpan(src), Sells);
 
-            _marketByPriceByOrderBidsChanged.Clear();
-            _marketByPriceByOrderAsksChanged.Clear();
-            _marketByPriceByOrder.Apply(src);
-            OnMarketByPriceByOrderChangedLevels(in mbo.TickHeader);
+            // the converter tells every level it writes, the ones its window refills when the best empties included (see Spec.md "Market by price from orders")
+            _changedBids.Clear();
+            _changedAsks.Clear();
+            ChangedLevelsCollector changedLevelsCollector = new ChangedLevelsCollector(this);
+            _marketByPriceFromOrders.Apply(src, ref _recordedMarketByPrice64, ref changedLevelsCollector);
+            ThrowIfRecordedFeedNotValid(in mbo.TickHeader);
+            OnChangedLevels(in mbo.TickHeader);
         }
         _inOnMarketByOrder = false;
     }
 
     // Synthesizes the historical level update and feeds it to OnMarketByPrice, so the changed levels run
     // the full MBP pipeline: TrySet deltas, crossing, mask overlay, TicksRemoved restore, user overlay, publish.
-    private void OnMarketByPriceByOrderChangedLevels(in TickHeader header)
+    private void OnChangedLevels(in TickHeader header)
     {
-        Span<byte> span = stackalloc byte[MarketByPrice.SizeOf(_marketByPriceByOrderBidsChanged.Count, _marketByPriceByOrderAsksChanged.Count)];
+        Span<byte> span = stackalloc byte[MarketByPrice.SizeOf(_changedBids.Count, _changedAsks.Count)];
         ref MarketByPrice update = ref MemoryMarshal.AsRef<MarketByPrice>(span);
-        update = new MarketByPrice(TickType.MarketByPriceUpdate, InstrumentId, header.ExchangeTimestamp, header.SendingTimestamp, header.NicTimestamp, _marketByPriceByOrderBidsChanged.Count, _marketByPriceByOrderAsksChanged.Count);
+        update = new MarketByPrice(TickType.MarketByPriceUpdate, InstrumentId, header.ExchangeTimestamp, header.SendingTimestamp, header.NicTimestamp, _changedBids.Count, _changedAsks.Count);
         Span<Level> bids = update.BidsAsSpan(span);
-        for (int i = 0; i < _marketByPriceByOrderBidsChanged.Count; i++) bids[i] = _marketByPriceByOrderBidsChanged[i];
+        for (int levelIndex = 0; levelIndex < _changedBids.Count; levelIndex++) bids[levelIndex] = _changedBids[levelIndex];
         Span<Level> asks = update.AsksAsSpan(span);
-        for (int i = 0; i < _marketByPriceByOrderAsksChanged.Count; i++) asks[i] = _marketByPriceByOrderAsksChanged[i];
+        for (int levelIndex = 0; levelIndex < _changedAsks.Count; levelIndex++) asks[levelIndex] = _changedAsks[levelIndex];
         OnMarketByPrice(in update, span);
+    }
+
+    // A recorded MBO feed the converter cannot apply is a corrupt tick file: fail loudly, naming it, as the old aggregation did
+    private void ThrowIfRecordedFeedNotValid(in TickHeader header)
+    {
+        if (!_marketByPriceFromOrders.IsValid)
+            throw new InvalidOperationException($"InstrumentSimulator.OnMarketByOrder: instrument {InstrumentId}, MBO message at {header.ExchangeTimestamp} cannot be applied (a level went negative, an unknown action or too many far prices); the tick file is corrupt, rebuild it from the raw download");
     }
 
     // Pass 1 of an MBO update: the trades, in stream order within the array. A print that filled our own live orders carries how many
@@ -448,7 +452,7 @@ public class InstrumentSimulator
 
                     firstBuys = ref Buys.QueueManagers.FirstRef;
                 }
-                PublishTrade(in update.TickHeader, direction: -1);
+                PublishTrade(in update.TickHeader, AggressorSide.Sell);
             }
             {
                 ref QueueManager firstSells = ref Sells.QueueManagers.FirstRef;
@@ -472,7 +476,7 @@ public class InstrumentSimulator
 
                     firstSells = ref Sells.QueueManagers.FirstRef;
                 }
-                PublishTrade(in update.TickHeader, direction: +1);
+                PublishTrade(in update.TickHeader, AggressorSide.Buy);
             }
             PickOff();   // Why here: the recorded best moved, so an order of ours may now sit strictly inside it and through the fair value
         }
@@ -606,8 +610,8 @@ public class InstrumentSimulator
     {
         _isTradeOpen = true;
         foreach (Level level in trade.LevelsAsSpan(src))
-            OnTrade(in trade.TickHeader, trade.Direction, level);
-        PublishTrade(in trade.TickHeader, trade.Direction);
+            OnTrade(in trade.TickHeader, (sbyte)trade.AggressorSide.GetSign(), level);
+        PublishTrade(in trade.TickHeader, trade.AggressorSide);
         _isTradeOpen = false;
         UpdateMarketByPrice();
     }
@@ -628,14 +632,14 @@ public class InstrumentSimulator
 
     // The trade being matched is complete: one aggressor's lots in one recorded message. Sends it to the client, and has the next book message
     // state its prices; nothing if nothing traded.
-    private void PublishTrade(in TickHeader tickHeader, sbyte direction)
+    private void PublishTrade(in TickHeader tickHeader, AggressorSide aggressorSide)
     {
         if (_tradeLevels.Count == 0)
             return;
-        ArrayList<int> tradedTicks = direction > 0 ? _tradedAskTicks : _tradedBidTicks;
+        ArrayList<int> tradedTicks = aggressorSide == AggressorSide.Buy ? _tradedAskTicks : _tradedBidTicks;
         foreach (Level tradeLevel in _tradeLevels)
             tradedTicks.Add(tradeLevel.Ticks);
-        ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Trade(in tickHeader, direction, _tradeLevels.AsSpan());
+        ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Trade(in tickHeader, aggressorSide, _tradeLevels.AsSpan());
         _tradeLevels.Clear();
     }
 
@@ -697,9 +701,9 @@ public class InstrumentSimulator
         _isTradeOpen = true;
         TickHeader tickHeader = new TickHeader(TickType.Trade, InstrumentId, Clock.Now, Clock.Now, nicTimestamp);
         int quantityFilled = Buys.OnTrade(false, in tickHeader, new Level(sellTicks, int.MaxValue));
-        PublishTrade(in tickHeader, direction: -1);
+        PublishTrade(in tickHeader, AggressorSide.Sell);
         quantityFilled += Sells.OnTrade(false, in tickHeader, new Level(buyTicks, int.MaxValue));
-        PublishTrade(in tickHeader, direction: +1);
+        PublishTrade(in tickHeader, AggressorSide.Buy);
         _isTradeOpen = false;
         if (quantityFilled > 0)
             UpdateMarketByPrice();
@@ -1465,7 +1469,7 @@ public class ServerSimulator
         // Fires once per instrument, on first allocation, before any client is attached to it.
         _server.AllocateInstrument += OnServerAllocateInstrument;
 
-        InstrumentDetails.GetLeg = leg => _instrumentDetailsBySymbol[leg.Symbol];
+        InstrumentDetails.GetInstrumentDetails = symbol => _instrumentDetailsBySymbol[symbol];
 
         Clock.Interject += OnInterject;
         Clock.TickTock += OnTickTock;
@@ -1499,10 +1503,11 @@ public class ServerSimulator
         if (!ExchangeSimulator.Allocate(details, allocateInstrument.InstrumentId))
             return;   // allocated earlier for another client: already wired to its exchange
 
-        if (!SessionManagerByExchange.TryGetValue(details.Exchange, out SessionManager? sessionManager))
+        string exchange = details.Definition.Exchange.ToString();
+        if (!SessionManagerByExchange.TryGetValue(exchange, out SessionManager? sessionManager))
         {
             sessionManager = new SessionManager(Session.CME);
-            SessionManagerByExchange[details.Exchange] = sessionManager;
+            SessionManagerByExchange[exchange] = sessionManager;
         }
         InstrumentSimulator instrumentSimulator = ExchangeSimulator.GetInstrument(allocateInstrument.InstrumentId);
         sessionManager.Changed += timestamp => instrumentSimulator.OnSessionChanged(timestamp, sessionManager.IsInSession ? TradingStatus.Open : TradingStatus.Closed);
@@ -1686,7 +1691,7 @@ public class ServerSimulator
     }
 
     // Sends one trade to the client: one aggressor's lots at each price, as the live server gets it (see spec.txt "A trade moves the book").
-    public void FromExchangeToNicToClient_Trade(in TickHeader tickHeader, sbyte direction, ReadOnlySpan<Level> levels)
+    public void FromExchangeToNicToClient_Trade(in TickHeader tickHeader, AggressorSide aggressorSide, ReadOnlySpan<Level> levels)
     {
         Timestamp nicTimestamp = NewClientNicTimestamp(tickHeader.ExchangeTimestamp, tickHeader.NicTimestamp);
 
@@ -1696,7 +1701,7 @@ public class ServerSimulator
 
         dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
         ref Trade trade = ref MemoryMarshal.AsRef<Trade>(dst);
-        trade = new Trade(tickHeader.InstrumentId, tickHeader.ExchangeTimestamp, tickHeader.SendingTimestamp, nicTimestamp, direction, levels.Length);
+        trade = new Trade(tickHeader.InstrumentId, tickHeader.ExchangeTimestamp, tickHeader.SendingTimestamp, nicTimestamp, aggressorSide, levels.Length);
         levels.CopyTo(trade.LevelsAsSpan(dst));
     }
 
@@ -1714,139 +1719,43 @@ public class ServerSimulator
             _instrumentDetailsByInstrumentHeaderId.TryAdd(instrumentHeaderId, instrumentDetails);
             _instrumentHeaderIdBySymbol.TryAdd(instrumentDetails.Symbology.Symbol, instrumentHeaderId);
 
-            InstrumentHeader256 header256 = default;
-            ref InstrumentHeader header = ref Unsafe.As<InstrumentHeader256, InstrumentHeader>(ref header256);
-
-            header = new InstrumentHeader()
-            {
-                InstrumentType = instrumentDetails.InstrumentType,
-                CoreGroupId = ServerCoreGroupId,
-                InstrumentId = -1,
-                InstrumentHeaderId = instrumentHeaderId,
-                Exchange = new String8(instrumentDetails.Exchange),
-                Root = new String8(instrumentDetails.Root),
-                ProductGroupRoot = new String4(instrumentDetails.ProductGroupRoot),
-                InverseTickSize = instrumentDetails.InverseTickSize,
-                TickSize = instrumentDetails.TickSize,
-                PointValue = instrumentDetails.PointValue,
-                Currency = Currencies.FromString(instrumentDetails.Currency),
-            };
-            if (instrumentDetails.InstrumentType == InstrumentType.Future)
-            {
-                ref FutureHeader future = ref Unsafe.As<InstrumentHeader256, FutureHeader>(ref header256);
-                future.Multiplier = instrumentDetails.Multiplier;
-                future.MaturityDate = instrumentDetails.MaturityDate!.Value;
-            }
-            else if (instrumentDetails.InstrumentType == InstrumentType.Spread)
-            {
-                // Legs are the source of truth. They registered before this spread (the Symbology
-                // build above already resolved them via GetLeg), so reference them by header id.
-                ref LeggedHeader leggedHeader = ref Unsafe.As<InstrumentHeader256, LeggedHeader>(ref header256);
-                leggedHeader.Multiplier = instrumentDetails.Multiplier;
-
-                List<(Leg Leg, InstrumentDetails Details)> legDetailsList = instrumentDetails.GetLegDetails();
-                // The legs are the source of truth here too: a spread pays in what its legs pay in, so its own file need not say
-                header.Currency = Currencies.FromString(legDetailsList[0].Details.Currency);
-                if (legDetailsList.Count > 6)
-                    throw new NotSupportedException($"{instrumentDetails.Symbol}: {legDetailsList.Count} legs exceeds LeggedHeader capacity of 6.");
-
-                leggedHeader.LegCount = legDetailsList.Count;
-                for (int legIndex = 0; legIndex < legDetailsList.Count; legIndex++)
-                {
-                    leggedHeader.Legs[legIndex] = new LegHeader
-                    {
-                        InstrumentHeaderId = _instrumentHeaderIdBySymbol[legDetailsList[legIndex].Details.Symbology.Symbol],
-                        Weight = legDetailsList[legIndex].Leg.Weight,
-                    };
-                }
-            }
+            InstrumentHeader256 header256 = instrumentDetails.NewInstrumentHeader256(instrumentHeaderId, ServerCoreGroupId, symbol => _instrumentHeaderIdBySymbol[symbol]);
             _server.OnInstrumentHeader(in header256);
-            foreach (InstrumentDetail instrumentDetail in instrumentDetails.Schedule)
-            {
-                Console.WriteLine(instrumentDetails.Symbol);
-                Console.WriteLine(instrumentDetail.ToString());
-                Clock.AddReminder(new Reminder(instrumentDetail.Timestamp, timestamp =>
-                {
-                    // Step 1: the server's header row as it stands
-                    ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
-                    InstrumentHeader256 changedHeader256 = header256Entry.Read();
-                    ref InstrumentHeader changedHeader = ref changedHeader256.AsInstrumentHeader();
-
-                    // Step 2: the scheduled change
-                    switch (instrumentDetail)
-                    {
-                        case InstrumentDetail<double> tickSize when instrumentDetail.Field == nameof(InstrumentDetails.TickSize):
-                            changedHeader.TickSize = tickSize.Value;
-                            changedHeader.InverseTickSize = (double)(1.0m / (decimal)tickSize.Value);   // Why: as InstrumentDetails.TickSize computes it, so RoundToTicks agrees
-                            break;
-                        default:
-                            throw new NotImplementedException($"ServerSimulator.OnInstrumentDetails: a scheduled {instrumentDetail.Field} change is not implemented");
-                    }
-
-                    // Step 3: publish it
-                    header256Entry.Write(changedHeader256);
-                }));
-            }
         }
     }
 
-    // Marks each product's front month for the whole run: at the start every contract and every maturity is known, so one
-    // ordered walk per product schedules every handover and nothing searches when a contract rolls (see spec.txt).
-    // Simulation's stand-in for CME's lead-month flag, which moves days before expiry where this moves at it.
-    private void SetFrontMonths(Timestamp begin)
+    // Applies each loaded record's schedule (see spec.txt): a change at or before the run's start is the header's value now, written
+    // at once; a later one before the run's end is a reminder. Why bounded: a pending reminder past End would drag the last tick past End.
+    private void ApplySchedules(Timestamp begin)
     {
-        // Step 1: collect each product's live futures, keyed by exchange and root as GetFutureChain filters them
-        Dictionary<string, List<int>> instrumentHeaderIdsByProduct = new Dictionary<string, List<int>>();
         for (int instrumentHeaderId = 0; instrumentHeaderId < _instrumentDetailsByInstrumentHeaderId.Count; instrumentHeaderId++)
         {
+            // Step 1: what has already happened, in one write
             InstrumentDetails instrumentDetails = _instrumentDetailsByInstrumentHeaderId[instrumentHeaderId];
-            // Why begin: a contract that matured before the run started was never this run's front month
-            if (instrumentDetails.InstrumentType != InstrumentType.Future || instrumentDetails.MaturityDate!.Value <= begin)
-                continue;
+            ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
+            InstrumentHeader256 changedHeader256 = header256Entry.Read();
+            foreach (InstrumentDetail instrumentDetail in instrumentDetails.Schedule)
+                if (instrumentDetail.Timestamp <= begin)
+                    InstrumentDetails.ApplyScheduled(instrumentDetail, ref changedHeader256);
+            header256Entry.Write(changedHeader256);
 
-            string product = $"{instrumentDetails.Exchange} {instrumentDetails.Root}";
-            if (!instrumentHeaderIdsByProduct.TryGetValue(product, out List<int>? instrumentHeaderIds))
-                instrumentHeaderIdsByProduct[product] = instrumentHeaderIds = new List<int>();
-            instrumentHeaderIds.Add(instrumentHeaderId);
-        }
-
-        // Step 2: walk each product's maturities in order; the nearest is front now, each later one takes over at the one before it
-        foreach (List<int> instrumentHeaderIds in instrumentHeaderIdsByProduct.Values)
-        {
-            instrumentHeaderIds.Sort((leftInstrumentHeaderId, rightInstrumentHeaderId) => GetMaturityDate(leftInstrumentHeaderId).CompareTo(GetMaturityDate(rightInstrumentHeaderId)));
-            SetFrontMonth(instrumentHeaderIds[0], isFrontMonth: true);
-
-            for (int maturityIndex = 1; maturityIndex < instrumentHeaderIds.Count; maturityIndex++)
+            // Step 2: what happens during the run
+            foreach (InstrumentDetail instrumentDetail in instrumentDetails.Schedule)
             {
-                // Why the locals: a for counter is one variable for every iteration, so a lambda over it would see only the last
-                int previousInstrumentHeaderId = instrumentHeaderIds[maturityIndex - 1];
-                int nextInstrumentHeaderId = instrumentHeaderIds[maturityIndex];
-
-                // Why bounded, and why break: a handover past the run's end never fires, but the clock takes the earliest
-                // pending reminder as its next stop, so one would drag the last tick past End; maturities are ascending
-                Timestamp handoverTimestamp = GetMaturityDate(previousInstrumentHeaderId);
-                if (handoverTimestamp >= Clock.End)
-                    break;
-
-                Clock.AddReminder(new Reminder(handoverTimestamp, timestamp =>
-                {
-                    SetFrontMonth(previousInstrumentHeaderId, isFrontMonth: false);
-                    SetFrontMonth(nextInstrumentHeaderId, isFrontMonth: true);
-                }));
+                if (instrumentDetail.Timestamp <= begin || instrumentDetail.Timestamp >= Clock.End)
+                    continue;
+                int scheduledInstrumentHeaderId = instrumentHeaderId;   // Why: a for counter is one variable for every iteration, so a lambda over it would see only the last
+                Clock.AddReminder(new Reminder(instrumentDetail.Timestamp, timestamp => ApplyScheduled(scheduledInstrumentHeaderId, instrumentDetail)));
             }
         }
     }
 
-    // The maturity of a loaded future, by header id.
-    private Timestamp GetMaturityDate(int instrumentHeaderId) => _instrumentDetailsByInstrumentHeaderId[instrumentHeaderId].MaturityDate!.Value;
-
-    // Publishes one future's front-month flag, as every other scheduled header change is written: read the row, change the copy, write it back.
-    private void SetFrontMonth(int instrumentHeaderId, bool isFrontMonth)
+    // Publishes one scheduled change, as every header change is written: read the row, change the copy, write it back.
+    private void ApplyScheduled(int instrumentHeaderId, InstrumentDetail instrumentDetail)
     {
         ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
         InstrumentHeader256 changedHeader256 = header256Entry.Read();
-        ref FutureHeader changedFutureHeader = ref changedHeader256.AsFuture();
-        changedFutureHeader.IsFrontMonth = isFrontMonth;
+        InstrumentDetails.ApplyScheduled(instrumentDetail, ref changedHeader256);
         header256Entry.Write(changedHeader256);
     }
 
@@ -1888,7 +1797,7 @@ public class ServerSimulator
     {
         // Why here and not the constructor: the scenario loads every product after this call but before the clock starts,
         // and Init's own Started handler is registered first, so by ours the admin drain is done and every header is published.
-        Clock.Started += SetFrontMonths;
+        Clock.Started += ApplySchedules;
         _server.Connect();
     }
 

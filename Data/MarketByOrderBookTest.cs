@@ -5,8 +5,8 @@ using System.Runtime.InteropServices;
 
 namespace Data;
 
-// Fuzzes MarketByOrderBook against a naive reference model (Dictionary + LINQ sort),
-// then round-trips a snapshot through the wire Apply path and compares bytes.
+// Fuzzes MarketByOrderBook against a naive reference model (Dictionary + LINQ sort), checks MarketByPriceFromOrders' 64-tick book
+// against the book's full depth, then round-trips a snapshot through the wire Apply path and compares bytes.
 public class MarketByOrderBookTest
 {
     private sealed class RefOrder
@@ -28,7 +28,7 @@ public class MarketByOrderBookTest
     public void Run(int iterations = 100_000, int verifyEvery = 1_000)
     {
         using MarketByOrderBook book = new MarketByOrderBook(initialOrders: 16, initialLevels: 4); // tiny: force pool growth
-        using MarketByPriceByOrder mbpByOrder = new MarketByPriceByOrder(initialLevels: 4);
+        MarketByPriceFromOrders mbpByOrder = new MarketByPriceFromOrders(width: 64, outlierCapacity: 256);   // tiny: force the far-price list
         for (int i = 0; i < iterations; i++)
         {
             Step(book, mbpByOrder);
@@ -40,14 +40,17 @@ public class MarketByOrderBookTest
         Console.WriteLine($"MarketByOrderBookTest passed: {iterations} ops, final {book}");
     }
 
-    // every event goes to the book and to the queue-free aggregation in lockstep
-    private static void Apply(MarketByOrderBook book, MarketByPriceByOrder mbpByOrder, Side side, in Order order)
+    private MarketByPrice64 _marketByPrice64 = new MarketByPrice64();   // the converter's book
+
+    // every event goes to the book and to the converter in lockstep
+    private void Apply(MarketByOrderBook book, MarketByPriceFromOrders mbpByOrder, Side side, in Order order)
     {
         book.Apply(side, in order);
-        mbpByOrder.Apply(side, in order);
+        NoPriceLevelChanged noPriceLevelChanged = default;
+        mbpByOrder.ApplyOrders(side, new ReadOnlySpan<Order>(in order), ref _marketByPrice64, ref noPriceLevelChanged);
     }
 
-    private void Step(MarketByOrderBook book, MarketByPriceByOrder mbpByOrder)
+    private void Step(MarketByOrderBook book, MarketByPriceFromOrders mbpByOrder)
     {
         double roll = _random.NextDouble();
 
@@ -101,7 +104,7 @@ public class MarketByOrderBookTest
         }
     }
 
-    private void Verify(MarketByOrderBook book, MarketByPriceByOrder mbpByOrder)
+    private void Verify(MarketByOrderBook book, MarketByPriceFromOrders mbpByOrder)
     {
         byte[] bytes = new byte[book.SnapshotSizeOf()];
         ref MarketByOrder snapshot = ref book.CopyToSnapshot(7, bytes);
@@ -109,13 +112,10 @@ public class MarketByOrderBookTest
         VerifySide(snapshot.BidsAsSpan(bytes.AsSpan()), Side.Buy, bidsBestFirst: true);
         VerifySide(snapshot.AsksAsSpan(bytes.AsSpan()), Side.Sell, bidsBestFirst: false);
 
-        // the queue-free aggregation must produce a byte-identical MarketByPrice view
-        byte[] mbpFromBook = new byte[book.MarketByPriceSizeOf(int.MaxValue)];
-        book.CopyToMarketByPriceSnapshot(7, mbpFromBook, int.MaxValue);
-        byte[] mbpFromOrders = new byte[mbpByOrder.MarketByPriceSizeOf(int.MaxValue)];
-        mbpByOrder.CopyToMarketByPriceSnapshot(7, mbpFromOrders, int.MaxValue);
-        if (!mbpFromBook.AsSpan().SequenceEqual(mbpFromOrders))
-            throw new Exception($"MarketByPrice views diverged: book {book}, byOrder {mbpByOrder}");
+        // the converter's 64-tick book must hold exactly the book's levels within 64 ticks of each side's best
+        if (!mbpByOrder.IsValid)
+            throw new Exception("MarketByPriceFromOrders went not valid on a clean feed");
+        VerifyWindow(book, in _marketByPrice64, "event by event");
     }
 
     private void VerifySide(ReadOnlySpan<Order> actual, Side side, bool bidsBestFirst)
@@ -153,16 +153,31 @@ public class MarketByOrderBookTest
         if (!bytes.AsSpan().SequenceEqual(bytesFromCopy))
             throw new Exception("Snapshot -> Apply -> Snapshot round trip is not byte-identical");
 
-        // an MBO snapshot must also rebuild the queue-free aggregation to the same MarketByPrice view
-        using MarketByPriceByOrder copyByOrder = new MarketByPriceByOrder();
-        copyByOrder.Apply(bytes);
-        byte[] mbpFromBook = new byte[book.MarketByPriceSizeOf(int.MaxValue)];
-        book.CopyToMarketByPriceSnapshot(7, mbpFromBook, int.MaxValue);
-        byte[] mbpFromCopy = new byte[copyByOrder.MarketByPriceSizeOf(int.MaxValue)];
-        copyByOrder.CopyToMarketByPriceSnapshot(7, mbpFromCopy, int.MaxValue);
-        if (!mbpFromBook.AsSpan().SequenceEqual(mbpFromCopy))
-            throw new Exception("MBO snapshot -> MarketByPriceByOrder does not reproduce the MarketByPrice view");
+        // an MBO snapshot must also rebuild the converter's book to the same 64-tick window
+        MarketByPriceFromOrders copyByOrder = new MarketByPriceFromOrders();
+        MarketByPrice64 copyMarketByPrice64 = new MarketByPrice64();
+        copyByOrder.Apply(bytes, ref copyMarketByPrice64);
+        VerifyWindow(book, in copyMarketByPrice64, "from a snapshot");
     }
+
+    // The book's levels within 64 ticks of each side's best must be exactly the 64-tick book's, best first
+    private static void VerifyWindow(MarketByOrderBook book, in MarketByPrice64 marketByPrice64, string how)
+    {
+        byte[] mbpFromBook = new byte[book.MarketByPriceSizeOf(int.MaxValue)];
+        ref MarketByPrice fullDepth = ref book.CopyToMarketByPriceSnapshot(7, mbpFromBook, int.MaxValue);
+        Level[] expectedBids = Window(fullDepth.BidsAsSpan(mbpFromBook).ToArray());
+        Level[] expectedAsks = Window(fullDepth.AsksAsSpan(mbpFromBook).ToArray());
+        List<Level> actualBids = new List<Level>();
+        foreach (Level level in marketByPrice64.EnumerateBids()) actualBids.Add(level);
+        List<Level> actualAsks = new List<Level>();
+        foreach (Level level in marketByPrice64.EnumerateAsks()) actualAsks.Add(level);
+        if (!expectedBids.SequenceEqual(actualBids) || !expectedAsks.SequenceEqual(actualAsks))
+            throw new Exception($"MarketByPriceFromOrders ({how}) diverged: book {book}, bids {actualBids.Count} of {expectedBids.Length}, asks {actualAsks.Count} of {expectedAsks.Length}");
+    }
+
+    // A side's levels, best first, within 64 ticks of its best
+    private static Level[] Window(Level[] levelsBestFirst) =>
+        levelsBestFirst.Length == 0 ? levelsBestFirst : levelsBestFirst.Where(level => Math.Abs(level.Ticks - levelsBestFirst[0].Ticks) < SideByPrice64.Capacity).ToArray();
 
     private ulong PickLiveId() => _liveIds[_random.Next(_liveIds.Count)];
 

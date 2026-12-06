@@ -41,7 +41,12 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public string TradingStatus { get; private set; } = "";
     public double Multiplier { get; private set; }
 
-    public string MaturityDate { get; private set; } = "";
+    public string Contract { get; private set; } = "";             // a future's or option's contract month, its name's contract part
+    public string LastTradeDate { get; private set; } = "";        // when it stops trading, yyyy-MM-dd
+    public string FirstPositionDate { get; private set; } = "";    // a physical future's first position day; blank when cash-settled
+    public double? StrikePrice { get; private set; }
+    public string OptionType { get; private set; } = "";
+    public string TickBands { get; private set; } = "";   // a variable tick rule's bands in prices, "from:step" lowest first: "-inf:10 -500:5 505:10"
 
     // One display string per leg slot ("+ES Dec2025"); blank when the row has fewer legs.
     public string Leg0 { get; private set; } = "";
@@ -52,8 +57,6 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public string Leg5 { get; private set; } = "";
 
     public string Currency { get; private set; } = "";
-    public string BaseCurrency { get; private set; } = "";
-    public string QuoteCurrency { get; private set; } = "";
 
     public WidgetInstrumentHeader(int headerId, in InstrumentHeader256 header256)
     {
@@ -78,36 +81,36 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     {
         _header256 = header256;
         ref readonly InstrumentHeader header = ref _header256.AsInstrumentHeader();
-        Data.InstrumentType instrumentType = header.InstrumentType;
+        Data.InstrumentType instrumentType = header.Definition.InstrumentType;
 
         InstrumentType = instrumentType.ToString();
         InstrumentId = header.InstrumentId == -1 ? null : header.InstrumentId;
-        ExchangeInstrumentId = header.ExchangeInstrumentId;
+        ExchangeInstrumentId = header.Definition.ExchangeInstrumentId;
         CoreGroupId = header.CoreGroupId;
-        Exchange = header.Exchange.ToString();
-        Root = header.Root.ToString();
+        Exchange = header.Definition.Exchange.ToString();
+        Root = header.Definition.Root.ToString();
         TickSize = (decimal)header.TickSize;
         TickValue = header.TickValue;
-        PointValue = header.PointValue;
+        PointValue = header.Definition.PointValue;
         InverseTickSize = header.InverseTickSize;
         TradingStatus = header.TradingStatus.ToString();
-        Currency = header.Currency.ToString();
+        Currency = header.Definition.Currency.ToString();
+        Multiplier = header.Definition.Multiplier;
+        TickBands = NewTickBandsText(in header256.TickBands, header.TickSize);
 
-        Multiplier = 1.0;
-        MaturityDate = "";
+        Contract = ""; LastTradeDate = ""; FirstPositionDate = ""; StrikePrice = null; OptionType = "";
         Leg0 = ""; Leg1 = ""; Leg2 = ""; Leg3 = ""; Leg4 = ""; Leg5 = "";
-        BaseCurrency = ""; QuoteCurrency = "";
 
         if (instrumentType == Data.InstrumentType.Future)
         {
-            ref readonly FutureHeader future = ref _header256.AsFuture();
-            Multiplier = future.Multiplier;
-            MaturityDate = future.MaturityDate.NanosSinceEpoch > 0 ? future.MaturityDate.ToDateString() : "";
+            ref readonly FutureDefinition future = ref _header256.AsFuture().Future;
+            Contract = future.Contract.ToString();
+            LastTradeDate = future.LastTradeTimestamp.ToDateString();
+            FirstPositionDate = future.FirstPositionTimestamp == Timestamp.MinValue ? "" : future.FirstPositionTimestamp.ToDateString();
         }
         else if (instrumentType == Data.InstrumentType.Spread)
         {
             ref LeggedHeader leggedHeader = ref _header256.AsLegged();
-            Multiplier = leggedHeader.Multiplier;
             string[] legTexts = new string[] { "", "", "", "", "", "" };
             int legIndex = 0;
             foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
@@ -116,13 +119,29 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
             }
             Leg0 = legTexts[0]; Leg1 = legTexts[1]; Leg2 = legTexts[2]; Leg3 = legTexts[3]; Leg4 = legTexts[4]; Leg5 = legTexts[5];
         }
-        else if (instrumentType == Data.InstrumentType.Forex)
+        else if (instrumentType == Data.InstrumentType.Option)
         {
-            ref readonly ForexHeader forex = ref _header256.AsForex();
-            BaseCurrency = forex.BaseCurrency.ToString();
-            QuoteCurrency = forex.QuoteCurrency.ToString();
+            ref readonly OptionDefinition option = ref _header256.AsOption().Option;
+            Contract = option.Contract.ToString();
+            LastTradeDate = option.LastTradeTimestamp.ToDateString();
+            StrikePrice = option.StrikePrice;
+            OptionType = option.OptionType.ToString();
         }
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));   // null: every property
+    }
+
+    // The bands as a person reads them, in prices; blank on a fixed grid
+    private static string NewTickBandsText(in Data.TickBands tickBands, double tickSize)
+    {
+        List<string> bandTexts = new List<string>(Data.TickBands.s_capacity);
+        foreach (ref readonly TickBand tickBand in tickBands.Bands)
+        {
+            if (tickBand.StepTicks == 0)
+                break;
+            string fromText = tickBand.FromTicks == int.MinValue ? "-inf" : (tickBand.FromTicks * tickSize).ToString("G");
+            bandTexts.Add($"{fromText}:{(tickBand.StepTicks * tickSize).ToString("G")}");
+        }
+        return string.Join(' ', bandTexts);
     }
 }
 
@@ -178,7 +197,12 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["PointValue"] = r => r.PointValue.ToString(),
         ["InverseTickSize"] = r => r.InverseTickSize.ToString(),
         ["Multiplier"] = r => r.Multiplier.ToString(),
-        ["MaturityDate"] = r => r.MaturityDate,
+        ["Contract"] = r => r.Contract,
+        ["LastTradeDate"] = r => r.LastTradeDate,
+        ["FirstPositionDate"] = r => r.FirstPositionDate,
+        ["StrikePrice"] = r => r.StrikePrice?.ToString() ?? "",
+        ["OptionType"] = r => r.OptionType,
+        ["TickBands"] = r => r.TickBands,
         ["Leg0"] = r => r.Leg0,
         ["Leg1"] = r => r.Leg1,
         ["Leg2"] = r => r.Leg2,
@@ -186,8 +210,6 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["Leg4"] = r => r.Leg4,
         ["Leg5"] = r => r.Leg5,
         ["Currency"] = r => r.Currency,
-        ["BaseCurrency"] = r => r.BaseCurrency,
-        ["QuoteCurrency"] = r => r.QuoteCurrency,
     };
 
     private Avalonia.Point _lastPointerPosition;

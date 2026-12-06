@@ -26,6 +26,7 @@ public class Scenario
     public virtual FileSystemPath ClientName { get; }
 
     public readonly List<Client> Clients = new();   // every algo client of the process: the scenario's own first (its Build method adds it), then those NewClient added
+    private readonly Dictionary<Client, ProfitSeries> _profitSeriesByClient = new();   // one per client: several strategies can share a client's book
     public Timestamp SimulationBegin { get; set; } = Timestamp.MinValue;
     public Timestamp SimulationEnd { get; set; } = Timestamp.MaxValue;
     public ServerSimulator? ServerSimulator { get; private set; }
@@ -65,11 +66,11 @@ public class Scenario
         String8 _root = new String8(root);
         foreach (var header256 in context.EnumerateInstrumentHeaders())
         {
-            Console.WriteLine(header256.AsInstrumentHeader().InstrumentType);
-            if (header256.AsInstrumentHeader().InstrumentType != InstrumentType.Spread)
+            Console.WriteLine(header256.AsInstrumentHeader().Definition.InstrumentType);
+            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Spread)
                 continue;
             ref LeggedHeader leggedHeader = ref header256.AsLegged();
-            if (leggedHeader.InstrumentHeader.Exchange == _exchange && leggedHeader.InstrumentHeader.Root == _root)
+            if (leggedHeader.InstrumentHeader.Definition.Exchange == _exchange && leggedHeader.InstrumentHeader.Definition.Root == _root)
             {
                 LegHeader longLeg = default, shortLeg = default;
                 foreach (LegHeader leg in leggedHeader.Legs)
@@ -82,7 +83,7 @@ public class Scenario
 
                 ref readonly FutureHeader @longLegHeader = ref context.GetInstrumentHeader(longLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
                 ref readonly FutureHeader @shortLegHeader = ref context.GetInstrumentHeader(shortLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
-                if (longLegHeader.MaturityDate >= longMaturity && shortLegHeader.MaturityDate >= shortMaturity)
+                if (longLegHeader.Future.LastTradeTimestamp >= longMaturity && shortLegHeader.Future.LastTradeTimestamp >= shortMaturity)
                 {
                     return ((client ?? Clients[0]).GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
                 }
@@ -91,60 +92,40 @@ public class Scenario
         return default!;
     }
 
-    public Future GetFuture(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null)
+    public Future GetFuture(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null, PeriodType periodType = PeriodType.Month)
     {
         if (Clock.Mode == ClockMode.Simulation)
             AddProductSearch(exchange, root);
-
-        Context context = ContextManager.ServerContext;
-
-        String8 _exchange = new String8(exchange);
-        String8 _root = new String8(root);
-        foreach (var header256 in context.EnumerateInstrumentHeaders())
-        {
-            if (header256.AsInstrumentHeader().InstrumentType != InstrumentType.Future)
-                continue;
-            ref FutureHeader futureHeader = ref header256.AsFuture();
-            if (futureHeader.InstrumentHeader.Exchange == _exchange && futureHeader.InstrumentHeader.Root == _root)
-            {
-                if (months != null && !months.Contains(futureHeader.MaturityDate.Month))
-                    continue;
-
-                if (futureHeader.MaturityDate >= maturity)
-                {
-                    return ((client ?? Clients[0]).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!;
-                }
-            }
-        }
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, maturity, months, periodType))
+            return ((client ?? Clients[0]).GetInstrument(instrumentHeaderId) as Future)!;
         return default!;
     }
 
-    public FutureChain GetFutureChain(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null)
+    public FutureChain GetFutureChain(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null, PeriodType periodType = PeriodType.Month)
     {
         AddProductSearch(exchange, root);
         List<Future> futures = new List<Future>();
-
-        Context context = ContextManager.ServerContext;
-
-        String8 _exchange = new String8(exchange);
-        String8 _root = new String8(root);
-        foreach (var header256 in context.EnumerateInstrumentHeaders())
-        {
-            if (header256.AsInstrumentHeader().InstrumentType != InstrumentType.Future)
-                continue;
-            ref FutureHeader futureHeader = ref header256.AsFuture();
-            if (futureHeader.InstrumentHeader.Exchange == _exchange && futureHeader.InstrumentHeader.Root == _root)
-            {
-                if (months != null && !months.Contains(futureHeader.MaturityDate.Month))
-                    continue;
-
-                if (futureHeader.MaturityDate >= maturity)
-                {
-                    futures.Add(((client ?? Clients[0]).GetInstrument(futureHeader.InstrumentHeader.InstrumentHeaderId) as Future)!);
-                }
-            }
-        }
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, maturity, months, periodType))
+            futures.Add(((client ?? Clients[0]).GetInstrument(instrumentHeaderId) as Future)!);
         return new FutureChain(futures);
+    }
+
+    // The root's futures of one period (monthlies unless asked) still trading at maturity, in header order, whose contract month is one of
+    // months (any when null). Why the period: a root may list weeklies or dailies beside its monthlies, and a chain must not mix them
+    private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, Timestamp maturity, int[]? months, PeriodType periodType)
+    {
+        String8 exchangeString8 = new String8(exchange);
+        String8 rootString8 = new String8(root);
+        foreach (InstrumentHeader256 header256 in ContextManager.ServerContext.EnumerateInstrumentHeaders())
+        {
+            ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
+            if (definition.InstrumentType != InstrumentType.Future || definition.Exchange != exchangeString8 || definition.Root != rootString8)
+                continue;
+            ref readonly FutureDefinition future = ref header256.AsFuture().Future;
+            bool isWantedMonth = months == null || months.Contains(future.Contract.Month);
+            if (future.Contract.PeriodType == periodType && isWantedMonth && future.LastTradeTimestamp >= maturity)
+                yield return header256.AsInstrumentHeader().InstrumentHeaderId;
+        }
     }
 
 
@@ -225,6 +206,17 @@ public class Scenario
         client.OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
         Clients.Add(client);
         return client;
+    }
+
+    /// The profit series of this strategy's client, made by the first strategy that gets a position on it. Startup.
+    public ProfitSeries GetProfitSeries(Strategy strategy)
+    {
+        if (!_profitSeriesByClient.TryGetValue(strategy.Client, out ProfitSeries? profitSeries))
+        {
+            profitSeries = new ProfitSeries(strategy);
+            _profitSeriesByClient.Add(strategy.Client, profitSeries);
+        }
+        return profitSeries;
     }
 
     /// One pass over every client of the process: each client's orders and fills, the process's market data once, then one

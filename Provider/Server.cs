@@ -429,13 +429,13 @@ public class Server : IDisposable
 
         // Step 3: both rows under both locks, acquired from-to and released in reverse, as OnFill does with its two rows
         int instrumentId = controlTransferPosition.InstrumentId;
-        double usdPointValue = _serverContext.GetInstrument(instrumentId).UsdPointValue;
+        Instrument instrument = _serverContext.GetInstrument(instrumentId);
         ref SharedArrayEntry<PositionHeader> fromPositionEntry = ref _serverContext.GetPositionHeader(controlTransferPosition.FromStrategyId, instrumentId);
         ref SharedArrayEntry<PositionHeader> toPositionEntry = ref _serverContext.GetPositionHeader(controlTransferPosition.ToStrategyId, instrumentId);
         fromPositionEntry.AcquireLock();
         toPositionEntry.AcquireLock();
-        fromPositionEntry.GetRef().OnFill(in fromFill, usdPointValue);
-        toPositionEntry.GetRef().OnFill(in toFill, usdPointValue);
+        fromPositionEntry.GetRef().OnFill(in fromFill, instrument);
+        toPositionEntry.GetRef().OnFill(in toFill, instrument);
         toPositionEntry.ReleaseLock();
         fromPositionEntry.ReleaseLock();
 
@@ -673,7 +673,7 @@ public class Server : IDisposable
 
         ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
         allocateInstrument.Symbol = header256.Symbology.Symbol;
-        allocateInstrument.ExchangeInstrumentId = header256.AsInstrumentHeader().ExchangeInstrumentId;
+        allocateInstrument.ExchangeInstrumentId = header256.AsInstrumentHeader().Definition.ExchangeInstrumentId;
 
         if (_instrumentData[instrumentId] != null)
             return instrumentId; // already attached + seeded
@@ -699,7 +699,7 @@ public class Server : IDisposable
         // positions and fills), but only the SPREAD — the instrument the client asked for — echoes
         // an admin reply: the client's GetInstrument handshake reads exactly one. See Spec.md.
         ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
-        if (header256.AsInstrumentHeader().InstrumentType == InstrumentType.Spread)
+        if (header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
         {
             AllocateInstrument allocateLegInstrument = allocateInstrument;
             ref LeggedHeader leggedHeader = ref header256.AsLegged();
@@ -740,7 +740,7 @@ public class Server : IDisposable
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
         int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
         ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
-        if (header256.AsInstrumentHeader().InstrumentType == InstrumentType.Spread)
+        if (header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
         {
             foreach (ref readonly LegHeader legHeader in header256.AsLegged().Legs)
                 OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
@@ -816,8 +816,8 @@ public class Server : IDisposable
         {
             int instrumentId = fill.OrderHeader.OrderId.InstrumentId;
             Instrument instrument = _serverContext.GetInstrument(instrumentId);
-            _serverContext.GetPositionHeader(instrumentId).GetRef().OnFill(in fill, instrument.UsdPointValue);
-            _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef().OnFill(in fill, instrument.UsdPointValue);
+            _serverContext.GetPositionHeader(instrumentId).GetRef().OnFill(in fill, instrument);
+            _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef().OnFill(in fill, instrument);
             _riskLayer.OnFill(in fill);
         }
 

@@ -564,10 +564,13 @@ public class TickHistory
         if (tokens.Length < 4)
             throw new ArgumentException("Filename must be in the form \"{Symbology}.{TickType}.{Frequency}.{Format}[.ext]\".", nameof(filePath));
 
-        Symbology symbology = Symbology.FromString(tokens[0]);
-        TickType tickType = Enum.Parse<TickType>(tokens[1], true);
-        Frequency frequency = Enum.Parse<Frequency>(tokens[2], true);
-        Format format = Enum.Parse<Format>(tokens[3], true);
+        // Why from the right: a symbol may hold dots itself (a strike "C95.0625", a share class "BRK.B"); the three tokens after it
+        // never do, and the last token is the Format unless an extension follows it
+        int formatIndex = Enum.TryParse(tokens[^1], true, out Format _) ? tokens.Length - 1 : tokens.Length - 2;
+        Symbology symbology = Symbology.FromString(string.Join('.', tokens, 0, formatIndex - 2));
+        TickType tickType = Enum.Parse<TickType>(tokens[formatIndex - 2], true);
+        Frequency frequency = Enum.Parse<Frequency>(tokens[formatIndex - 1], true);
+        Format format = Enum.Parse<Format>(tokens[formatIndex], true);
 
         TickHistory tickHistory = new TickHistory(symbology, tickType, frequency, format)
         {

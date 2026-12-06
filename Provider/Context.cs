@@ -204,6 +204,12 @@ public abstract class Context
         return Path.Combine(directoryPath, "ExchangeRates", currency.ToString() + ".exchangerate");
     }
 
+    // One file per product: every expiry and spread of an exchange's root pays the same fees.
+    public static FileSystemPath GetFeesFilePath(FileSystemPath directoryPath, string exchange, string root)
+    {
+        return Path.Combine(directoryPath, "Fees", exchange + " " + root + ".fees");
+    }
+
     public static FileSystemPath GetLoggingServerDirectoryPath(FileSystemPath directoryPath)
     {
         return Path.Combine(directoryPath, "LoggingServer");
@@ -217,6 +223,7 @@ public abstract class Context
     public FileSystemPath RateLimitsDirectoryPath { get; }
     public FileSystemPath CoreGroupsDirectoryPath { get; }
     public FileSystemPath ExchangeRatesDirectoryPath { get; }
+    public FileSystemPath FeesDirectoryPath { get; }
     public FileSystemPath AuditDirectoryPath { get; }
     public FileSystemPath SeriesDirectoryPath { get; }
     public FileSystemPath WorkspaceDirectoryPath { get; }
@@ -287,6 +294,8 @@ public abstract class Context
         Directory.CreateDirectory(CoreGroupsDirectoryPath);
         ExchangeRatesDirectoryPath = Path.Combine(DirectoryPath, "ExchangeRates");
         Directory.CreateDirectory(ExchangeRatesDirectoryPath);
+        FeesDirectoryPath = Path.Combine(DirectoryPath, "Fees");
+        Directory.CreateDirectory(FeesDirectoryPath);
         AlertsDirectoryPath = Path.Combine(DirectoryPath, "Alerts");
         Directory.CreateDirectory(AlertsDirectoryPath);
         AuditDirectoryPath = GetAuditDirectoryPath(DirectoryPath);
@@ -621,7 +630,7 @@ public abstract class Context
         int instrumentsCount = ServerHeader.GetReadonlyRef().InstrumentsCount;
         for (int instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
         {
-            if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().AsInstrumentHeader().ExchangeInstrumentId == exchangeInstrumentId)
+            if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().AsInstrumentHeader().Definition.ExchangeInstrumentId == exchangeInstrumentId)
                 return instrumentHeaderId;
         }
         return -1;
@@ -732,7 +741,7 @@ public abstract class Context
         // Materialize a spread's legs BEFORE taking the non-reentrant lock: the Spread branch below
         // resolves them via GetInstrument, which must hit the cache, not re-enter CreateInstrument.
         int instrumentHeaderId = GetInstrumentHeaderIdByInstrumentId(instrumentId).Read();
-        if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentType == InstrumentType.Spread)
+        if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
         {
             // Value copy via GetReadonlyRef: clients open headers read-only, GetRef would throw.
             LeggedHeader leggedHeader = GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsLegged();
@@ -747,41 +756,28 @@ public abstract class Context
         }
         ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref GetInstrumentHeader(instrumentHeaderId);
         InstrumentHeader instrHeader = header256Entry.GetReadonlyRef().AsInstrumentHeader();
-        SharedArrayEntry<double> exchangeRateEntry = GetExchangeRate(instrHeader.Currency);
+        SharedArrayEntry<double> exchangeRateEntry = GetExchangeRate(instrHeader.Definition.Currency);
 
-        Instrument? instrument = null;
+        _instruments[instrumentId] = instrHeader.Definition.InstrumentType switch
+        {
+            InstrumentType.Future => new Future(header256Entry.Cast<FutureHeader>(), exchangeRateEntry),
+            InstrumentType.Option => new Option(header256Entry.Cast<OptionHeader>(), exchangeRateEntry),
+            InstrumentType.Stock => new Stock(header256Entry.Cast<StockHeader>(), exchangeRateEntry),
+            InstrumentType.Index => new Data.Index(header256Entry, exchangeRateEntry),
+            InstrumentType.Forex => new Forex(header256Entry, exchangeRateEntry),
+            InstrumentType.Perpetual => new Perpetual(header256Entry.Cast<PerpetualHeader>(), exchangeRateEntry),
+            InstrumentType.Spread => new Spread(header256Entry.Cast<LeggedHeader>(), exchangeRateEntry, GetLegInstruments(header256Entry.GetReadonlyRef().AsLegged())),
+            _ => throw new InvalidOperationException($"{GetType()}.CreateInstrument({instrumentId}), Unknown instrument type: {(int)instrHeader.Definition.InstrumentType}"),
+        };
+    }
 
-        if (instrHeader.InstrumentType == InstrumentType.Future)
-        {
-            instrument = new Future(header256Entry.Cast<FutureHeader>(), exchangeRateEntry);
-        }
-        else if (instrHeader.InstrumentType == InstrumentType.Spread)
-        {
-            ref readonly LeggedHeader leggedHeader = ref header256Entry.GetReadonlyRef().AsLegged();
-
-            // Legs reference sibling headers; long = the positive-weight leg (2-leg spreads only: Client.GetInstrument refuses any other shape).
-            Future longLeg = null!;
-            Future shortLeg = null!;
-            foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
-            {
-                Future legFuture = (GetInstrument(GetInstrumentId(legHeader.InstrumentHeaderId)) as Future)!;
-                if (legHeader.Weight > 0)
-                    longLeg = legFuture;
-                else if (legHeader.Weight < 0)
-                    shortLeg = legFuture;
-            }
-
-            instrument = new Spread(header256Entry.Cast<LeggedHeader>(), exchangeRateEntry, longLeg, shortLeg);
-        }
-        else if (instrHeader.InstrumentType == InstrumentType.Forex)
-        {
-            instrument = new Forex(header256Entry.Cast<ForexHeader>(), exchangeRateEntry);
-        }
-        else
-        {
-            throw new InvalidOperationException($"{GetType()}.CreateInstrument({instrumentId}), Unknown instrument type: {(int)instrHeader.InstrumentType}");
-        }
-        _instruments[instrumentId] = instrument;
+    // A spread's legs' instruments, in the header's order; built before the lock (see CreateInstrument), so these hit the cache
+    private Instrument[] GetLegInstruments(LeggedHeader leggedHeader)
+    {
+        Instrument[] legInstruments = new Instrument[leggedHeader.LegCount];
+        for (int legIndex = 0; legIndex < legInstruments.Length; legIndex++)
+            legInstruments[legIndex] = GetInstrument(GetInstrumentId(leggedHeader.Legs[legIndex].InstrumentHeaderId));
+        return legInstruments;
     }
 
     protected void CreatePosition(Instrument instrument)
@@ -964,6 +960,7 @@ public sealed class ServerContext : Context
 {
     private static readonly SymbolStrings s_unknownSymbolStrings = new("?", "?");
     private SymbolStrings?[]? _symbolStrings;   // per instrument header id, built on first use (a GUI's; the trading server never asks)
+    private readonly Dictionary<(String8 Exchange, String8 Root), Fees> _feesByExchangeAndRoot = new();   // each product's fees file, read once, at its first header (the publishing thread only)
 
     // Server-only: the durable record of which clients and instruments were allocated, replayed at
     // startup. Shared memory is never the durable store — it is unlinked once the last mapper drops.
@@ -1040,12 +1037,16 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"ServerContext.ThrowIfExchangeRateIsNotValid({currency}): rate is {usdRate}, must be greater than 0; add {currency}.exchangerate to the server's ExchangeRates folder and restart.");
     }
 
-    // A future's point value must be positive: 0 means its catalog file was imported before PointValue existed.
-    private static void ThrowIfPointValueIsNotValid(in InstrumentHeader header)
+    // What the server can price: a point value above 0 for every traded type (0 means its catalog file predates PointValue), and
+    // a linear perpetual only. Why not a spread or an index: a spread's fills post to its legs, and an index is never traded.
+    private static void ThrowIfNotPriceable(in InstrumentHeader256 header256)
     {
-        // Why only a future: a spread's fills post to its legs, so its own point value prices nothing
-        if (header.InstrumentType == InstrumentType.Future && !(header.PointValue > 0))
-            throw new InvalidOperationException($"ServerContext.ThrowIfPointValueIsNotValid({header.Root}): PointValue is {header.PointValue}, must be greater than 0; re-import its InstrumentDetails with a PointValue.");
+        ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
+        bool isPriced = definition.InstrumentType != InstrumentType.Spread && definition.InstrumentType != InstrumentType.Index;
+        if (isPriced && !(definition.PointValue > 0))
+            throw new InvalidOperationException($"ServerContext.ThrowIfNotPriceable({definition.Root}): PointValue is {definition.PointValue}, must be greater than 0; rebuild its InstrumentDetails with a PointValue.");
+        if (definition.InstrumentType == InstrumentType.Perpetual && header256.AsPerpetual().Perpetual.IsInverse)
+            throw new NotSupportedException($"ServerContext.ThrowIfNotPriceable({definition.Root}): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
     }
 
     public static void ThrowIfInvalidServerName(FileSystemPath serverName)
@@ -1213,6 +1214,10 @@ public sealed class ServerContext : Context
         header.InstrumentId = -1;
         header.ProductGroupId = -1;
         header.InstrumentHeaderId = serverHeader.InstrumentsCount;
+        Fees fees = GetFees(header.Definition.Exchange, header.Definition.Root);
+        header.ExchangeMakerFee = fees.ExchangeMakerFee;
+        header.ExchangeTakerFee = fees.ExchangeTakerFee;
+        header.ClearingFee = fees.ClearingFee;
 
         ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref _instrumentHeaders[header.InstrumentHeaderId];
         header256Entry.Write(header256);
@@ -1220,6 +1225,23 @@ public sealed class ServerContext : Context
         serverHeaderEntry.AcquireLock();
         serverHeader.InstrumentsCount++;
         serverHeaderEntry.ReleaseLock();
+    }
+
+    // The product's fees from its file, read once and kept: every expiry and spread of an exchange's root shares them. No file
+    // means no fees (0), as every header read before fees had files. Called as headers are published; cold path.
+    private Fees GetFees(String8 exchange, String8 root)
+    {
+        // Step 1: already read for an earlier header of this product
+        if (_feesByExchangeAndRoot.TryGetValue((exchange, root), out Fees fees))
+            return fees;
+
+        // Step 2: its file, which must name the product it is filed under
+        string feesPath = GetFeesFilePath(DirectoryPath, exchange.ToString(), root.ToString()).ToString();
+        fees = File.Exists(feesPath) ? Json.Deserialize<Fees>(File.ReadAllText(feesPath)) : new Fees() { Exchange = exchange, Root = root };
+        if (fees.Exchange != exchange || fees.Root != root)
+            throw new InvalidOperationException($"ServerContext.GetFees: {feesPath} names {fees.Exchange} {fees.Root}, must be {exchange} {root}; correct the file's Exchange and Root.");
+        _feesByExchangeAndRoot.Add((exchange, root), fees);
+        return fees;
     }
 
     public int AllocateInstrument(int instrumentHeaderId)
@@ -1240,8 +1262,8 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"{GetType()}.AllocateInstrument({instrumentHeaderId}), InstrumentIds is Full. InstrumentIds.Length: {serverHeader.InstrumentIds.Length}");
         }
         // The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
-        ThrowIfExchangeRateIsNotValid(header.Currency, GetExchangeRate(header.Currency).GetReadonlyRef());
-        ThrowIfPointValueIsNotValid(in header);
+        ThrowIfExchangeRateIsNotValid(header.Definition.Currency, GetExchangeRate(header.Definition.Currency).GetReadonlyRef());
+        ThrowIfNotPriceable(in header256);
         instrumentId = serverHeader.InstrumentIds.LowestClear;
 
         serverHeaderEntry.AcquireLock();
@@ -1264,9 +1286,9 @@ public sealed class ServerContext : Context
     private int AllocateProductGroupId(in InstrumentHeader header)
     {
         // Step 1: an instrument of a group already claimed shares its row
-        String4 productGroupRoot = header.ProductGroupRoot;
+        String4 productGroupRoot = header.Definition.ProductGroupRoot;
         if (productGroupRoot == "")
-            throw new InvalidOperationException($"ServerContext.AllocateProductGroupId: instrument header {header.InstrumentHeaderId} ({header.Root}) has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
+            throw new InvalidOperationException($"ServerContext.AllocateProductGroupId: instrument header {header.InstrumentHeaderId} ({header.Definition.Root}) has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
         int productGroupCount = ServerHeader.GetReadonlyRef().InstrumentIds.Length;
         int productGroupId = 0;
         for (; productGroupId < productGroupCount && !_messageEfficiency[productGroupId].IsEmpty(); productGroupId++)
@@ -1405,8 +1427,8 @@ public sealed class ServerContext : Context
             ref SharedArrayEntry<InstrumentHeader256> entry = ref _instrumentHeaders.GetEntry(i);
             ref readonly InstrumentHeader256 header256 = ref entry.GetReadonlyRef();
             InstrumentHeader header = header256.AsInstrumentHeader();
-            string symbol = header.InstrumentType == InstrumentType.Future || header.InstrumentType == InstrumentType.Spread ? header256.Symbology.Symbol : "-";
-            Console.WriteLine($"[{i}] seq={entry.GetSeq()} type={header.InstrumentType} symbol={symbol} instrumentId={header.InstrumentId} exchangeInstrumentId={header.ExchangeInstrumentId} coreGroupId={header.CoreGroupId} tradingStatus={header.TradingStatus} tickSize={header.TickSize}");
+            string symbol = header.Definition.InstrumentType == InstrumentType.Future || header.Definition.InstrumentType == InstrumentType.Spread ? header256.Symbology.Symbol : "-";
+            Console.WriteLine($"[{i}] seq={entry.GetSeq()} type={header.Definition.InstrumentType} symbol={symbol} instrumentId={header.InstrumentId} exchangeInstrumentId={header.Definition.ExchangeInstrumentId} coreGroupId={header.CoreGroupId} tradingStatus={header.TradingStatus} tickSize={header.TickSize}");
         }
 
         PrintSharedArray(_serverRiskLimits, "ServerRiskLimits [instrumentId]");

@@ -1392,6 +1392,9 @@ The answer to the CME side's proposal (Server.hpp 511, 571, 733, 742: "stamp onl
 
 ### P49. MUST PORT: `InstrumentHeader` carries the per-contract fees (C# `Data/Instrument.cs`; 2026-11-17)
 
+- **Superseded 2026-12-04 by P57 and P59:** three fee fields, `ExchangeMakerFee` @84, `ExchangeTakerFee` @92 and
+  `ClearingFee` @100; the offsets 73 and 81 below no longer hold.
+
 - **Now:** two `double` fields appended after `Currency`, inside the fixed 128 bytes:
 
   ```
@@ -1657,13 +1660,18 @@ together (§10).
   (grains, soybean oil, livestock) or in percent of face (ZN, ZB, ZF) that is 100× the money: MZC bought 2 at 450.00 and
   sold at 453.00 read 3 000, where the truth is 3 × $5 × 2 = $30. This supersedes "The grains … not to be fixed in C++"
   in section 9.
-- **Layout.** `InstrumentHeader` gains `double PointValue` at offset 32, right after `TickSize`: what a price move of
-  1.0 is worth in the contract's `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. The nine fields after it move by
-  8: `InverseTickSize` @40, `DisplayFactor` @48, `InstrumentHeaderId` @56, `InstrumentId` @60, `ExchangeInstrumentId`
-  @64, `ProductGroupRoot` @68, `TradingStatusTimestamp` @72, `Currency` @80, `ExchangeFee` @81, `ClearingFee` @89. Still
-  128 bytes; `FutureHeader` (145), `LeggedHeader` (192) and `InstrumentHeader256` (256) keep their sizes, and
-  `Multiplier` keeps its place in both. `DisplayFactor` is kept. Measured on .NET 10. A reader on the old layout misreads
-  every field after `TickSize`, so C#, C++ and every Mirror end deploy together.
+- **Layout.** `InstrumentHeader` gains `double PointValue` right after `TickSize`: what a price move of 1.0 is worth in
+  the contract's `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. In the same release `Currency` moves up beside
+  the other one-byte fields, followed by three reserved bytes (written as 0). The whole struct, measured on .NET 10:
+  the 4-byte header @0, `InstrumentType` @4, `CoreGroupId` @5, `TradingStatus` @6, `ProductGroupId` @7, `Currency` @8,
+  reserved @9 to @11, `Exchange` @12, `Root` @20, `TickSize` @28, `PointValue` @36, `InverseTickSize` @44,
+  `DisplayFactor` @52, `InstrumentHeaderId` @60, `InstrumentId` @64, `ExchangeInstrumentId` @68, `ProductGroupRoot` @72,
+  `TradingStatusTimestamp` @76, `ExchangeMakerFee` @84, `ExchangeTakerFee` @92, `ClearingFee` @100 (P59 splits the
+  exchange fee in two). Still 128 bytes; `FutureHeader` (145),
+  `LeggedHeader` (192) and `InstrumentHeader256` (256) keep their sizes, and `Multiplier` keeps its place in both.
+  `DisplayFactor` is kept. This replaces every offset an earlier entry gives for this struct (`Currency` at 72, the
+  fees at 73 and 81). A reader on the old layout misreads every field after `ProductGroupId`, so C#, C++ and every
+  Mirror end deploy together.
 - **Not a tick value.** The tick's worth is `PointValue × TickSize` and is derived where it is shown, never stored: a
   stored one would need rescaling at every tick-size change.
 - **Who writes it.** Whoever builds the header: the CME server, from the security definition. The definition gives a
@@ -1705,6 +1713,150 @@ together (§10).
   write a blank row. The edit (`ControlRiskLimit`) and the approval now share that one write (`SetRiskLimit`).
 - **Not on the C++ side:** the widgets, the Logging line.
 - **Verification (C#):** see Spec.md; 19 checks on the real path, all passed.
+
+### P59. MUST PORT: fees come from a file per product, maker and taker (C# `Data/Fees.cs`, `Provider/Context.cs`, `Data/Instrument.cs`; 2026-12-04)
+
+- **Why.** The header's fee fields had no source; every header read 0.
+- **Header.** The single `ExchangeFee` is replaced by two: `double ExchangeMakerFee` @84 (our order was the passive
+  one; negative is a rebate) and `double ExchangeTakerFee` @92; `double ClearingFee` is at @100. Each is for one
+  contract and in dollars, whatever currency the contract quotes in. The rest of the layout is P57's.
+- **File.** `<server>/Fees/<exchange> <root>.fees`, for example `XCME ES.fees`: one per product, static JSON, the whole
+  file one object `{ "Exchange": "XCME", "Root": "ES", "ClearingFee": 0.25, "ExchangeMakerFee": 0.4,
+  "ExchangeTakerFee": 1.38 }`. The `Fees` folder is made with the server's other folders.
+- **Server.** As each instrument header is published, the server sets the header's three fees from the file of that
+  header's `Exchange` and `Root`, for futures and spreads alike. A product's file is read at its first header and kept,
+  so it is read once however many expiries follow. No file: all three 0. A file whose `Exchange` and `Root` are not the
+  product it is filed under: fail loudly, naming the file. An edit to a file takes effect at the next server start.
+- **Verification (C#):** see Spec.md "Fees".
+
+### P60. MUST PORT: the position row is 128 bytes and banks each fill's fees (C# `Execution/Order.cs`, `Provider/Server.cs`; 2026-12-04)
+
+- **Layout.** `PositionHeader` is 128 bytes (it was 57), measured on .NET 10: the 4-byte header @0, `OrderHeader` @4,
+  `Quantity` @32, `AvgPrice` @36, `RealizedProfit` @44, `QuantityTraded` @52, `AlgoStatus` @56, seven reserved bytes
+  @57 to @63 (0), `double ExchangeFees` @64, `double ClearingFees` @72, and the rest to 128 reserved (0). Nothing that
+  existed moves. A row in `ServerPositionHeaders` and `LocalPositionHeaders` is now 192 bytes (64-byte row header plus
+  128), not 128: both regions change length, so the old ones must be deleted while the server is stopped, and the
+  Mirror layout hash changes.
+- **At each fill**, on both rows it touches (the server's and the strategy's), unless the fill's type is `Transfer`:
+  `exchangeFee = |quantity| × (type == Maker ? ExchangeMakerFee : ExchangeTakerFee)` and
+  `clearingFee = |quantity| × ClearingFee`, where the fees are the instrument header's and are dollars already: no
+  currency rate is applied to a fee, only to the price profit. Then `ExchangeFees +=
+  exchangeFee`, `ClearingFees += clearingFee`, `RealizedProfit -= exchangeFee + clearingFee`. An `Auction` fill pays the
+  taker's fee. A `Transfer` fill changes none of the three. The price profit is then added to `RealizedProfit` exactly
+  as before.
+- **So** `RealizedProfit` is after fees, and the two totals say how much of it was fees (negative: earned).
+- **Files.** A position line carries `"ExchangeFees"` and `"ClearingFees"` by name (the C# Logging writes them); the
+  startup load (P56) restores both with the rest of the row, and a line without them reads 0.
+- **Verification (C#):** ES with maker 0.40, taker 1.38, clearing 0.25: a maker buy of 2 at 6000 gives exchange 0.80,
+  clearing 0.50, realized −1.30; a taker sell of 2 at 6001 gives 3.56, 1.00, 95.44; a transfer of 3 changes nothing; an
+  auction sell of 3 at 6001 gives 7.70, 1.75, 90.55. On a yen contract (point value 500 yen,
+  rate 0.0064) with maker −0.30, taker 0.95, clearing 0.20: a maker buy of 1 at 50000 gives exchange −0.30, clearing
+  0.20, realized 0.10; a taker sell of 1 at 50010 gives 0.65, 0.40, 30.95 (the price profit is 32.00).
+
+### P61. MUST PORT: the future header carries the contract's own month (C# `Data/Instrument.cs`; 2026-12-05)
+
+- **Layout.** `FutureHeader` gains, after `bool IsFrontMonth` @144: `uint8 ContractYear` @145 (years since 2000: 27
+  for 2027), `uint8 ContractMonth` @146 (1 to 12) and `uint8 ContractDay` @147 (the day for a daily or weekly contract,
+  0 for a monthly one). `FutureHeader` is 148 bytes (was 145), inside the 256-byte `InstrumentHeader256`; nothing moves.
+  `InstrumentHeader` keeps its three reserved bytes @9 to @11.
+- **Who writes it.** Whoever builds a future's header: the CME server from the security definition's tag 200
+  (`MaturityMonthYear`, `YYYYMM` or `YYYYMMDD`), not from the last trade date: CLF7 is year 27, month 1, though it
+  last trades on 2026-12-21. All three 0 when unknown.
+- **Nothing reads them yet**, in C# or C++.
+- **Verification (C#):** see Spec.md "The future header carries the contract's own month".
+
+### P62. MUST PORT: who started a trade, AggressorSide (C# `Data/Tick.cs`, `Data/MarketByPrice.cs`; 2026-12-05)
+
+- **Wire.** The `Trade` message's signed byte after `TickHeader` (was `Direction`) is `AggressorSide`: `Sell` −1, `None`
+  0, `Buy` 1 (unchanged), plus `Auction` 2 and `Hidden` 3. Same byte, same 37 bytes. The CME server keeps writing 1, −1
+  and 0 from tag 5797; `Auction` and `Hidden` are for later sources.
+- **Book.** A trade takes lots off displayed levels only when it is `Buy` (off the asks) or `Sell` (off the bids). Any
+  other value changes nothing. Do NOT negate the byte to find the side: `Auction` would read as a side.
+- **Verification (C#):** see Spec.md "Who started a trade".
+
+### P63. MUST PORT: each fee is a rate and a type, per contract or basis points (C# `Data/Fees.cs`, `Data/Instrument.cs`, `Execution/Order.cs`; 2026-12-05)
+
+- **Why.** Forex venues and their clearers charge basis points of the traded value, not dollars per contract.
+- **Fee.** 9 bytes, packed: `double Rate` @0, `FeeType` @8 (byte: `PerContract` 0, `BasisPoints` 1). A per-contract rate
+  is dollars per contract as before; a basis-point rate is basis points of one contract's dollar value at the fill price.
+- **Header.** `Fee ExchangeMakerFee` @84, `Fee ExchangeTakerFee` @93, `Fee ClearingFee` @102 (type bytes @92, @101, @110),
+  replacing P59's three doubles @84/@92/@100. Rest of the 128 bytes unchanged.
+- **File.** Each fee is an object: `{ "Exchange": "XCME", "Root": "6E", "ClearingFee": { "Rate": 0.1, "FeeType":
+  "PerContract" }, "ExchangeMakerFee": { "Rate": 0.2, "FeeType": "BasisPoints" }, ... }`; no `FeeType` means per contract.
+- **Fill.** cost = Rate for per contract, Rate × 0.0001 × |price × point value × USD rate| for basis points; the row banks
+  contracts × cost, as in P60. Example: 6E maker 0.2 bps, buy 3 at 1.0850, point value 125,000: 8.1375.
+- **Verification (C#):** see Spec.md "Fees per contract or in basis points".
+
+### P64. MUST PORT: instrument header layout, definitions, periods, names and new types (C# `Data/Instrument.cs`, `Data/Symbology.cs`, `Data/InstrumentDetails.cs`, `Data/Venue.cs`; 2026-12-05)
+
+- **Why.** One owner per fact (the definition structs shared by catalog and header), names that never move (the contract's
+  period, not its last trade date), and every instrument type. Supersedes P61 (contract bytes) and the offsets of P57, P59 and P63.
+- **InstrumentHeader (128 B).**
+  - `Header<InstrumentType>` @0.
+  - Definition @4: `InstrumentType` @4, `Currency` @5, `TickRuleType` @6 (byte), reserved @7, `Exchange` String8 @8, `Root`
+    String8 @16, `ProductGroupRoot` String4 @24, `ExchangeInstrumentId` int @28, `PointValue` @32, `Multiplier` @40,
+    `DisplayFactor` @48.
+  - Run time: `InstrumentHeaderId` @56, `InstrumentId` @60, `CoreGroupId` @64, `TradingStatus` @65, `ProductGroupId` @66,
+    reserved @67-71, `TradingStatusTimestamp` @72, `TickSize` @80, `InverseTickSize` @88, `Fee ExchangeMakerFee` @96,
+    `ExchangeTakerFee` @105, `ClearingFee` @114 (P63's 9-byte Fee), reserved to 128.
+  - `TickSize` is run time (it can change); writing it always writes `InverseTickSize` = 1 / TickSize, exact in decimal.
+- **ContractPeriod (8 B).**
+  - Fields: `PeriodType` @0 (`Month` 0, `Day` 1, `Week` 2, `Quarter` 3), `Year` int16 @1, `Month` @3, `Day` @4, `Week` @5,
+    2 reserved.
+  - Text: `2027-01`, `2027-01-20`, `2027-01w3`, `2027-Q1`. For a quarter, `Month` is its first month.
+- **FutureHeader (161 B).** `LastTradeTimestamp` @128, `FirstPositionTimestamp` @136 (MinValue when none), `Contract` @144,
+  `SettlementType` @152 (`Unknown` 0, `Cash` 1, `Physical` 2), reserved to 160, `IsFrontMonth` @160. `Multiplier` and
+  `MaturityDate` are gone from here (`Multiplier` is in the definition; `MaturityDate` was the last trade).
+- **OptionHeader (164 B).** `StrikePrice` @128, `LastTradeTimestamp` @136, `Contract` @144, `OptionType` @152 (`Put` 0,
+  `Call` 1), `ExerciseType` @153 (`European` 0, `American` 1), `SettlementType` @154, reserved to 160,
+  `UnderlyingInstrumentHeaderId` @160 (-1 none).
+- **StockHeader (168 B).** `Isin` String16 @128, `PrimaryExchange` String8 @144, `ListingDate` @152, `RoundLotSize` int @160.
+- **PerpetualHeader (176 B).** `FundingInterval` @128, `IsInverse` @136, reserved to 144, `FundingRate` @144,
+  `NextFundingTimestamp` @152, `MarkPrice` @160, `IndexPrice` @168.
+- **Other types.**
+  - **Pair and index:** `InstrumentHeader` alone. A pair's base and quote are its `Root` ("BTC-USDT") and its `Currency`.
+  - **LeggedHeader (184 B):** `LegCount` @128, reserved @132-135, `LegHeader` ×6 @136.
+- **Enums.** `InstrumentType` adds `Index` 57 and `Perpetual` 58. `Currency` adds `USDT` 14, `USDC` 15, `BTC` 16, `ETH` 17.
+  `TickRuleType`: `None` 0, `RuleN` = CME tag 6350's value N (1-4 and 13-18 seen on 2025-11-24 and 2026-11-24).
+- **Venue.** TickHeader byte 1 = `Venue` (`Own` 0, `XNAS` 1 … `FINC` 19); OrderTarget's last reserved byte = `Venue`. Every
+  CME tick and order keeps 0.
+- **Names.** Symbol strings use the contract period: `Future XCME ES 2026-12`, a daily `Future XCBT ZCD 2026-12-10`, a spread
+  `Spread XNYM CL -2027-01 +2027-02`. AllocateInstrument carries the symbol and Logging names files by it, so the box's
+  position, fill and risk-limit files are renamed with the one-to-one map the catalog rewrite keeps.
+- **Server.**
+  - Allocation refuses a traded type with `PointValue` 0 (spread and index exempt) and any inverse perpetual.
+  - The front month comes from CME's lead-month flag live, as before.
+- **Deploy.** With the Mirror and the box in one step.
+- **Verification (C#):** see Spec.md "Instruments: definitions, periods, names and venues".
+
+### P65. MUST PORT: variable tick bands in the last 64 bytes of every instrument row (C# `Data/Instrument.cs`; 2026-12-05)
+
+- **Why.** CME's variable tick rule (tag 6350) sets the tradable step by price, can be negative and asymmetric (rule 1: tick
+  10 below -500, 5 from -500 to 500, 10 above 500), and changes over time (rules 17/18 to four levels a side, 2026-06-28).
+- **Layout.** Bytes @192..255 of every 256-byte instrument row, for every type: 8 x `{ int32 FromTicks; int32 StepTicks }`,
+  lowest first, in ticks of the row's `TickSize`. Band i applies from FromTicks up (inclusive); an exclusive CME bound is
+  the next grid price ("P > 500" on a 5 grid = 101). First band normally FromTicks = INT32_MIN. StepTicks 0 = unused slot;
+  all slots 0 = a fixed grid.
+- **Who writes.** The CME server, from the instrument's tag 6350 and CME's tick table, as it publishes the row and whenever
+  the table changes; write all 64 bytes in one row write. The grid (`TickSize`) of a variable-tick instrument is the rule's
+  finest step (tag 969).
+- **Reading.** Step at a price = StepTicks of the last used band with FromTicks <= price; 1 if none.
+- **Verification (C#):** see Spec.md "Tick bands".
+
+### P66. SHOULD PORT: market by price from orders, for MDP3's order book (C# `Data/MarketByPriceFromOrders.cs`; 2026-12-06)
+
+- **What.** Turns order events (add +quantity, reduce and cancel -quantity, prints ignored) into each side's full-depth level
+  totals and the 64-tick book: after each event the level's total goes into the book; when the event empties the book's best
+  level, every level between the old window's far edge and the new one's is written from full depth (the next best is found
+  in full depth when the old window holds nothing). A snapshot rebuilds both sides and fills the book from full depth.
+- **Full depth.** Per side: int quantities over 65,536 ticks centred on the side's best at the last snapshot (or its first
+  level), a 1,024-word occupancy bitmap for "next level worse than X" (LZCNT below for bids, TZCNT above for asks), and up to 64
+  (ticks, quantity) entries outside the array. Use 64-bit arithmetic for the offset of an extreme price (int max/min).
+- **Failure.** A level going negative, an unknown action or a 65th far price: empty the book and stop applying until the next
+  snapshot. Never throw on the feed thread.
+- **Why port.** The live book built from MDP3's order book needs the refill too; a book fed only changed levels loses the
+  levels its window newly reaches when the best empties. Implied prices still come from the price-level book.
+- **Verification (C#):** see Spec.md "Market by price from orders".
 
 ---
 

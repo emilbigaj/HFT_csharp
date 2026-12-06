@@ -2719,7 +2719,8 @@ are untouched by this work: `USD` has rate 1.0, so they compute exactly what the
 The header carries the **currency**, which is a fact about the contract and never changes; a separate shared array carries
 the **rate**, which is volatile. That split is the whole design: one write to a rate row revalues every instrument in that
 currency, where a rate in the header would mean restamping every header. `InstrumentHeader` gains `Currency` (one byte) at
-offset 72 of its fixed 128, so no existing offset moves and no overlay changes size. `<server>/ExchangeRates` is a
+offset 72 of its fixed 128, so no existing offset moves and no overlay changes size (since 2026-12-04 it is at offset 8,
+beside the other one-byte fields; see "Profit is valued by PointValue"). `<server>/ExchangeRates` is a
 `SharedArray<double>` of `Currencies.s_capacity` = 32 rows indexed by the enum value, created last so no array id moves —
 sized by a constant rather than the enum's count so that adding a currency later does not change the Mirror's layout hash
 and force every desk to reinstall the same day. The Mirror needs nothing new: `PublishRows` walks every array by id and
@@ -2773,6 +2774,9 @@ on the C++ side yet, so a C++-fed server prices every instrument as USD until it
 `cpp_alignment_report_2026-11-12_currency.md`).
 
 ## The instrument header carries its fees (2026-11-17)
+
+(Superseded 2026-12-04: the header carries three fees, `ExchangeMakerFee` @84, `ExchangeTakerFee` @92 and `ClearingFee`
+@100, in dollars, filled from the server's fees files and taken out of profit at each fill; see "Fees".)
 
 `InstrumentHeader` gains `ExchangeFee` at offset 73 and `ClearingFee` at offset 81, both `double`, both the cost of one
 contract in the header's own `Currency`. They go where `Currency` left off inside the fixed 128 bytes, so the struct is
@@ -3434,17 +3438,25 @@ files hold secrets and live under the directories root, outside source control.
 
 ## Profit is valued by PointValue; Multiplier stays the contract size (2026-12-04)
 
+(Layout superseded 2026-12-05 by "Instruments: definitions, periods, names and venues": `PointValue` and `Multiplier` now
+sit together in `InstrumentDefinition`, at @32 and @40 of the header, for every type. The valuation below is unchanged.)
+
 Profit was the price move times `Multiplier`, and `Multiplier` is the contract's size in its own unit: 500 bushels for
 MZC, $100 000 of face for ZN. That is money only when the price is quoted in the currency per that unit. It is not for a
 product quoted in cents (ZC, ZS, ZW, ZL, MZC, MZS, MZW, MZL, LE, HE, GF) or in percent of face (ZN, ZB, ZF): each was
 100× too big. MZC bought 2 at 450.00 and sold at 453.00 read 3 × 500 × 2 = 3 000; the truth is 3 × $5 × 2 = $30. The
 contract size and what a price move is worth are different facts, and both are kept.
 
-- `InstrumentHeader.PointValue` sits right after `TickSize` (@32): what a price move of 1.0 is worth in the contract's
-  `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. The nine fields after it move by 8 bytes — `InverseTickSize`
-  @40, `DisplayFactor` @48, `InstrumentHeaderId` @56, `InstrumentId` @60, `ExchangeInstrumentId` @64, `ProductGroupRoot`
-  @68, `TradingStatusTimestamp` @72, `Currency` @80, `ExchangeFee` @81, `ClearingFee` @89 — and the struct stays 128
-  bytes, so no overlay changes size. `DisplayFactor` stays: the C++ CME server uses it.
+- `InstrumentHeader.PointValue` sits right after `TickSize`: what a price move of 1.0 is worth in the contract's
+  `Currency` (ES 50, MZC 5, ZN 1 000), 0 when unstamped. `DisplayFactor` stays: the C++ CME server uses it.
+- The header's layout, measured (the user's, the same day): `Currency` moved up beside the other one-byte fields, with
+  three reserved bytes after it. The 4-byte header @0, `InstrumentType` @4, `CoreGroupId` @5, `TradingStatus` @6,
+  `ProductGroupId` @7, `Currency` @8, reserved @9 to @11, `Exchange` @12, `Root` @20, `TickSize` @28, `PointValue` @36,
+  `InverseTickSize` @44, `DisplayFactor` @52, `InstrumentHeaderId` @60, `InstrumentId` @64, `ExchangeInstrumentId` @68,
+  `ProductGroupRoot` @72, `TradingStatusTimestamp` @76, `ExchangeMakerFee` @84, `ExchangeTakerFee` @92, `ClearingFee` @100, ending at
+  108 of the struct's 128 bytes, so no overlay changes size. The 8-byte fields now sit 4 bytes off an 8-byte boundary
+  (before the move the four doubles and the timestamp were on one, the fees were not). None crosses a cache line: a
+  shared-array row's value starts on a cache-line boundary, and no 8-byte field spans offset 64.
 - Why the point value is stored and not the tick's worth: the tick value is `PointValue × TickSize`, not a fact of its
   own, and a contract's tick size changes over its life (the catalog holds the first tick size and a schedule of
   changes). A stored tick value must be rescaled at every change, in the import, in the catalog's replay and in the
@@ -3531,6 +3543,363 @@ permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets
   change (strategy MZC 3, strategy ES 1, firm ES 1) and none for a denied, stale or repeated answer; the strategy GUI's
   audit holds all 11 requests and answers. Layout measured: 41 bytes, `ClientId` @4, `StrategyId` @8, `State` @12,
   `RiskLimit` @13.
+
+## Who started a trade: AggressorSide (2026-12-05)
+
+`Trade.Direction` was a signed byte, +1 a buyer, −1 a seller, 0 no aggressor, and the book took a trade's lots off the side
+the negated number named. A number cannot say why there was no aggressor, and stocks need the reason: a trade against a
+hidden or midpoint order took no displayed level, and if it arrived as a buy or a sell it would wrongly take displayed size
+off our book.
+
+- `Trade.AggressorSide` (`Data/Tick.cs`) is an enum in the same signed byte: `Sell` −1, `None` 0, `Buy` 1 (the old
+  numbers, so the C++ server's trades and the message's 37 bytes are unchanged), `Auction` 2 (an auction's uncross), and
+  `Hidden` 3 (against liquidity the book never showed). Never renumber.
+- Only a `Buy` or a `Sell` takes displayed levels: `MarketByPrice64.OnTrade` tests for exactly those two, where it used
+  to negate the number (which would have read `Auction` as a side).
+- `AggressorSides.GetSign()` gives +1, −1 or 0 (`None`, `Auction`, `Hidden`). Code that signs a trade uses it, never the
+  number: a strategy multiplying by the raw value would weigh a `Hidden` print three times as a buy.
+- Not UpTick/DownTick (the user's first idea): those say how the price moved from the last trade, which a buyer can make
+  either way. The aggressor is the exchange's fact; the tick direction can be worked out from consecutive prices.
+- The simulator keeps its own signed numbers for matching (an order's side) and uses the enum where a `Trade` message is
+  read or built. Its recorded trades and its `PublishTrade` calls are `Buy` or `Sell`; nothing writes `Auction` or
+  `Hidden` yet. The converter or the simulator must set them when stock or auction data needs them.
+- Behaviour is unchanged for all existing data: every trade there is `Buy`, `Sell` or `None`, and `GetSign` returns the
+  numbers the code read before.
+- Outside the repo (backed up first): `PRODUCTION_Equity` (`Nikkei/NikkeiLadderAlgo.cs`,
+  `SecondOutright/LeadForecaster.cs`), `PRODUCTION_Metals` (`Ladder/LadderAlgo.cs`, `Ladder/LeadForecaster.cs`) and
+  `Features/Features/Strategy.cs` read the sign through `GetSign`. `PRODUCTION_Second` still reads the single-level
+  trade removed on 2026-12-02 and was left for its own update; `Features` has the same older handler and does not build
+  against the current library either.
+- Verified: the library builds, and `PRODUCTION_Equity` and `PRODUCTION_Metals` build against it (in scratch copies). A
+  scratch program, 7 checks, all passed: a buyer takes 3 off the 101 offer; a seller takes 3 off the 100 bid; `None`,
+  `Auction` and `Hidden` at either price take nothing; `GetSign`; the enum is one signed byte with the old numbers.
+- Hot path: the book's test is two integer compares where it was a negate and a compare; no allocation. Not benchmarked.
+
+## The future header carries the contract's own month (2026-12-05)
+
+(Superseded the same day by "Instruments: definitions, periods, names and venues": the three byte fields became the
+8-byte `ContractPeriod` inside `FutureDefinition`, and the name itself is now the contract's period.)
+
+CME names a contract by its contract month (tag 200: `YYYYMM`, `YYYYMMDD` for a daily or weekly contract), not by its
+last trade date, and the two differ: CLF7 is the January 2027 crude contract and last trades on 2026-12-21; SR3U6 is the
+September 2026 SOFR contract and last trades on 2026-12-15. The header had only the last trade date (`MaturityDate`).
+
+- `FutureHeader` holds it, after `IsFrontMonth`: `ContractYear` @145 in years since 2000 (27 for 2027; a byte holds
+  2000 to 2255), `ContractMonth` @146 (1 to 12) and `ContractDay` @147 (its day for a daily or weekly contract, 0 for a
+  monthly one). All three 0 means not stamped. `FutureHeader` grows from 145 to 148 bytes, inside the 256 it overlays;
+  nothing moves.
+- Why the future's header and not every instrument's (the user's, the same day; first built in `InstrumentHeader`'s
+  three reserved bytes): only a future has a contract month. A spread's identity is its legs and an FX pair has none,
+  and `FutureHeader` already owns the future's own dates. An option's month will need its own fields anyway, since
+  CME's option months carry week codes (`2026-12w1`) a day byte cannot hold.
+- `InstrumentDetails.ContractYear`, `ContractMonth` and `ContractDay` carry it in the catalog as the full year, the month
+  and the day (Databento's `maturity_year`, `maturity_month`, `maturity_day`), 0 until the import writes them. The
+  simulator copies them into a future's header, beside `MaturityDate`; a file without them leaves the three at 0.
+- Nothing reads them yet: names, short symbols, month filters and expiry logic still use `MaturityDate`. They are the
+  ground for naming contracts by contract month, a change not made here.
+- Verified in a scratch program on the built libraries: `FutureHeader` 148 bytes and `InstrumentHeader` 128; CLF7 (last
+  trade 2026-12-21) published with contract month 2027-01 reads year 27, month 1, day 0 from its future header; a daily
+  published as 2026-12-10 reads 26, 12, 10; a catalog file without them reads 0, 0, 0; the future header's JSON names
+  the three, and the instrument header's holds neither them nor its reserved bytes.
+
+## Fees: a file per product, stamped on its headers, taken out of profit at each fill (2026-12-04)
+
+The header had two fee fields and nothing filled them, and no profit figure knew a fee. Now the server owns the fees,
+and every fill pays them.
+
+- `<server>/Fees/<exchange> <root>.fees` (`XCME ES.fees`), one file per product: every expiry and spread of an
+  exchange's root pays the same fees. It is static JSON, the whole of a `Fees` struct (`Data/Fees.cs`): `Exchange`,
+  `Root`, `ClearingFee`, `ExchangeMakerFee`, `ExchangeTakerFee`, each for one contract and in dollars whatever the contract quotes in. The
+  exchange charges one fee when our order was the passive one and another when it took liquidity; a negative fee is a
+  rebate. `Context.FeesDirectoryPath` and `Context.GetFeesFilePath(directoryPath, exchange, root)` name the folder and
+  the file; the folder is made with the context's others.
+- `InstrumentHeader` carries `ExchangeMakerFee` @84, `ExchangeTakerFee` @92 and `ClearingFee` @100 (the single
+  `ExchangeFee` of 2026-11-17 is gone). `ServerContext.OnInstrumentHeader` stamps all three on each header as it is
+  published, from `GetFees(exchange, root)`: the file is read at the product's first header and kept in
+  `_feesByExchangeAndRoot`, so a product with forty expiries reads its file once. A header's builder (the simulator,
+  the CME server) leaves the three fields alone.
+- No file means no fees: all three are 0. A file whose `Exchange` and `Root` are not the product it is filed under is
+  refused loudly, naming the file (a copied file that was never edited). An edit to a file takes effect at the next
+  server start.
+- At each fill `PositionHeader.OnFill(in fill, instrument)` works out the fill's two fees — contracts ×
+  `Instrument.GetExchangeFee(fill.FillType)` (the maker's for a `Maker` fill, the taker's for every other, an `Auction`
+  fill included) and contracts × the header's `ClearingFee`, both dollars already, so no rate is applied (the user's:
+  fees are in dollars; only the price profit converts) — adds
+  them to the row's `ExchangeFees` and `ClearingFees`, and takes both out of `RealizedProfit`. So `RealizedProfit`, and
+  every profit figure built on it, is after fees; the two totals say how much of it was fees, negative meaning earned.
+  A `Transfer` fill pays nothing: the server moved a position between two books and nothing traded. Both rows a fill
+  touches (the server's and the strategy's) do the same.
+- Example, ES with maker 0.40, taker 1.38, clearing 0.25: a maker buy of 2 at 6000.00 then a taker sell of 2 at 6001.00
+  earns 100.00 on price and pays 0.80 + 2.76 in exchange fees and 1.00 in clearing fees, so `RealizedProfit` reads 95.44,
+  `ExchangeFees` 3.56 and `ClearingFees` 1.00.
+- `PositionHeader` is 128 bytes, two cache lines after its row header (a shared-array row's value starts on a cache-line
+  boundary): the first 64 hold what the order path reads, ending with `AlgoStatus` @56 and seven reserved bytes; the
+  second starts with `ExchangeFees` @64 and `ClearingFees` @72 and is otherwise spare. The row's length in its shared
+  array goes from 128 to 192 bytes, so a server that still holds the old position regions must have them deleted while
+  stopped. Position file lines carry the two totals by name, so they survive a restart; an old line reads 0 for both.
+- The Positions widget has ExchangeFees and ClearingFees columns; its Profit and Realized columns are after fees.
+- A strategy that subtracts its own fee estimate from these profit figures now counts fees twice wherever a fees file
+  exists.
+- Per fill, on the server's CoreGroup thread: two more multiplies and three more adds per row, no allocation.
+- Verified in a scratch program on the built libraries, 14 checks, all passed: the folder and file name; the first ES
+  expiry carries maker 0.40, taker 1.38, clearing 0.25, and the second carries them with the file deleted in between;
+  a product with no file reads 0; NIY, a yen contract, carries a maker rebate of −0.30 dollars; a file filed under XCBT
+  ZC that names XCBT ZS is refused. Then, on the server's own position row, as `Server.OnFill` applies them: a maker buy
+  of 2 (exchange 0.80, clearing 0.50, realized −1.30); a taker sell of 2 a point higher (3.56, 1.00, 95.44); a transfer
+  of 3 (unchanged); an auction sell of 3 (7.70, 1.75, 90.55); the position's profit reads 90.55. On the yen contract at
+  a rate of 0.0064: a maker buy of 1 reads exchange −0.30, clearing 0.20, realized 0.10, with no conversion; a taker
+  sell 10 points higher adds a price profit of 10 × 500 yen × 0.0064 = 32.00 and reads 0.65, 0.40, 30.95. Layouts
+  measured: `PositionHeader` 128 with the offsets above; a position line's JSON round trip
+  keeps both totals, and an old line reads 0 for both. Not driven by a live exchange fill: the three call sites in
+  `Server` and the transfer dialog pass the instrument and compile.
+
+## Fees per contract or in basis points (2026-12-05)
+
+(Offsets superseded the same day by "Instruments: definitions, periods, names and venues": the three fees are at @96, @105
+and @114. Everything else below stands.)
+
+Forex venues and their clearers charge basis points of the traded value, not dollars per contract. Each of the three fees
+is now a `Fee` (`Data/Fees.cs`): a `Rate` and a `FeeType`, `PerContract` (0, the rate is dollars per contract, as before)
+or `BasisPoints` (1, the rate is basis points of the fill's dollar value). The file, the header and the fill all carry the
+same struct.
+
+- File: each fee is an object, `"ExchangeMakerFee": { "Rate": 0.2, "FeeType": "BasisPoints" }`; a fee with no `FeeType`
+  is per contract. No fees file existed before this change, so nothing had to be converted.
+- Header: `Fee` is 9 bytes, packed (`Rate` @0, `FeeType` @8): `ExchangeMakerFee` @84, `ExchangeTakerFee` @93,
+  `ClearingFee` @102, type bytes at @92, @101 and @110. Why packed: three 16-byte aligned fees need 48 bytes and the header
+  has 44 from @84; the second and third rates sit off alignment but inside one cache line, and measured no slower.
+- Fill: `PositionHeader.OnFill` works out one contract's dollar value at the fill price, `Instrument.GetValue(price)` (the
+  point value in dollars, so a yen contract's value is converted), and each fee's `Fee.GetCost(contractValue)`: the rate
+  for a per-contract fee, rate × 0.0001 × |value| for a basis-point one. Contracts × cost is what the row banks, as before.
+  `Instrument.GetExchangeFee(fillType)` returns the maker's or the taker's `Fee` by reference.
+- Example, 6E (point value 125,000) with maker 0.2 bps, taker 0.3 bps, clearing 0.10 per contract: a maker buy of 3 at
+  1.0850 pays 3 × 135,625 × 0.00002 = 8.1375 and 0.30 clearing; a taker sell of 3 at 1.0860 pays 3 × 135,750 × 0.00003 =
+  12.2175 and 0.30. The price profit is 375.00, so `RealizedProfit` reads 354.045.
+- Per fill: one predictable branch and, for a basis-point fee, two multiplies. Measured with BenchmarkDotNet on the fee
+  lines of `OnFill` over 1,024 fills: 2.09 ns before, 1.99 ns per contract, 2.28 ns in basis points; no allocation.
+- Verified in a scratch program on a copy of the repo, 16 checks, all passed: `Fee` 9 bytes, the header 128 with the fees
+  at @84, @93 and @102; the cost of 0.2 bps on $135,625 is 2.7125, a negative value charges on its size, a negative rate
+  is a rebate, an empty fee costs 0; a written file names the type and the rate and a hand-written fee with no type reads
+  as per contract; headers carry their product's fees and a product with no file has none; on the server's own position
+  row, ES per contract reads 3.56, 1.00 and 95.44 exactly as before; 6E reads the example above; a transfer pays nothing;
+  NIY at 2 bps of 50,000 × 500 yen × 0.0064 = $160,000 pays 32.00.
+
+## Market by price from orders (2026-12-06)
+
+A strategy reads `MarketByPrice64`: each side's best price and the 63 ticks behind it. A market-by-order feed (Databento's
+MBO in backtests, CME MDP3's order book live) says which order moved, not what a level now holds, so something has to turn
+order events into level totals and those totals into the 64-tick book. That is `MarketByPriceFromOrders` (`Data/
+MarketByPriceFromOrders.cs`).
+
+- **Full depth.** Each side keeps every level's total (`PriceLevelsByTicks`): an array over 65,536 ticks centred on the
+  side's best price at the last snapshot (or its first level), an occupancy bitmap that finds the next level in a few word
+  reads, and a short list (64) for a level outside the array. An add puts its lots on its level, a reduce or a cancel takes
+  them off; a print moves nothing (the feed states the resting side's change as its own event).
+- **The book.** After each event the level's new total goes into the `MarketByPrice64`. When the event empties the book's best
+  level, the window moves to the next best and reaches further than before. Every level between the old window's far edge
+  and the new one's is put back from full depth, and the next best is found in full depth when nothing was left in the old
+  window. A book fed only the levels that change misses those levels until they happen to change: on EMD on 2025-11-24 the old
+  path had a wrong best level 71 times and a wrong level among the best ten 65,779 times; NKD lost only its farthest level.
+- **Snapshot.** Both sides are rebuilt from scratch and the book is filled from full depth.
+- **A feed it cannot apply.** A level going negative, an unknown action or a 65th far price empties the book and sets
+  `IsValid` false until the next snapshot, so nothing quotes off a wrong book. The simulator turns that into an exception
+  naming the message: a recorded file that does this is corrupt.
+- **The simulator.** `InstrumentSimulator` keeps the recorded market's own 64-tick book (without our orders) and passes every
+  level the converter writes, refills included, through a struct receiver (`IPriceLevelChanged`, no delegate) into the
+  update it already runs through the MBP pipeline. A snapshot goes through as the converter's book. `GetMarketQuantity`
+  reads full depth from it. `MarketByPriceByOrder` and `SideByPriceByOrder` are deleted.
+- **Live.** The class is hot-path grade: no allocation after construction, no lock, delegate or exception per event. The C++
+  CME server ports it to turn MDP3's order book into the book it publishes (P66). The price-level book with implied prices
+  stays the live source for implied liquidity: MDP3's order book has no implied orders.
+- **Speed**, measured on whole recorded days, best of 7 passes: 15 to 25 ns an order event including the book write; the old
+  aggregation plus its changed-levels path, which did less, 19 to 21 ns.
+- **Verified:**
+  - In a scratch program on a copy of the repo: the book against the exact answer (each side's best price and every level
+    within 64 ticks of it, from full depth) after every message of NKD and EMD on 2025-11-24, 25 and 26. That is 2.9 million
+    messages and 0 wrong books, with the default array and with a 256-tick array that forces the far-price list.
+  - `MarketByOrderBookTest`: 100,000 random events on a 64-tick array, checked against the full order book every 1,000 and
+    after a snapshot round trip. Passed.
+  - A one-day replay through the simulator (NKD and EMD, 2025-11-25): no exception, 383 fills on each.
+
+## Instruments: definitions, periods, names and venues (2026-12-05)
+
+An instrument's facts were typed three times: in its catalog file, in its header, and by the simulator copying one into the
+other field by field (and forgetting some: ExchangeInstrumentId was never copied). Futures were named by their last trade
+date, which the exchange can move, so names changed and files were renamed, sometimes halfway. Only futures, spreads and a
+stub forex type existed. The plan both sessions agreed is `InstrumentModelPlan.md`; this is what was built.
+
+**Definitions.** Each fact is defined once, in a struct the catalog owns. `InstrumentDefinition` (52 bytes) holds what every
+type has and nothing that changes after listing: type, currency, tick rule, exchange, root, product group, the venue's id,
+`PointValue`, `Multiplier` and `DisplayFactor`. Each type adds its own: `FutureDefinition` (last trade, first position day,
+contract period, settlement type), `OptionDefinition` (strike, last trade, contract period, option, exercise and settlement
+type), `StockDefinition` (ISIN, primary exchange, listing date for a reused ticker, round lot), `PerpetualDefinition`
+(funding interval, inverse). A pair (`Forex`) and an index need nothing of their own; a spread's legs are named in the
+catalog and resolved to rows. The catalog record (`InstrumentDetails`, one class, only the type's own section present)
+holds the very same structs, and one builder, `InstrumentDetails.NewInstrumentHeader256`, copies them whole.
+
+- `Multiplier` is one contract in its unit for every type: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR,
+  1 share. `PointValue` beside it is what a price move of 1.0 is worth on one contract.
+- `Currency` is what the contract is valued and paid in: a pair's quote, a linear perpetual's settlement, an inverse
+  perpetual's base. Pairs name themselves by their `Root` ("BTC-USDT"); no separate base/quote fields repeat it.
+- `TickRuleType` is CME's variable tick rule (tag 6350), an enum named by CME's numbers (`Rule1` … `Rule18`: every value
+  seen on 2025-11-24 and 2026-11-24; ES options are on rule 17, NQ options on 18; only options and spreads use one, every future
+  is `None`). Databento's 255 is written as `None`. The rule's price
+  bands are run time, in the row's tick bands (below).
+
+**Run time.** After the definition the header holds what changes or is stamped: ids, CoreGroup, trading status and its
+time, `TickSize` and `InverseTickSize`, the three fees. `TickSize` is run time because it can change during a contract's
+life: the catalog record keeps the listing value (`InstrumentDetails.TickSize`) and every later change in its `Schedule`;
+`InstrumentHeader.SetTickSize` is the one place the grid moves, writing both fields. A future's `IsFrontMonth` is run time
+the same way. The definition is never written after the header is built.
+
+**Schedules.** Whoever runs the clock applies them. The simulator, at clock start, writes every entry at or before the run's
+start into the header at once and sets a reminder for each entry inside the run, never one past its end (a pending
+reminder past the end drags the last tick past it). `InstrumentDetails.ApplyScheduled` turns an entry into a header value:
+`TickSize` and `IsFrontMonth` today. Front-month flips are now schedule entries in the catalog, derived from the tick
+data and marked `IsDerived`, or stated by CME; the simulator's own walk over last trade dates (`SetFrontMonths`) is gone.
+A plain field a rule derived is named in `DerivedFields`.
+
+**Periods and names.** A future or option is named by its own period, `ContractPeriod` (8 bytes: `PeriodType`, year,
+month, day, week), never by a date the exchange can move. `PeriodType` is Month, Day (a daily or weekly future named by
+its day, CME tag 200 `yyyyMMdd`; an OPRA option by its expiry), Week (a weekly option, `yyyyMMwN`) or Quarter (a delivery
+quarter). The text writes the period, so a monthly, a weekly, a daily and a quarterly of one root never share a name:
+`Future XLME CA 2027-01`, `2027-01w3`, `2027-01-20`, `2027-Q1`. Where the exchange lists one instrument for a date, that is
+one contract whatever cycle the date belongs to (LME's third-Wednesday monthly is the daily prompt for that date).
+`Scenario.GetFuture` and `GetFutureChain` take a `PeriodType` (Month unless asked), so a chain never mixes periods; their
+`months` filter reads the contract's month, so `[1]` finds CLF7, not the contract that stops trading in January.
+
+| Type | Name | Short |
+|---|---|---|
+| Future | `Future XNYM CL 2027-01`, daily `Future XCBT ZCD 2026-12-10` | `CL Jan27`, `ZCD 10Dec26` |
+| Spread | `Spread XNYM CL -2027-01 +2027-02` (legs in contract order) | `CL -Jan27 +Feb27` |
+| Option | `Option XCME EW1 2026-12w1 C6025`, `Option XNYM LO 2027-01 P-2.5`, `Option OPRA AAPL 2026-12-18 C200` | `EW1 Dec26w1 C6025` |
+| Stock | `Stock EQUS QQQ`, a reused ticker `Stock EQUS META~2022-06-09` | `QQQ` |
+| Index | `Index XCME SPX` | `SPX` |
+| Pair, perpetual | `Forex BINANCE BTC-USDT`, `Perpetual BINANCE BTC-USDT` | `BTC-USDT` |
+
+Tick files carry the same names. `TickHistory.FromFilePath` reads a file name from the right, so a dot inside a symbol (a
+strike `C110.5`, a share class) no longer breaks it.
+
+**Flat by.** `Future.FlatByTimestamp` is the earlier of the first position day's open and the last trade: the last moment a
+holder who never takes delivery may hold the contract. First notice, first and last delivery and final settlement stay in
+the catalog only; history before CME's Reference Data API has none of them, so they stay unknown unless a rule derives them.
+
+**Venues.** Byte 1 of every tick (`TickHeader.Venue`, was reserved) names where it happened; `Own` (0) is every CME tick and
+every file written before venues. `OrderTarget`'s last reserved byte names where an order goes. One stock is one instrument
+with every venue's ticks in its files.
+
+**What the server refuses.** Allocation needs `PointValue` above 0 for every traded type (a spread's fills post to its legs
+and an index is never traded, so those two are exempt) and refuses an inverse perpetual.
+
+**Layout** (bytes; every type's row inside the 256-byte overlay): `InstrumentHeader` 128: `Header` @0, `InstrumentDefinition`
+@4 (`InstrumentType` @4, `Currency` @5, `TickRuleType` @6, `Exchange` @8, `Root` @16, `ProductGroupRoot` @24,
+`ExchangeInstrumentId` @28, `PointValue` @32, `Multiplier` @40, `DisplayFactor` @48), `InstrumentHeaderId` @56,
+`InstrumentId` @60, `CoreGroupId` @64, `TradingStatus` @65, `ProductGroupId` @66, `TradingStatusTimestamp` @72, `TickSize`
+@80, `InverseTickSize` @88, fees @96, @105, @114. `FutureHeader` 161 (definition @128, `Contract` @144, `IsFrontMonth`
+@160); `OptionHeader` 164 (`Contract` @144, `UnderlyingInstrumentHeaderId` @160); `StockHeader` 168; `PerpetualHeader` 176
+(funding rate, next funding, mark and index price from @144); `LeggedHeader` 184 (`LegCount` @128, legs @136). A pair and an
+index use `InstrumentHeader` alone. Every row's last 64 bytes, @192, are its tick bands.
+
+**Tick bands.** CME's variable tick rule says which step an order may trade on at a price: rule 1 on a 5 grid trades in 10s
+below −500, in 5s from −500 to 500, in 10s above 500. Bands can be negative and asymmetric, and CME changes them (rules 17
+and 18 went from two to four levels a side on 2026-06-28), so they are run time, not definition.
+- **Header:** `TickBands`, the last 64 bytes of every type's 256-byte row (@192), after the longest type header (184): up to
+  eight `TickBand { int FromTicks; int StepTicks }`, lowest first, in ticks of the instrument's grid. A band applies from its
+  price up, inclusive. An exclusive bound is the next grid price: CME's "P > 500" on a 5 grid is `FromTicks` 101. The lowest
+  band starts at `int.MinValue`, and a slot with `StepTicks` 0 is unused. Empty means a fixed grid.
+- **Source:** dated `TickBands` entries in the catalog's schedule (`InstrumentDetailTickBands`, `"ValueType": "TickBands"`),
+  applied like every schedule entry. Each entry replaces all eight slots. `TickBands.FromBands` refuses more than eight
+  bands, bands out of order and a step below one tick, loudly, naming the entry.
+- **Grid:** a variable-tick instrument's grid (`TickSize`) is the rule's finest step, and its bands are counted in it, so a
+  `TickSize` schedule entry on an instrument with bands is refused rather than leaving the bands on the wrong grid.
+- **Use:** `Instrument.GetStepTicks(priceTicks)` (and `TickBands.GetStepTicks`) is the tradable step at a price: 1 on a fixed
+  grid or below every band. It takes at most eight compares; BenchmarkDotNet over 1,024 prices measured 0.48 ns on a fixed
+  grid and 1.6 ns on rule 1's three bands, with no allocation. Nothing refuses an off-step order yet; the exchange does.
+- **Widget:** the Instrument Headers widget's TickBands column shows them in prices, "from:step" ("-inf:10 -500:5 505:10").
+- **Verified** in a scratch program on a copy of the repo, 23 checks, all passed:
+  - Layout: 8 and 64 bytes, every type's header at most 184, the bands at @192.
+  - Rule 1's steps at ±500, ±505, 510, 0 and both int extremes.
+  - Empty bands and prices below every band step 1.
+  - Eight bands fit; nine, out-of-order and a zero step are refused.
+  - A schedule entry writes them, and a later entry replaces them.
+  - A `TickSize` entry is refused under bands but still applies on a fixed grid.
+  - The catalog JSON round-trips them, `int.MinValue` included.
+
+**Catalog file.** `{ "Symbol", "TickSize", "Definition": {...}, "Future" | "Option" | "Stock" | "Perpetual": {...},
+"Legs", "UnderlyingSymbol", "Description", "DatabentoSymbol", "Units", "MatchType", "Sessions", the future's catalog-only
+dates, "Schedule", "DerivedFields" }`. `Symbol` is written for a reader and ignored on read. The old format does not load:
+the catalog is rewritten from the raw downloads, with a one-to-one map of old to new names kept for the tick files and the
+S: files named by symbol (keyed by file name and by the file's own symbol, since some old files were renamed halfway).
+
+**Verified** in scratch on a copy of the repo:
+- The solution builds. A layout program: 149 checks, all passed. They cover 15 struct sizes and 47 field offsets, names for
+  all seven types built and parsed back and unique, a monthly, a weekly, a daily and a quarterly of one root (four names,
+  each parsing back, sorted by start), a quarter inside a spread name, a dot inside a tick file name, the catalog JSON of
+  every type written, read and written again byte-identical, and the builder (definition copied whole, the listing tick
+  size and its exact inverse, legs in contract order, ratio weights, an option's underlying row, an OPRA option with
+  none; seven legs, a missing section and a wrong-type access refused).
+- Today's Databento catalog converted: NKD and EMD with 0 failures. All 132,265 records converted with 0 header failures;
+  the name collisions were weeklies the test converter guessed from symbol letters, which the rebuild takes from CME's
+  contract day.
+- A one-day replay (NKD and EMD, 2025-11-25, real MBO data), old build on today's files against new build on the converted
+  catalog and renamed tick files: every header field identical at clock start and stop. The one difference is
+  ExchangeInstrumentId, which the old simulator never copied. Fills cannot show equality: the Testing strategy reacts to
+  measured latency, and the old build against itself gave 340 then 301 EMD fills.
+
+**Not built yet:**
+- The stock simulator rules: MBO per day instead of per run, and publishing prints with no aggressor. These are for when
+  EQUS data arrives.
+- `QuantityTraded` as long.
+- An option's underlying resolved to an Instrument; the header carries its row.
+- Refusing an order whose price is off its band's step.
+- Inverse perpetuals.
+
+## Profit series: a strategy's profit by contract, by root and in total (2026-12-04)
+
+Every strategy records its profit at a set frequency (`ProfitSeries.Frequency`, a minute unless the scenario sets another,
+such as a second or ten, before its strategies get their positions) as `Point` series in its Series folder: `Profit` for the client's whole
+book, `Profit ES` for each root and `Profit ES Dec26` for each contract (its short symbol). `Strategy.GetPosition` starts
+them, the first time a position is got, beside its markouts.
+
+- Beside them, the position: `Position ES Dec26` (the contract's quantity) and `Position ES` (the root's), a point each
+  time one changes; none for the whole book (the user's, 2026-12-05: quantities of different products do not add up).
+  A root's position is the sum of its contracts' quantities now, not a running total: a quantity is a state, not a
+  history, so it corrects itself (a contract flattened by hand while the strategy was stopped). The consequence is that
+  a contract dropped from the strategy while not flat leaves the root's position; a strategy rolls flat, and the
+  server's Positions widget shows the book as it is. A position that never leaves flat writes no point.
+
+- The roll is why none of them is a sum of the positions held now. A position's profit lives on its contract: when ES
+  Dec rolls off and the strategy starts the next month holding ES Mar, a sum would drop by everything Dec made. So every
+  series is a running total fed by changes. Each minute, for each position, the change is its profit now minus the
+  last point of its contract's series; the contract's series takes the new profit, and the change is added to its
+  root's and the book's. A contract that has left the strategy leaves what it made inside the root and the book.
+- A live strategy resumes each series from its file's last point (`Strategy.NewSeries` already loads it in Realtime),
+  so the totals carry on across a restart, and the first minute after a start counts whatever a position's profit
+  moved by while the strategy was stopped. The contract's series is therefore exactly the position's profit as the
+  Positions widget shows it, after fees.
+- A contract that already has profit but no series file yet puts that whole profit into its root's and the book's
+  series in its first minute: the first live day of this feature, each root and the book step up by what their current
+  contracts have made so far. A backtest starts every series at zero.
+- An open position with no quote has no profit figure (not a number), so its minute writes nothing and a later minute
+  catches up. A minute in which nothing changed writes nothing. A spread gets no series: its fills land on its legs.
+- `ProfitSeries` (`Strategy/ProfitSeries.cs`) is one per client, kept by the scenario (`Scenario.GetProfitSeries`),
+  because several strategies can share one client's book (Grains builds one per family): they share the book's series
+  and a root's. Two strategies cannot get the same position (each would open its markouts file), so a position is added
+  once. The pass is a `TickTocker` at that frequency; live it runs on the Clock thread, off the strategy's loop,
+  so the two lists are replaced whole when a position is added, never edited in place. It allocates only when a
+  position is added. Each series is its own logging channel, as every series is.
+- Verified in a scratch program on the built libraries, two runs, 12 checks, all passed. Run 1, two strategies on one
+  client holding ES Mar27 and NQ Jun27, and ES Jun27: ES Mar reads 100 then 250 with no point for the minute its open
+  position had no quote; ES Jun 50; NQ −40; the ES root 100, 150, 300, one point a minute; the book 100, 110, 260; six
+  series. Run 2, a restart on run 1's series files with ES Mar gone, ES Sep27 added and ES Jun's profit moved by 30
+  while stopped: ES Mar's series is left at 250; ES Jun reads 80 at the start; ES Sep starts from zero and reads 75; the
+  ES root carries on 300, 330, 405; NQ −40 then −20; the book 260, 290, 365, 385. The resume from a file was exercised
+  through a test strategy applying the Realtime branch of `NewSeries` in a simulation (a simulated strategy wipes its
+  Series folder); not run in a live process. Run 1 again with the frequency set to 10 seconds and to 1 second: the same
+  values, their points on 10-second and 1-second marks (00:00:30, 00:01:30, 00:03:30) where a minute gives 00:01, 00:02,
+  00:04. The position series (2026-12-05), 4 more checks in run 1, all passed: ES Mar's position 1, 0, −1 and ES Jun's 2;
+  the ES root's 1, 0, then 1 with ES Jun at 2 and ES Mar at −1 open together; a position that never left flat (NQ) wrote
+  no point; no book position series. In run 2 ES Jun reads 0 again and the ES root 0, ES Mar's −1 having left with it.
 
 ## Open items
 

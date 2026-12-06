@@ -128,12 +128,9 @@ namespace Simulator
 
             InstrumentDetails details = new InstrumentDetails
             {
-                InstrumentType = InstrumentType.Future,
-                Exchange = "XCME",
-                Root = "ES",
+                Definition = new InstrumentDefinition() { InstrumentType = InstrumentType.Future, Exchange = new String8("XCME"), Root = new String8("ES"), PointValue = 50, Multiplier = 50 },
                 TickSize = 0.25,
-                PointValue = 50,
-                MaturityDate = Timestamp.MaxValue
+                Future = new FutureDefinition() { LastTradeTimestamp = Timestamp.MaxValue, Contract = new ContractPeriod(PeriodType.Month, 2099, 12) },
             };
 
             OrderManagerTestProgram test = new OrderManagerTestProgram(serverSim.ExchangeSimulator, details, 1);

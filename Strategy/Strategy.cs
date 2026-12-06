@@ -171,12 +171,15 @@ public class Strategy
         return new Markouts(Client, position, markoutSeries, MarkoutDurations);
     }
 
-    /// The strategy's position in this instrument; the first time it is got, its markouts start recording.
+    /// The strategy's position in this instrument; the first time it is got, its markouts and its profit series start recording.
     public Position GetPosition(Instrument instrument)
     {
         Position position = Client.GetPosition(instrument.InstrumentId);
         if (Positions.TryAdd(position.Instrument.Symbol, position))
+        {
             MarkoutsByPosition.TryAdd(position, NewMarkouts(position));
+            Scenario.GetProfitSeries(this).Add(position);
+        }
         return position;
     }
 

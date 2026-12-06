@@ -538,7 +538,7 @@ public struct OrderTarget()
     public TimeInForce TimeInForce;  // 1
     public OrderTargetAction OrderTargetAction;  // 1
     public OrderStateStatus OrderTargetStatus = OrderStateStatus.Active;
-    private byte _reserved;   // Why: a plain byte, not a fixed buffer: that puts a stack-cookie check in every frame holding the struct
+    public Venue Venue;   // where the order goes; Own (0) is the instrument's own exchange, every future's
 
     /// True when the state is the latest word on this target: the target was answered, or the state has reached its seq.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -569,7 +569,7 @@ public enum AlgoStatus : byte
     Live,
 }
 
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]   // Why: two cache lines, the tail padded by Size, not a fixed buffer: that puts a stack-cookie check in every frame holding the struct
 [RegisterJson]
 public struct PositionHeader()
 {
@@ -580,11 +580,21 @@ public struct PositionHeader()
     public double RealizedProfit = 0;
     public int QuantityTraded = 0;
     public AlgoStatus AlgoStatus = AlgoStatus.Paused;
+    private byte _reserved0;   // Why seven plain bytes: the first cache line ends here, holding what the order path reads; the fee totals start the second
+    private byte _reserved1;
+    private byte _reserved2;
+    private byte _reserved3;
+    private byte _reserved4;
+    private byte _reserved5;
+    private byte _reserved6;
+    public double ExchangeFees = 0;   // @64: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
+    public double ClearingFees = 0;   // @72: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
     public override string ToString() => Json.Serialize(this);
 
-    // RealizedProfit banks in dollars at the rate that applied when it was earned, as the clearer sweeps the day's yen: a
-    // realized figure never changes afterwards, so an audit line means the same tomorrow (see Spec.md).
-    public void OnFill(in Fill fill, double usdPointValue)
+    // RealizedProfit is after fees: each fill takes its exchange and clearing fees, which are in dollars already, out of it and adds
+    // them to the two totals. The price profit banks in dollars at the rate that applied at the fill, as the clearer sweeps the day's
+    // yen: a realized figure never changes afterwards, so an audit line means the same tomorrow (see Spec.md).
+    public void OnFill(in Fill fill, Instrument instrument)
     {
         int quantity = fill.Quantity;
         double price = fill.Price;
@@ -596,6 +606,16 @@ public struct PositionHeader()
         int fillSide = Math.Sign(quantity);
 
         QuantityTraded += Math.Abs(quantity);
+        // Why not a transfer: the server moved a position between two books, so nothing traded and nothing is charged
+        if (fill.FillType != FillType.Transfer)
+        {
+            double contractValue = instrument.GetValue(price);   // one contract's dollar value at the fill price: what a basis-point fee is charged on
+            double exchangeFee = Math.Abs(quantity) * instrument.GetExchangeFee(fill.FillType).GetCost(contractValue);
+            double clearingFee = Math.Abs(quantity) * instrument.Header.ClearingFee.GetCost(contractValue);
+            ExchangeFees += exchangeFee;
+            ClearingFees += clearingFee;
+            RealizedProfit -= exchangeFee + clearingFee;
+        }
         if (oldQty == 0 || oldSide == fillSide)
         {
             // Opening or adding to the same side (sign-coded quantities)
@@ -605,7 +625,7 @@ public struct PositionHeader()
         {
             // Opposite-side trade: close some or all of the existing position
             int closed = Math.Min(Math.Abs(oldQty), Math.Abs(quantity));
-            double pnl = (price - AvgPrice) * closed * oldSide * usdPointValue;
+            double pnl = (price - AvgPrice) * closed * oldSide * instrument.UsdPointValue;
             RealizedProfit += pnl;
 
             if (newQty == 0)

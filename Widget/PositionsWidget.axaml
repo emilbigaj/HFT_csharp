@@ -100,6 +100,8 @@
 				</DataGridTemplateColumn>
 				<DataGridTextColumn Header="QuantityTraded" Binding="{Binding QuantityTraded, StringFormat={}{0:N0}}" SortMemberPath="QuantityTraded" Width="Auto"/>
 				<DataGridTextColumn Header="ProfitPerSide" Binding="{Binding ProfitPerSide, StringFormat={}{0:N2}}" SortMemberPath="ProfitPerSide" Width="Auto"/>
+				<DataGridTextColumn Header="ExchangeFees" Binding="{Binding ExchangeFees, StringFormat={}{0:N2}}" SortMemberPath="ExchangeFees" Width="Auto"/>
+				<DataGridTextColumn Header="ClearingFees" Binding="{Binding ClearingFees, StringFormat={}{0:N2}}" SortMemberPath="ClearingFees" Width="Auto"/>
 			</DataGrid.Columns>
 		</DataGrid>
 	</Grid>

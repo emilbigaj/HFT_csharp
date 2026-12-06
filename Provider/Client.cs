@@ -399,7 +399,7 @@ public abstract class Client
         // if needed). The early-return above makes it exactly-once: rolling with a spread whose
         // leg is already traded onboards nothing twice. Header-based — the instrument may not
         // exist yet — and runs on the allocated-but-not-onboarded path too.
-        if (Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentType == InstrumentType.Spread)
+        if (Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
         {
             LeggedHeader leggedHeader = Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsLegged();
             // Only a two-leg +1/-1 calendar is modelled (Spread builds its risk legs that way); refused here so the request never reaches the server.
@@ -444,7 +444,7 @@ public abstract class Client
             return Context.GetPosition(instrumentId);
 
         Instrument instrument = Context.GetInstrument(instrumentId);
-        if (instrument.Header.InstrumentType == InstrumentType.Spread)
+        if (instrument.Header.Definition.InstrumentType == InstrumentType.Spread)
         {
             foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
                 GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);

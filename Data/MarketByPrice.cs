@@ -666,10 +666,10 @@ namespace Data
         /// Returns false if the book did not change; else deltaSpan starts with one book message of those levels' changes.
         public bool OnTrade(in Trade trade, ReadOnlySpan<byte> src, Span<byte> deltaSpan)
         {
-            // Step 1: the side the aggressor traded against; a trade with no aggressor names no side
-            Side restingSide = (Side)(-trade.Direction);
-            if (restingSide == Side.Flat)
+            // Step 1: the side the aggressor traded against. Why only a buy or a sell: an auction, a hidden trade and an unknown one took no displayed level
+            if (trade.AggressorSide is not (AggressorSide.Buy or AggressorSide.Sell))
                 return false;
+            Side restingSide = trade.AggressorSide == AggressorSide.Buy ? Side.Sell : Side.Buy;
             ref SideByPrice64 sideByPrice = ref restingSide == Side.Buy ? ref Bids : ref Asks;
 
             // Step 2: each level it traded at, less its lots; a price the book does not hold is left out

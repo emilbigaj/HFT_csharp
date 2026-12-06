@@ -26,6 +26,25 @@ public enum Side : sbyte
     Sell = -1,
 }
 
+// Who started a trade. Buy, Sell and None keep the +1, -1 and 0 the Trade message carried before this enum, which the C++
+// server sends too: never renumber (see Spec.md "Who started a trade").
+[RegisterJson]
+public enum AggressorSide : sbyte
+{
+    Sell = -1,     // a seller hit the bids
+    None = 0,      // no aggressor known
+    Buy = 1,       // a buyer took the asks
+    Auction = 2,   // an auction's uncross: both sides matched at once, no aggressor
+    Hidden = 3,    // against liquidity the book never showed (a hidden or midpoint order): no displayed level was taken
+}
+
+public static class AggressorSides
+{
+    /// +1 for a buyer, -1 for a seller, 0 for a trade with no aggressor (none, auction, hidden). Use it wherever a trade is signed.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int GetSign(this AggressorSide aggressorSide) => aggressorSide switch { AggressorSide.Buy => 1, AggressorSide.Sell => -1, _ => 0 };
+}
+
 // dont ever edit this! TickHistory will break.
 [RegisterJson]
 public enum TickType : byte
@@ -89,12 +108,12 @@ public struct Level(int Ticks, int Quantity)
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
-[RegisterJson] // 24 bytes
-public struct TickHeader(TickType tickType, int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp)
+[RegisterJson] // 32 bytes
+public struct TickHeader(TickType tickType, int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, Venue venue = Venue.Own)
 {
     public TickType TickType = tickType;
+    public Venue Venue = venue;   // @1: where it happened; Own (0) for every CME tick and every file written before venues
     // Why: plain bytes, not a fixed buffer: a fixed buffer puts a stack-cookie check in every frame holding the struct
-    private byte _reserved0;
     private byte _reserved1;
     private byte _reserved2;
     public int InstrumentId = instrumentId;
@@ -211,20 +230,20 @@ public struct TradingStatusUpdate
 
 
 /// One matching event in one packet: every price one aggressor traded at, with the lots there, one level per price. So a Trade has
-/// one aggressor (Direction), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
+/// one aggressor (AggressorSide), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
 /// packets and is two Trades. The live feed sends a Trade ahead of the book message that tells the same change (see Spec.md "A trade moves the book").
-/// Layout: [ TickHeader | Direction | LevelsCount | levels[0..LevelsCount-1] ]
+/// Layout: [ TickHeader | AggressorSide | LevelsCount | levels[0..LevelsCount-1] ]
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct Trade
 {
     public TickHeader TickHeader;
-    public sbyte Direction;   // the aggressor's side: +1 a buyer took asks, -1 a seller hit bids, 0 no aggressor
+    public AggressorSide AggressorSide;   // who started it; only a Buy or a Sell took displayed levels
     public int LevelsCount;
-    public Trade(int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, sbyte direction, int levelsCount)
+    public Trade(int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, AggressorSide aggressorSide, int levelsCount)
     {
         TickHeader = new(TickType.Trade, instrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp);
-        Direction = direction;
+        AggressorSide = aggressorSide;
         LevelsCount = levelsCount;
     }
 

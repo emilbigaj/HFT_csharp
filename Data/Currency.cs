@@ -23,6 +23,10 @@ public enum Currency : byte
     NZD = 11,
     MXN = 12,
     ZAR = 13,
+    USDT = 14,   // crypto settlement and quote assets (see Spec.md "Perpetuals"): each needs its .exchangerate file like any currency
+    USDC = 15,
+    BTC = 16,
+    ETH = 17,
 }
 
 // One day's dollars for one unit of a currency, a line in <server>/ExchangeRates/<currency>.exchangerate.
