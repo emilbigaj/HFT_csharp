@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-06 — Market by price from orders: Reset and a snapshot in parts
+
+- `Data/MarketByPriceFromOrders.cs`:
+  - `Reset` (public; it was the private `Invalidate`) empties the book and marks it not valid until the next snapshot. The
+    live feed handler calls it on a packet gap, a channel reset, or a failed check against CME's 10-level book.
+  - `BeginSnapshot`, `AddSnapshotOrders` and `EndSnapshot` load a snapshot sent in parts, as CME's order-book snapshot
+    feed sends it. The one-message snapshot is now those three calls.
+- Why: the live MDP3 path needs both; the CME server's feed handler drives them.
+- Behaviour change: none for one-message snapshots (0 different books on NKD and EMD, 2025-11-24 and 25).
+- C++: P66 updated. Tested: builds; the fuzz test passed; the snapshot in parts equals the one-message snapshot; the
+  `Reset` and spoiled-snapshot checks passed. See Spec.md "Market by price from orders".
+
 ## 2026-12-06 — Market by price from orders
 
 - `Data/MarketByPriceFromOrders.cs` (new):

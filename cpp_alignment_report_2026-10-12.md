@@ -1849,13 +1849,23 @@ together (§10).
   totals and the 64-tick book: after each event the level's total goes into the book; when the event empties the book's best
   level, every level between the old window's far edge and the new one's is written from full depth (the next best is found
   in full depth when the old window holds nothing). A snapshot rebuilds both sides and fills the book from full depth.
+- **Snapshot in parts and Reset.** `BeginSnapshot(book, bestBidTicks?, bestAskTicks?)` clears full depth and the book and
+  marks it not valid (each side's array centres on the given best price, from the 10-level book, or on its first order when
+  none); `AddSnapshotOrders(side, orders)` adds one part; `EndSnapshot(book)` fills the book and marks it valid, unless a
+  part did not go in or a `Reset` came in between. The one-message snapshot is those three calls. `Reset(book)` empties the
+  book and marks it not valid until a snapshot ends whole; the feed handler calls it on a packet gap, a channel reset or a
+  failed check against CME's 10-level book.
+- **Feed handler's contract** (it owns the order-id table: side, price, quantity per live order): New = add; Delete =
+  cancel of the whole remaining quantity; Change to a smaller quantity at the same price = reduce by the difference; Change
+  of price or to a larger quantity = cancel at the old price, then add at the new. Outright orders only.
 - **Full depth.** Per side: int quantities over 65,536 ticks centred on the side's best at the last snapshot (or its first
   level), a 1,024-word occupancy bitmap for "next level worse than X" (LZCNT below for bids, TZCNT above for asks), and up to 64
   (ticks, quantity) entries outside the array. Use 64-bit arithmetic for the offset of an extreme price (int max/min).
 - **Failure.** A level going negative, an unknown action or a 65th far price: empty the book and stop applying until the next
   snapshot. Never throw on the feed thread.
 - **Why port.** The live book built from MDP3's order book needs the refill too; a book fed only changed levels loses the
-  levels its window newly reaches when the best empties. Implied prices still come from the price-level book.
+  levels its window newly reaches when the best empties. No implied prices are published today, so the book is outright
+  only.
 - **Verification (C#):** see Spec.md "Market by price from orders".
 
 ---

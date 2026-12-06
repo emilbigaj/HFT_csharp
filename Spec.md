@@ -3700,17 +3700,27 @@ MarketByPriceFromOrders.cs`).
   and the new one's is put back from full depth, and the next best is found in full depth when nothing was left in the old
   window. A book fed only the levels that change misses those levels until they happen to change: on EMD on 2025-11-24 the old
   path had a wrong best level 71 times and a wrong level among the best ten 65,779 times; NKD lost only its farthest level.
-- **Snapshot.** Both sides are rebuilt from scratch and the book is filled from full depth.
+- **Snapshot.** Both sides are rebuilt from scratch and the book is filled from full depth. A snapshot comes in one message
+  (the recorded feed) or in parts, as CME's order-book snapshot feed sends it: `BeginSnapshot` empties full depth and the
+  book, centring each side's array on the best price the caller knows (CME's 10-level book) or, when it passes none, on that
+  side's first order; `AddSnapshotOrders` adds one side's orders per call; `EndSnapshot` fills the book and makes it valid.
+  The one-message snapshot is those three calls. The book is not valid while a snapshot loads; a part that cannot go in, or
+  a `Reset` before the end, leaves it empty and not valid until the next snapshot.
 - **A feed it cannot apply.** A level going negative, an unknown action or a 65th far price empties the book and sets
   `IsValid` false until the next snapshot, so nothing quotes off a wrong book. The simulator turns that into an exception
-  naming the message: a recorded file that does this is corrupt.
+  naming the message: a recorded file that does this is corrupt. `Reset` does the same for a fault the feed handler sees
+  itself: a packet gap, a channel reset, or the book disagreeing with the exchange's own 10-level book.
 - **The simulator.** `InstrumentSimulator` keeps the recorded market's own 64-tick book (without our orders) and passes every
   level the converter writes, refills included, through a struct receiver (`IPriceLevelChanged`, no delegate) into the
   update it already runs through the MBP pipeline. A snapshot goes through as the converter's book. `GetMarketQuantity`
   reads full depth from it. `MarketByPriceByOrder` and `SideByPriceByOrder` are deleted.
 - **Live.** The class is hot-path grade: no allocation after construction, no lock, delegate or exception per event. The C++
-  CME server ports it to turn MDP3's order book into the book it publishes (P66). The price-level book with implied prices
-  stays the live source for implied liquidity: MDP3's order book has no implied orders.
+  CME server ports it to turn MDP3's order book into the book it publishes (P66). The book is outright only: MDP3's order
+  book has no implied orders, and no implied prices are published today. The feed handler keeps the order-id table (each
+  live order's side, price and quantity) and turns MDP3's actions into the class's events: New is an add; Delete is a cancel
+  of the order's whole remaining quantity; a Change to a smaller quantity at the same price is a reduce by the difference;
+  a Change of price, or to a larger quantity, is a cancel at the old price and an add at the new (the order loses its
+  place, as at CME).
 - **Speed**, measured on whole recorded days, best of 7 passes: 15 to 25 ns an order event including the book write; the old
   aggregation plus its changed-levels path, which did less, 19 to 21 ns.
 - **Verified:**
@@ -3720,6 +3730,11 @@ MarketByPriceFromOrders.cs`).
   - `MarketByOrderBookTest`: 100,000 random events on a 64-tick array, checked against the full order book every 1,000 and
     after a snapshot round trip. Passed.
   - A one-day replay through the simulator (NKD and EMD, 2025-11-25): no exception, 383 fills on each.
+  - The snapshot in parts (in scratch, NKD and EMD on 2025-11-25): every snapshot fed in parts of 7 orders, with arrays
+    centred on the first order, gives the same book after every message as the one-message snapshot (0 different). A
+    `Reset` empties the book, makes it not valid and ignores updates until a snapshot; the book is not valid while a
+    snapshot loads; a `Reset` while loading, or a part that cannot go in (far-price list of 1), leaves it empty and not
+    valid.
 
 ## Instruments: definitions, periods, names and venues (2026-12-05)
 

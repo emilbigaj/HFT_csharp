@@ -203,13 +203,15 @@ public sealed class PriceLevelsByTicks
 /// back from full depth: a book fed only the levels that change would miss them (see Spec.md "Market by price from orders"). Feed
 /// thread only; hot path: no allocation, lock, delegate or exception per event (15 to 19 ns an event measured). A feed it cannot
 /// apply (a level going negative, an unknown action, too many far prices) empties the book and marks it not valid until the next
-/// snapshot, so a strategy never quotes off a wrong book.
+/// snapshot, so a strategy never quotes off a wrong book; so does Reset, for a gap the feed handler sees. A snapshot comes in one
+/// message or in parts (BeginSnapshot, AddSnapshotOrders, EndSnapshot), as CME's order-book snapshot feed sends it.
 public sealed class MarketByPriceFromOrders
 {
     private readonly PriceLevelsByTicks _bidLevels;
     private readonly PriceLevelsByTicks _askLevels;
 
-    public bool IsValid { get; private set; } = true;   // false from an event it could not apply until the next snapshot
+    public bool IsValid { get; private set; } = true;   // false after an event it could not apply, a Reset, or while a snapshot loads, until a snapshot ends whole
+    private bool _isSnapshotWhole;                       // true from BeginSnapshot until a part fails to go in or a Reset; EndSnapshot validates only a whole snapshot
 
     public MarketByPriceFromOrders(int width = PriceLevelsByTicks.s_defaultWidth, int outlierCapacity = PriceLevelsByTicks.s_defaultOutlierCapacity)
     {
@@ -239,7 +241,7 @@ public sealed class MarketByPriceFromOrders
         if (marketByOrder.TickHeader.TickType == TickType.MarketByOrderSnapshot)
             ApplySnapshot(in marketByOrder, message, ref marketByPrice);
         else if (marketByOrder.TickHeader.TickType != TickType.MarketByOrderUpdate)
-            Invalidate(ref marketByPrice);
+            Reset(ref marketByPrice);
         else
         {
             // Step 2: each side's events, in feed order
@@ -278,7 +280,7 @@ public sealed class MarketByPriceFromOrders
             int ticks = order.Level.Ticks;
             if (delta == 0 || !levels.TryAdd(ticks, delta, out int total))
             {
-                Invalidate(ref marketByPrice);
+                Reset(ref marketByPrice);
                 return;
             }
 
@@ -319,27 +321,44 @@ public sealed class MarketByPriceFromOrders
         }
     }
 
-    // A snapshot: both sides' full depth from scratch, centred on its best prices, then the book's best 64 ticks a side
-    private void ApplySnapshot(in MarketByOrder marketByOrder, ReadOnlySpan<byte> message, ref MarketByPrice64 marketByPrice)
+    /// Starts a snapshot sent in parts: empties full depth and the book, which stays not valid until EndSnapshot. Each side's array
+    /// centres on that side's best price as the caller knows it (CME's 10-level book), or on its first order when null. Cold.
+    public void BeginSnapshot(ref MarketByPrice64 marketByPrice, int? bestBidTicks, int? bestAskTicks)
     {
-        // Step 1: each side centred on its best price in the snapshot
-        ReadOnlySpan<Order> bids = marketByOrder.BidsAsSpan(message);
-        ReadOnlySpan<Order> asks = marketByOrder.AsksAsSpan(message);
-        _bidLevels.Clear(GetBestTicks(bids, isBid: true));
-        _askLevels.Clear(GetBestTicks(asks, isBid: false));
-        marketByPrice.Clear();
-        IsValid = true;
+        _bidLevels.Clear(bestBidTicks);
+        _askLevels.Clear(bestAskTicks);
+        Reset(ref marketByPrice);
+        _isSnapshotWhole = true;
+    }
 
-        // Step 2: every resting order into full depth
-        if (!TryAddAll(_bidLevels, bids) || !TryAddAll(_askLevels, asks))
-        {
-            Invalidate(ref marketByPrice);
+    /// One part of the snapshot: these resting orders of one side into full depth. A part that cannot go in spoils the snapshot.
+    public void AddSnapshotOrders(Side side, ReadOnlySpan<Order> orders)
+    {
+        if (_isSnapshotWhole && !TryAddAll(GetLevels(side), orders))
+            _isSnapshotWhole = false;
+    }
+
+    /// Ends the snapshot: the book takes each side's best level and the 63 ticks behind it, and becomes valid. A spoiled snapshot,
+    /// or one a Reset interrupted, leaves the book empty and not valid.
+    public void EndSnapshot(ref MarketByPrice64 marketByPrice)
+    {
+        if (!_isSnapshotWhole)
             return;
-        }
-
-        // Step 3: the book: each side's best level and the 63 ticks behind it
         Fill(_bidLevels, ref marketByPrice.Bids, int.MaxValue);
         Fill(_askLevels, ref marketByPrice.Asks, int.MinValue);
+        _isSnapshotWhole = false;
+        IsValid = true;
+    }
+
+    // A snapshot in one message: the parts calls, centred on its own best prices
+    private void ApplySnapshot(in MarketByOrder marketByOrder, ReadOnlySpan<byte> message, ref MarketByPrice64 marketByPrice)
+    {
+        ReadOnlySpan<Order> bids = marketByOrder.BidsAsSpan(message);
+        ReadOnlySpan<Order> asks = marketByOrder.AsksAsSpan(message);
+        BeginSnapshot(ref marketByPrice, GetBestTicks(bids, isBid: true), GetBestTicks(asks, isBid: false));
+        AddSnapshotOrders(Side.Buy, bids);
+        AddSnapshotOrders(Side.Sell, asks);
+        EndSnapshot(ref marketByPrice);
     }
 
     // A snapshot side's resting orders into full depth; false when one cannot go in
@@ -383,10 +402,12 @@ public sealed class MarketByPriceFromOrders
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private PriceLevelsByTicks GetLevels(Side side) => side == Side.Buy ? _bidLevels : _askLevels;
 
-    // The feed no longer describes the book: empty it so nothing quotes off it, until a snapshot
-    private void Invalidate(ref MarketByPrice64 marketByPrice)
+    /// Empties the book and marks it not valid until the next snapshot ends whole: for an event it cannot apply, and for the feed
+    /// handler's packet gap, channel reset or failed check against the exchange's own book, so nothing quotes off a wrong book.
+    public void Reset(ref MarketByPrice64 marketByPrice)
     {
         IsValid = false;
+        _isSnapshotWhole = false;
         marketByPrice.Clear();
     }
 }
