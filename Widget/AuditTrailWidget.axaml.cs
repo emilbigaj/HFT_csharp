@@ -374,26 +374,13 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem("Filter Order Types"));
         contextMenu.Items.Add(new Separator());
         foreach (OrderType orderType in Enum.GetValues<OrderType>())
-            contextMenu.Items.Add(NewFilterMenuItem(orderType.ToString(), _visibleOrderTypes, (int)orderType));
+            contextMenu.Items.Add(WidgetMenus.NewFilterMenuItem(orderType.ToString(), _visibleOrderTypes, (int)orderType, ApplyFilter));
 
         contextMenu.Items.Add(new Separator());
         contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem("Filter Source"));
         contextMenu.Items.Add(new Separator());
         foreach (string source in s_sources)
-            contextMenu.Items.Add(NewFilterMenuItem(source, _visibleSources, source));
-    }
-
-    /// A checkbox item, ticked while value is in visibleValues, that toggles it there and refilters the rows.
-    private MenuItem NewFilterMenuItem<T>(string header, HashSet<T> visibleValues, T value)
-    {
-        MenuItem menuItem = new() { Header = header, ToggleType = MenuItemToggleType.CheckBox, IsChecked = visibleValues.Contains(value) };
-        menuItem.Click += (_, _) =>
-        {
-            if (!visibleValues.Remove(value))
-                visibleValues.Add(value);
-            ApplyFilter();
-        };
-        return menuItem;
+            contextMenu.Items.Add(WidgetMenus.NewFilterMenuItem(source, _visibleSources, source, ApplyFilter));
     }
 
     // Row must pass the OrderType mask, the Source mask, and every active column regex (AND).

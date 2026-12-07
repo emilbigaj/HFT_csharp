@@ -63,27 +63,91 @@ public sealed class AmendOrderWrapper : INotifyPropertyChanged
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
 }
 
-/// The order-entry widget's state: the mode (the Create or Amend tab), the instrument or order chosen, the price and quantity
-/// typed (each tab keeps its own), and the send buttons' look. UI thread, cold path.
+/// The order-entry widget's tabs, by tab index.
+public enum SendOrderMode
+{
+    Create = 0,
+    Amend = 1,
+    Position = 2,   // a PositionOrderTarget for the workspace strategy's algo (see Spec.md "Position orders")
+}
+
+/// The order-entry widget's state: the mode (the Create, Amend or Position tab), the instrument or order chosen, the price and
+/// quantity typed (each tab keeps its own), the Position tab's target, and the send buttons' look. UI thread, cold path.
 public sealed class SendOrderViewModel : INotifyPropertyChanged
 {
-    /// One tab's typed price (in ticks) and quantity, kept while the other tab is shown.
+    /// One tab's typed price (in ticks) and quantity, kept while another tab is shown.
     private readonly record struct OrderInputs(int? TicksInput, int? QuantityInput);
 
     // --- Backing Fields (Source of Truth is INT) ---
     private int? _ticksInput = null;
     private int? _quantityInput = null;
-    private readonly OrderInputs[] _savedOrderInputsByTabIndex = new OrderInputs[2];   // indexed by SelectedTabIndex: Create 0, Amend 1
+    private readonly OrderInputs[] _savedOrderInputsByTabIndex = new OrderInputs[Enum.GetValues<SendOrderMode>().Length];   // indexed by SelectedTabIndex
     private string? _revertingInputPropertyName;   // the input string being shown again after a refused edit; null when none
 
     // --- Tab / Mode State ---
-    private bool _isCreateMode = true;
+    private SendOrderMode _sendOrderMode = SendOrderMode.Create;
     private bool _isAutoCenter = false;
 
     public int SelectedTabIndex
     {
-        get => _isCreateMode ? 0 : 1;
-        set => IsCreateMode = (value == 0);
+        get => (int)_sendOrderMode;
+        set => SendOrderMode = (SendOrderMode)value;
+    }
+
+    public bool IsCreateMode => _sendOrderMode == SendOrderMode.Create;
+    public bool IsAmendMode => _sendOrderMode == SendOrderMode.Amend;
+    public bool IsPositionMode => _sendOrderMode == SendOrderMode.Position;
+
+    // --- Position tab: the PositionOrderTarget being typed ---
+    private int _targetPositionQuantity;
+    private int _quantityPerLevel = 1;
+    private int _ticksFrom = 3;
+    private double _creepIntervalSeconds = 60;
+    private ReferencePriceType _referencePriceType = ReferencePriceType.Best;
+    private string _positionOrderStatusText = "";
+
+    public bool IsPositionTabEnabled { get; init; }   // false in a server workspace: strategy 0 has no algo
+    public ReferencePriceType[] ReferencePriceTypes { get; } = Enum.GetValues<ReferencePriceType>();
+
+    public int TargetPositionQuantity { get => _targetPositionQuantity; set { _targetPositionQuantity = value; OnPositionOrderInputChanged(); } }
+    public int QuantityPerLevel { get => _quantityPerLevel; set { _quantityPerLevel = value; OnPositionOrderInputChanged(); } }
+    public int TicksFrom { get => _ticksFrom; set { _ticksFrom = value; OnPositionOrderInputChanged(); } }
+    public double CreepIntervalSeconds { get => _creepIntervalSeconds; set { _creepIntervalSeconds = value; OnPositionOrderInputChanged(); } }
+    public ReferencePriceType ReferencePriceType { get => _referencePriceType; set { _referencePriceType = value; OnPositionOrderInputChanged(); } }
+    public string PositionOrderStatusText { get => _positionOrderStatusText; set { _positionOrderStatusText = value; OnPropertyChanged(); } }
+
+    /// True when the typed target is one the algo could work: Send Target is greyed out otherwise, as the server would drop it.
+    public bool IsPositionOrderTargetValid => NewPositionOrderTarget(default, OrderStateStatus.Active).IsValid();
+
+    /// The PositionOrderTarget the Position tab describes, under this template id (sender, strategy, instrument) and with this status;
+    /// the server numbers and stamps it.
+    public PositionOrderTarget NewPositionOrderTarget(OrderId orderId, OrderStateStatus positionOrderTargetStatus) => new()
+    {
+        OrderHeader = new() { OrderId = orderId },
+        PositionOrderType = PositionOrderType.Pegged,
+        ReferencePriceType = ReferencePriceType,
+        PositionOrderTargetStatus = positionOrderTargetStatus,
+        TargetPositionQuantity = TargetPositionQuantity,
+        QuantityPerLevel = QuantityPerLevel,
+        TicksFrom = TicksFrom,
+        CreepInterval = Duration.FromSeconds(CreepIntervalSeconds),
+    };
+
+    /// Shows a working target's terms in the Position tab, to amend it.
+    public void LoadPositionOrderTarget(in PositionOrderTarget positionOrderTarget)
+    {
+        TargetPositionQuantity = positionOrderTarget.TargetPositionQuantity;
+        QuantityPerLevel = positionOrderTarget.QuantityPerLevel;
+        TicksFrom = positionOrderTarget.TicksFrom;
+        CreepIntervalSeconds = positionOrderTarget.CreepInterval.TotalSeconds;
+        ReferencePriceType = positionOrderTarget.ReferencePriceType;
+    }
+
+    // A Position tab input changed: Send Target's check reads every one of them.
+    private void OnPositionOrderInputChanged([CallerMemberName] string? propName = null)
+    {
+        OnPropertyChanged(propName);
+        OnPropertyChanged(nameof(IsPositionOrderTargetValid));
     }
 
     // --- Collections ---
@@ -145,7 +209,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
     /// False when an amend would flip the order's side: a buy's quantity stays at or above 0, a sell's at or below 0.
     private bool IsQuantityAllowed(int quantity)
     {
-        if (IsCreateMode || SelectedOrderToAmend == null)
+        if (!IsAmendMode || SelectedOrderToAmend == null)
             return true;
         Side side = SelectedOrderToAmend.Side;
         bool isSideFlipped = (side == Side.Buy && quantity < 0) || (side == Side.Sell && quantity > 0);
@@ -158,21 +222,25 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         set { _isAutoCenter = value; OnPropertyChanged(); }
     }
 
-    /// Switches between the Create and Amend tabs, keeping the tab being left's inputs and restoring the other's.
-    public bool IsCreateMode
+    /// Switches tab, keeping the tab being left's inputs and restoring the other's.
+    public SendOrderMode SendOrderMode
     {
-        get => _isCreateMode;
+        get => _sendOrderMode;
         set
         {
-            if (_isCreateMode == value)
+            if (_sendOrderMode == value)
                 return;
 
             // Step 1: keep the inputs of the tab being left
             _savedOrderInputsByTabIndex[SelectedTabIndex] = new OrderInputs(TicksInput, QuantityInput);
 
-            // Step 2: switch mode
-            _isCreateMode = value;
+            // Step 2: switch mode; the tab strip follows a switch made in code
+            _sendOrderMode = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(SelectedTabIndex));
+            OnPropertyChanged(nameof(IsCreateMode));
+            OnPropertyChanged(nameof(IsAmendMode));
+            OnPropertyChanged(nameof(IsPositionMode));
             OnPropertyChanged(nameof(ActiveLadderInstrument));
 
             // Step 3: restore the inputs of the tab being shown
@@ -235,7 +303,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         }
     }
 
-    public Instrument? ActiveLadderInstrument => IsCreateMode ? SelectedCreateOrderInstrument : SelectedOrderToAmend?.Instrument;
+    public Instrument? ActiveLadderInstrument => IsAmendMode ? SelectedOrderToAmend?.Instrument : SelectedCreateOrderInstrument;   // the Position tab shares the Create tab's instrument
 
     public string QuantityInputAsString
     {
@@ -367,9 +435,9 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
 }
 
-/// The order-entry widget: creates an order on an instrument, or amends or cancels an active one, beside a compact ladder of
-/// the instrument's book. The ladder rows are built on the refresh timer's thread; everything else runs on the UI thread.
-/// Cold path (GUI).
+/// The order-entry widget: creates an order on an instrument, amends or cancels an active one, or sends the workspace strategy's
+/// algo a position to trade to, beside a compact ladder of the instrument's book. The ladder rows and the Position tab's status
+/// line are built on the refresh timer's thread; everything else runs on the UI thread. Cold path (GUI).
 public partial class SendOrderWidget : UserControl, IWidget, IDisposable
 {
     public string Title => "Send Order";
@@ -395,7 +463,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     public SendOrderWidget(WorkspaceContext context)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
-        _viewModel = new SendOrderViewModel();
+        _viewModel = new SendOrderViewModel() { IsPositionTabEnabled = context.Primary is ClientContext };
         DataContext = _viewModel;
         InitializeComponent();
 
@@ -431,7 +499,8 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    private void OnInstrumentComboDropDownOpened(object? sender, EventArgs e) => CalculateMaxDropDownHeight(InstrumentCombo);
+    // The Create and Position tabs' instrument lists
+    private void OnInstrumentComboDropDownOpened(object? sender, EventArgs e) => CalculateMaxDropDownHeight((ComboBox)sender!);
 
     private void OnOrderComboDropDownOpened(object? sender, EventArgs e)
     {
@@ -456,7 +525,15 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     public static SendOrderWidget NewCreateOrder(WorkspaceContext context, Instrument instrument, int? tick = null, int? quantity = null)
     {
         SendOrderWidget sendOrderWidget = new(context);
-        sendOrderWidget.SetCreateOrder(instrument, tick, quantity);
+        sendOrderWidget.SetInstrument(instrument, SendOrderMode.Create, tick, quantity);
+        return sendOrderWidget;
+    }
+
+    /// An order-entry widget on the Position tab, for the workspace strategy's position in this instrument.
+    public static SendOrderWidget NewPositionOrder(WorkspaceContext context, Instrument instrument)
+    {
+        SendOrderWidget sendOrderWidget = new(context);
+        sendOrderWidget.SetInstrument(instrument, SendOrderMode.Position);
         return sendOrderWidget;
     }
 
@@ -473,16 +550,17 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         // Must run on dispatcher to modify Bound Properties and Collections
         Dispatcher.UIThread.Post(() =>
         {
-            _viewModel.IsCreateMode = false;
+            _viewModel.SendOrderMode = SendOrderMode.Amend;
             RefreshActiveOrders(clientOrderId);
         });
     }
 
-    public void SetCreateOrder(Instrument instrument, int? tick = null, int? quantity = null)
+    /// Shows the Create or Position tab on this instrument, at this price and quantity when given (the Create tab's inputs).
+    public void SetInstrument(Instrument instrument, SendOrderMode sendOrderMode, int? tick = null, int? quantity = null)
     {
         Dispatcher.UIThread.Post(() =>
         {
-            _viewModel.IsCreateMode = true;
+            _viewModel.SendOrderMode = sendOrderMode;
             // Why the subscribed instance: the ComboBox selects by reference
             Instrument? subscribedInstrument = _viewModel.SubscribedInstruments.FirstOrDefault(candidateInstrument => candidateInstrument.InstrumentId == instrument.InstrumentId);
             _viewModel.SelectedCreateOrderInstrument = subscribedInstrument ?? instrument;
@@ -510,15 +588,38 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         if (e.PropertyName == nameof(SendOrderViewModel.ActiveLadderInstrument))
         {
             ScrollToMiddle();
+            LoadPositionOrderInputs();
         }
     }
+
+    /// On the Position tab, fills the inputs from the position's working target to amend it, or else sets the target to the
+    /// position now, so a stray Send Target changes nothing. UI thread.
+    private void LoadPositionOrderInputs()
+    {
+        // Step 1: only the Position tab, on an instrument
+        Instrument? instrument = _viewModel.SelectedCreateOrderInstrument;
+        if (!_viewModel.IsPositionMode || instrument == null)
+            return;
+
+        // Step 2: the working target's terms, else the position as the target
+        bool isPositionOrderTargetActive = _context.Primary.GetPositionOrderTarget(_context.Primary.StrategyId, instrument.InstrumentId).TryCopy(out PositionOrderTarget positionOrderTarget)
+            && positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active;
+        if (isPositionOrderTargetActive)
+            _viewModel.LoadPositionOrderTarget(in positionOrderTarget);
+        else
+            _viewModel.TargetPositionQuantity = GetPositionQuantity(instrument.InstrumentId);
+    }
+
+    /// The workspace strategy's position in the instrument now.
+    private int GetPositionQuantity(int instrumentId) => _context.Primary.GetPosition(instrumentId).PositionHeader.GetReadonlyRef().Quantity;
 
     private void ScrollToMiddle()
     {
         _ladderScrollOffset = 0;
     }
 
-    /// One refresh pass, on the timer thread: builds the ladder rows, then posts them and the Amend list's refresh to the UI thread.
+    /// One refresh pass, on the timer thread: builds the ladder rows and the Position tab's status line, then posts them and the
+    /// Amend list's refresh to the UI thread.
     private void Refresh()
     {
         // Step 1: the ladder rows of the instrument being entered, or none; its empty book skips the pass, as in LadderWidget
@@ -530,15 +631,47 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         if (activeLadderInstrument != null)
             AddLadderRows(activeLadderInstrument, in marketByPrice64);
 
-        // Step 2: the Amend list and the ladder, on the UI thread
+        // Step 2: the Position tab's status line; null keeps the last one while a row is being written
+        string? positionOrderStatusText = _viewModel.IsPositionMode && activeLadderInstrument != null ? NewPositionOrderStatusText(activeLadderInstrument.InstrumentId) : null;
+
+        // Step 3: the Amend list, the status line and the ladder, on the UI thread
         Dispatcher.UIThread.Post(() =>
         {
             if (_refreshTimer.IsDisposed)
                 return;
-            if (!_viewModel.IsCreateMode && (_viewModel.SelectedOrderToAmend != null || OrderCombo.IsDropDownOpen))
+            if (_viewModel.IsAmendMode && (_viewModel.SelectedOrderToAmend != null || OrderCombo.IsDropDownOpen))
                 RefreshActiveOrders(_viewModel.SelectedOrderToAmend?.ClientOrderId ?? 0);
+            if (positionOrderStatusText != null)
+                _viewModel.PositionOrderStatusText = positionOrderStatusText;
             LadderControl.UpdateRows(_renderedLadderRows);
         });
+    }
+
+    /// What the strategy's algo is doing about its position's target, from the target and state rows; null while either is being
+    /// written (or was never written). Timer thread.
+    private string? NewPositionOrderStatusText(int instrumentId)
+    {
+        // Step 1: both rows, copied without waiting
+        int strategyId = _context.Primary.StrategyId;
+        bool isCopied = _context.Primary.GetPositionOrderTarget(strategyId, instrumentId).TryCopy(out PositionOrderTarget positionOrderTarget)
+            & _context.Primary.GetPositionOrderState(strategyId, instrumentId).TryCopy(out PositionOrderState positionOrderState);
+        if (!isCopied)
+            return null;
+
+        // Step 2: none yet, or a revision the algo has not picked up (it waits while the strategy is not running)
+        int seq = positionOrderTarget.OrderHeader.Seq;
+        if (seq == 0)
+            return "No target: the strategy trades";
+        bool isActive = positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active;
+        if (!positionOrderTarget.IsConfirmedBy(in positionOrderState))
+            return isActive ? $"#{seq}: sent, waiting for the algo" : $"#{seq}: cancel sent, waiting for the algo";
+
+        // Step 3: what the algo does about it
+        if (!isActive)
+            return $"#{seq}: cancelled, the strategy trades";
+        return positionOrderState.PositionOrderStateStatus == OrderStateStatus.Active
+            ? $"#{seq}: working, position {GetPositionQuantity(instrumentId)} to {positionOrderTarget.TargetPositionQuantity}"
+            : $"#{seq}: at {positionOrderTarget.TargetPositionQuantity}, holding until cancelled";
     }
 
     /// Adds one row per tick the ladder's height shows, around the book's centre moved by the scroll offset. Timer thread.
@@ -676,6 +809,29 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         if (_viewModel.SelectedOrderToAmend == null) return;
         OrderTarget cancelOrderTarget = _viewModel.SelectedOrderToAmend.OrderState.NewCancel();
         _context.Manual.OnOrderTarget(ref cancelOrderTarget);
+    }
+
+    // Sets the target to flat; Send Target sends it.
+    private void OnExitPositionClick(object? sender, RoutedEventArgs e) => _viewModel.TargetPositionQuantity = 0;
+
+    private void OnSendPositionOrderTargetClick(object? sender, RoutedEventArgs e) => SendPositionOrderTarget(OrderStateStatus.Active);
+
+    private void OnCancelPositionOrderTargetClick(object? sender, RoutedEventArgs e) => SendPositionOrderTarget(OrderStateStatus.Done);
+
+    /// Sends the Position tab's target for the workspace strategy's position in the instrument: Active to work it, Done to cancel it.
+    /// The server numbers it and writes the row; the status line shows when the algo picks it up.
+    private void SendPositionOrderTarget(OrderStateStatus positionOrderTargetStatus)
+    {
+        // Step 1: the server polls the target's execution channel only once the manual client holds the instrument
+        Instrument? instrument = _viewModel.SelectedCreateOrderInstrument;
+        if (instrument == null)
+            return;
+        _context.AllocatePositionToManualClient(instrument.InstrumentId);
+
+        // Step 2: sent under a template id: this desk's manual client, the workspace's strategy, the instrument
+        OrderId orderId = new OrderId { ClientId = _context.Manual.Context.ClientId, StrategyId = _context.Primary.StrategyId, InstrumentId = instrument.InstrumentId };
+        PositionOrderTarget positionOrderTarget = _viewModel.NewPositionOrderTarget(orderId, positionOrderTargetStatus);
+        _context.Manual.OnPositionOrderTarget(in positionOrderTarget);
     }
 
     public string? SaveStateJson() => null;

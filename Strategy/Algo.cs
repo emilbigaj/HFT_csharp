@@ -42,6 +42,8 @@ public unsafe abstract class Algo
         Position = position;
         Instrument = Position.Instrument;
         Client = client;
+        _positionOrderTargetEntry = client.Context.GetPositionOrderTarget(client.Context.ClientId, Instrument.InstrumentId);
+        _positionOrderStateEntry = client.Context.GetPositionOrderState(client.Context.ClientId, Instrument.InstrumentId);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -111,7 +113,7 @@ public unsafe abstract class Algo
     }
 
     // Sends the targets as asked, except what the exchange's session would refuse (RiskLayer.MaySend): anything refused comes back as a reject
-    // and pauses the algo, so a strategy bug shows (see Spec.md).
+    // and stops the algo, so a strategy bug shows (see Spec.md).
     public void Target(ref StackList<Target> targets)
     {
         Target(ref targets, isBestEffort: false);
@@ -128,8 +130,60 @@ public unsafe abstract class Algo
     private bool _isBestEffort;
     private bool _isTargetAchieved;
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private readonly SharedArrayEntry<PositionOrderTarget> _positionOrderTargetEntry;   // only the server writes it
+    private readonly SharedArrayEntry<PositionOrderState> _positionOrderStateEntry;     // only this algo writes it (the server resets it at allocation)
+    private PositionOrderTarget _positionOrderTarget = new();   // the last whole copy of the server's row: a write in progress keeps it for that pass
+    private ulong _positionOrderTargetSeq;                       // the row's seq when _positionOrderTarget was copied; 0 before the first copy
+    private PositionOrderState _positionOrderState = new();     // this algo's copy of its row
+
+    // A working PositionOrderTarget replaces the strategy's targets until it is cancelled (see Spec.md "Position orders").
+    // Why the seq first: with no change the cost is one read of a line the server rarely writes, not a 64-byte copy.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Target(ref StackList<Target> targets, bool isBestEffort)
+    {
+        // Step 1: the server's row when it changed, copied without waiting: a write in progress keeps the last copy for this pass
+        ulong positionOrderTargetSeq = _positionOrderTargetEntry.GetSeq();
+        if (positionOrderTargetSeq != _positionOrderTargetSeq && _positionOrderTargetEntry.TryCopy(out PositionOrderTarget positionOrderTarget))
+        {
+            _positionOrderTarget = positionOrderTarget;
+            _positionOrderTargetSeq = positionOrderTargetSeq;
+        }
+
+        // Step 2: a working target trades the position to it; otherwise its acknowledgement says Done and the strategy trades
+        if (_positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active)
+            return TargetPositionOrderTarget();
+        UpdatePositionOrderState(OrderStateStatus.Done);
+        return TargetCore(ref targets, isBestEffort);
+    }
+
+    // Trades the position toward the target best effort (risk clips the ladder, never a reject); at the target it sends nothing, which
+    // cancels every order, and holds there until the target is cancelled.
+    private bool TargetPositionOrderTarget()
+    {
+        // Step 1: the state: Active until the position stands at the target
+        int positionQuantity = GetPositionQuantity();
+        UpdatePositionOrderState(_positionOrderTarget.IsReached(positionQuantity) ? OrderStateStatus.Done : OrderStateStatus.Active);
+
+        // Step 2: the ladder, through the path a strategy's targets take
+        StackList<Target> ladderTargets = new(stackalloc Target[s_maxOrders]);
+        _positionOrderTarget.NewTargets(positionQuantity, in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
+        return TargetCore(ref ladderTargets, isBestEffort: true);
+    }
+
+    // Writes this algo's state row when the revision it saw or its status changed; otherwise nothing.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void UpdatePositionOrderState(OrderStateStatus positionOrderStateStatus)
+    {
+        bool isStateChanged = _positionOrderState.OrderHeader.Seq != _positionOrderTarget.OrderHeader.Seq
+            || _positionOrderState.PositionOrderStateStatus != positionOrderStateStatus;
+        if (!isStateChanged)
+            return;
+        _positionOrderTarget.NewPositionOrderState(positionOrderStateStatus, Clock.Now, out _positionOrderState);
+        _positionOrderStateEntry.Write(in _positionOrderState);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TargetCore(ref StackList<Target> targets, bool isBestEffort)
     {
         //using Latency latency = new Latency(CallId.AlgoTarget);
         _isBestEffort = isBestEffort;
@@ -138,7 +192,7 @@ public unsafe abstract class Algo
         bool hasSnapshot = _hasSnapshot;
         _hasSnapshot = false;
 
-        if (!Position.IsAlgoLive)
+        if (!Position.CanAlgoTrade)
         {
             CancelAllOrders();
             return false;

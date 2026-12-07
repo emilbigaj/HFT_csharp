@@ -1868,6 +1868,156 @@ together (§10).
   only.
 - **Verification (C#):** see Spec.md "Market by price from orders".
 
+### P67. MUST PORT: a reduce-only algo switch (C# `Execution/Order.cs`, `Provider/RiskLayer.cs`, `Provider/Server.cs`; 2026-12-07)
+
+- **Wire.** `AlgoStatus` gains `ReduceOnly = 2`, in `ControlAlgoStatus` and the position row; value 0 is renamed `Stopped`
+  (was `Paused`; Live 1 unchanged). Write the name "Stopped" in position files and audit lines (C# still reads "Paused").
+  `OrderRejectedReason` gains `PositionNotReduced = 48`, in the discarded set; 46 is renamed `AlgoIsStopped` (was `AlgoIsPaused`).
+- **Gate.** An algo order passes the stop gate while neither switch is **Stopped** (was: both Live):
+  ```
+  CanAlgoTrade(strategyId, instrumentId) = LocalPositionHeaders[strategyId, instrumentId].AlgoStatus != Stopped
+                                           and ServerPositionHeaders[instrumentId].AlgoStatus != Stopped
+  ```
+- **Server RiskLayer.** For an algo order (not a cancel) while the **master** (`ServerPositionHeaders[instrumentId]`) is
+  ReduceOnly, before the per-leg quantity check: on every leg, with legSide = orderSide × sign(weight) as for the position
+  room, room = legSide > 0 ? max(-Position, 0) - WorstWorkingLongQuantity : max(Position, 0) + WorstWorkingShortQuantity
+  (the server's WorkingRisk row: the firm's); the order's |quantity| must be ≤ its current worst + room / |weight| (the same
+  form as the position room); else refuse `PositionNotReduced`. A strategy's own ReduceOnly is not checked on the server: its
+  client checks it against the strategy's own working orders.
+- **OnControlAlgoStatus.** Cancel the algo orders the switch governs (`CancelAlgoOrders`) for ReduceOnly as for Stopped, i.e.
+  for any status but Live.
+- **Verification (C#):** see Spec.md "Algo stop", "Reduce only".
+
+### P68. MUST PORT: implied lots take no outright level (C# `Data/Tick.cs`, `Simulator/ServerSimulator.cs`; 2026-12-07)
+
+- **Wire.** `AggressorSide` (the signed byte after the `Trade`'s `TickHeader`) gains `ImpliedBuy = 4` and `ImpliedSell = 5`.
+  `Sell` −1, `None` 0, `Buy` 1, `Auction` 2, `Hidden` 3 are unchanged. No layout change.
+- **Split.** One matching event with implied lots is sent as two `Trade`s with the same exchange timestamp: the outright part
+  first (`Buy`/`Sell`, outright lots per price), then the implied part (`ImpliedBuy`/`ImpliedSell`, implied lots per price).
+  A fully implied fill sends only the implied `Trade`; a fully outright one is a single `Trade` as before. A price can appear
+  in both. Spread-leg prints (no aggressor) stay `None`.
+- **Book.** Nothing new: as in P62, only `Buy` and `Sell` take lots off displayed levels, so an implied `Trade` changes nothing.
+  The server still broadcasts it. An equal exchange timestamp is applied (only a strictly older one is refused).
+- **Sign.** `GetSign` is the aggressor's direction: +1 for `Buy` and `ImpliedBuy`, −1 for `Sell` and `ImpliedSell`, 0 otherwise.
+  Never use it to move a book or fill a queue; test `Buy`/`Sell` by name.
+- **CME server.** Superseded by P71's rule (from the orders each trade entry lists). The structural rule first written here
+  (an aggressor's entry, then the following no-aggressor entries of other instruments as its implied part) is not to be built.
+- **Verification (C#):** see Spec.md "Implied trades". The solution builds; no C# code writes the implied sides yet.
+
+### P69. MUST PORT: the book counts the ticks it refuses (C# `Data/MarketByPrice.cs`; 2026-12-07)
+
+- **Layout.** `MarketByPrice64` gains `int32 RefusedTickCount` right after `NicTimestamp`: 664 → 668 bytes, so the
+  `<server>/MarketsByPrice` row grows too. Every process that maps it redeploys together; bundle it with the next CME
+  production restart, which already breaks the layout (P53, P64).
+- **Behaviour.** One helper, `TryStamp(const TickHeader&)`: if the tick's `ExchangeTimestamp` is strictly older than the
+  book's, increment `RefusedTickCount` and return false; else stamp `ExchangeTimestamp`, `SendingTimestamp`, `NicTimestamp`
+  and return true. `TrySet` and `TrySetAsDeltas` both call it in place of their own compare and stamps; `OnTrade` reaches
+  it through `TrySetAsDeltas`. In `TrySetAsDeltas` the snapshot check comes first, then `TryStamp`.
+- **Writer and reset.** Written only by the book's one writer (the server thread applying the book, under the row's lock),
+  like the timestamps beside it. `Clear` keeps it; a new row at allocation starts it at 0.
+- **Reader.** The CME server's health output reads it from the book row (the ILink session adds that read once the struct
+  has it). Non-zero = a bug in the builder that fed that instrument; see Spec.md "Refused ticks".
+- **Verification (C#):** the Data project builds with 0 errors.
+
+### P70. MUST PORT (if not already in C++): no wrap at the ends of the int range in market by price from orders (C# `Data/MarketByPriceFromOrders.cs`; 2026-12-07)
+
+- This is the C++ session's own §29 (csharp_alignment_report), now in C#. Port it exactly if C++ does not already match:
+  - `PriceLevelsByTicks::GetBaseTicks(anchor) = clamp((int64)anchor − width/2, INT32_MIN, (int64)INT32_MAX − width + 1)`,
+    used by `Clear` and by `TryAdd`'s first-level centring.
+  - `TryAdd`: `int64 offset = (int64)ticks − baseTicks; if ((uint64)offset >= (uint64)width) → outlier`.
+  - `GetQuantity`: the same 64-bit offset and unsigned compare.
+  - `Fill`: `int64 edgeTicks = (int64)bestTicks + step * 63`, compared in 64-bit.
+  - `Refill`: `int64 newEdgeTicks = (int64)best + step * 63`; the walk's start `clamp(step * max(step * ((int64)emptiedBest +
+    step * 63), step * (int64)best), INT32_MIN, INT32_MAX)`; the edge compared in 64-bit.
+- **Verification (C#):** the case that hung (asks MaxValue−10 and MinValue+5, bids MinValue+10 and MaxValue−5) gives best ask
+  MinValue+5 and best bid MaxValue−5, then MaxValue−10 and MinValue+10 after both bests are cancelled; ordinary prices are
+  unchanged. The solution builds.
+
+### P71. MUST PORT: leg trades, and one rule for every print (C# `Data/Tick.cs`, `Data/MarketByPrice.cs`, `Simulator/ServerSimulator.cs`, `Data/OwnOrderFilter.cs`; 2026-12-07)
+
+- **Wire.** `AggressorSide` gains `LegBuy = 6` and `LegSell = 7`: an aggressor in another book whose implied match took
+  displayed asks (`LegBuy`) or bids (`LegSell`) here. All other values are unchanged (P68). No layout change. In tick files a
+  print stays `MarketByOrderAction::Trade` (3) and byte 0 of its packed word holds the `AggressorSide`.
+- **Book.** One helper owns which prints move a book:
+  `TryGetTakenSide(aggressorSide, out takenSide)` returns true for `Buy`/`LegBuy` (takenSide = `Sell`, the asks) and for
+  `Sell`/`LegSell` (takenSide = `Buy`, the bids); false for every other value. `MarketByPrice64::OnTrade` step 1 calls it in
+  place of its `Buy`/`Sell` test, so a leg print takes its lots at once. `IsSeller(aggressorSide)` = `Sell`, `ImpliedSell` or
+  `LegSell`: the print rides the ask array in a market-by-order message. `GetSign` is unchanged: 0 for legs.
+- **The rule (CME server, `BookBuilder::PublishTrades`), agreed by the C#, CME and Databento sessions.** Per instrument, per
+  trade entry of template 48 with the orders it lists (continued in overflow messages; never pooled with other entries of the
+  same TransactTime):
+  1. Under an aggressor entry, skip the first listed order (the aggressor's own).
+  2. Listed orders on the side opposite the aggressor: outright lots, `Buy`/`Sell`.
+  3. Every other listed order (under a side-N entry, or on the aggressor's own side): leg lots on the side it rested, `LegBuy`
+     for an ask, `LegSell` for a bid.
+  4. The aggressor entry's quantity less its outright lots: `ImpliedBuy`/`ImpliedSell`.
+  5. A side-N entry whose listed orders rest on both sides: `Auction` (one side: a leg, step 3).
+  6. Publish one `Trade` per kind, outright then implied then leg, at the entry's exchange timestamp, in the packet of the
+     entry's last listed order.
+  A listed order's side comes from the order table, seeded from the market-by-order snapshot. An order the table does not
+  hold keeps its lots, takes its side from the best bid/ask before the event, and increments `GhostFills` (one counter per
+  channel, beside the book counters; non-zero after a seeded start is a table bug). A side-N entry's lots that no listed
+  order covers stay a `None` print and increment `UnlistedTradeLots`. Outright lots above the entry's quantity, a listed
+  order with no open entry, or an overflow order at another TransactTime or price: the converter throws; live counts each
+  as a bug.
+- **Overflow.** Step 6's wait for an overflowing entry's last orders is the user's decision, not yet made. Build the
+  per-entry form; an entry that does not overflow is never delayed.
+- **Simulator (C# only, for reference).** The simulator fills its queues on outright and leg prints, never on implied ones;
+  there is nothing to port beyond the book step above unless a C++ simulator exists.
+- **Acceptance.** ZL 2026-11-24, per entry (Databento): outright 151,617, implied 32,174, legs 64,272 + 18 same-side,
+  auction 23 entries of 661 lots. On a recorded MDP3 day, BookBuilder run offline must reproduce the Databento conversion's
+  labels per instrument and exchange time.
+- **Verification (C#):** a scratch test feeds every value through `MarketByPrice64.OnTrade`. `Buy`/`LegBuy` take asks,
+  `Sell`/`LegSell` take bids, and implied/auction/none change nothing. Old `Buy`/`None` bytes read back as `Buy`/`None`. The
+  converter's staging ZL file replays through the simulator with every print seen per kind, and no fill from an implied
+  print (Spec.md "Implied trades"). The solution builds.
+
+### P72. MUST PORT: position orders (C# `Execution/Order.cs`, `Provider/Context.cs`, `Provider/Server.cs`, `Strategy/Algo.cs`; 2026-12-07)
+
+- **Wire.** `OrderType` gains `PositionOrderTarget = 19` and `PositionOrderState = 20`. New `uint8` enums:
+  - `PositionOrderType { Pegged = 0 }`;
+  - `ReferencePriceType { Best = 0, Mid = 1 }`.
+- **Layout.** Both rows are `Pack = 1`, 64 bytes, padded at the tail. `OrderHeader` is the existing 28-byte one (`Seq` int32,
+  `OrderId` uint64, `ExchangeTimestamp`, `NicTimestamp`).
+  - `PositionOrderTarget`:
+    - @0 `Header<OrderType>`;
+    - @1 `OrderHeader`;
+    - @29 `PositionOrderType`;
+    - @30 `ReferencePriceType`;
+    - @31 `PositionOrderTargetStatus` (`OrderStateStatus`: Done 0, Active 1);
+    - @32 `TargetPositionQuantity` int32 (signed);
+    - @36 `QuantityPerLevel` int32;
+    - @40 `TicksFrom` int32;
+    - @44 `CreepInterval` (Duration, int64 ns).
+  - `PositionOrderState`:
+    - @0 `Header<OrderType>`;
+    - @1 `OrderHeader`;
+    - @29 `PositionOrderStateStatus` (`OrderStateStatus`).
+- **Regions.** `<server>/PositionOrderTargets` and `<server>/PositionOrderStates`, `LocalPositionsCapacity` rows each, made as
+  `LocalPositionHeaders` is (sparse). Row index `GetLocalPositionIndex(strategyId, instrumentId)` = strategyId ×
+  `InstrumentIds.Length` + instrumentId. The server alone writes the targets. The strategy's algo writes the states, and the
+  server writes them only to reset them. In C# both are created right after `OrderTargets`, which moves the later array ids;
+  that matters only to the C# Mirror's layout hash.
+- **Allocation.** `AllocatePosition(clientId, instrumentId)`, right after the `RiskLimitRequest` reset, writes a fresh
+  `PositionOrderTarget` and a fresh `PositionOrderState`: the header type set, everything else 0.
+- **Server.** `ReadExecution` gains a case for type 19, calling `OnPositionOrderTarget`:
+  1. Drop it silently unless `IsValid`: status Done, or `QuantityPerLevel > 0 && CreepInterval > 0 && TicksFrom >= 0`.
+  2. The row is the one at (`OrderHeader.OrderId.StrategyId`, `OrderHeader.OrderId.InstrumentId`). Set the copy's `Seq` to the
+     row's `Seq` + 1, and both `ExchangeTimestamp` and `NicTimestamp` to `Clock::Now`.
+  3. Write the row (seqlock), then `WriteToRecord(strategyId, instrument's CoreGroupId, row)` on the strategy's execution
+     channel, as a control's row is.
+- **Clients.** A client reading its execution channel ignores type 19, as the C# `Client.OnSocketMessage` does. Without that
+  case, the C# client throws `NotImplementedException` on an unknown type.
+- **Algo (only if C++ has a port of `Strategy/Algo.cs`).**
+  - `Target`/`TryTarget` first read the target row's sequence. When it has moved, copy the row without waiting (keep the last
+    good copy while a write is in progress).
+  - With an `Active` target, replace the caller's targets with `NewTargets` (the pegged ladder, Spec.md "Position orders"),
+    sent best effort.
+  - Write the state row (`Active` until the position equals the target, then `Done`; `Done` for a Done target) only when its
+    `Seq` or status changes.
+- **Lockstep.** See L16.
+- **Verification (C#):** the solution builds with no errors. Not yet run in a sim.
+
 ---
 
 ## 8. Do not port (C#-only)
@@ -2072,6 +2222,20 @@ listed.
   server there, the C++ server's among them (its `<server>.alert` link is unchanged). `S:\Telegram.json` is no longer
   read. Deploy: create the file in the server's folder on the CME box before starting the new Logging: a Realtime Logging
   throws at startup without it (done 2026-12-02 for `CME_NewRelease` and `CME_Production`).
+- **C38. 2026-12-07, the calendar** (C# only; nothing to port, but there is a layout change to deploy with, and two enum
+  numbers to reserve). See Spec.md "Calendar".
+  - **The array.** A new shared array, `<server>/CalendarEvents`, of 1,024 rows × 128 bytes (`CalendarEvent128`), sits
+    right after `InstrumentHeaderIdByInstrumentId`.
+    - Every array id after it shifts by one, and the Mirror's layout hash changes.
+    - Both Mirror ends and the phone redeploy with this build.
+    - The C++ server neither creates nor writes this array.
+  - **Who writes it.** The C# LoggingServer beside the C++ server writes it: it opens the region for writing, creates it if
+    it is missing, and fills it every hour.
+    - It reads the allocated futures' `FutureHeader`s read-only, for their dates.
+    - It files events under `<server>/CalendarEvents/<type>/`.
+  - **The currency enum.** `Currency` gains `CNY = 18` and `All = 255`. They are used only by the economic calendar, and
+    no instrument or rate uses them. Reserve both numbers in the C++ enum, so that a later C++ currency does not reuse
+    them.
 
 ---
 
@@ -2167,6 +2331,10 @@ listed.
 - **L15. Withdrawn (2026-10-22).** The Mirror's link hello was replaced the next day by the folder sync on the one row link
   (C24). Nothing in the C++ server changes. C#-only, as L6: both Mirror ends deploy together, since `GuiList` grew one byte
   and an old end would misread the GUI names after it.
+- **L16. Position orders (P72): the C++ server, every C# process on the box and every desk package together.**
+  - Every C# context maps the two new regions, which an old C++ server never creates.
+  - A C# GUI's type-19 target reaches an old server's `ReadExecution` as an unknown type.
+  - The Mirror's layout hash changes, so old and new ends refuse each other.
 
 ---
 

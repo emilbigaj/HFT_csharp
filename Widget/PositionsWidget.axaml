@@ -11,9 +11,12 @@
 			<Button Content="▶" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
 					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
 					ToolTip.Tip="Resume All Algos" ToolTip.ShowDelay="1000" Click="OnResumeAllClick" />
-			<Button Content="⏸" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
+			<Button Content="⬇" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
 					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-					ToolTip.Tip="Pause All Algos" ToolTip.ShowDelay="1000" Click="OnPauseAllClick" />
+					ToolTip.Tip="Reduce Only All Algos" ToolTip.ShowDelay="1000" Click="OnReduceOnlyAllClick" />
+			<Button Content="⏹" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
+					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+					ToolTip.Tip="Stop All Algos" ToolTip.ShowDelay="1000" Click="OnStopAllClick" />
 			<TextBlock Text="PnL:" Foreground="Black" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip.Tip="Every row's Profit added up"/>
 			<TextBlock x:Name="TotalProfitValue" Text="0.00" FontWeight="Bold" VerticalAlignment="Center"/>
 			<TextBlock Text="Rlz:" Foreground="Black" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip.Tip="Every row's Realized added up"/>

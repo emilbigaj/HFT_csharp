@@ -250,9 +250,9 @@ public class Server : IDisposable
                     case (byte)OrderType.OrderRejected:
                     {
                         ref readonly OrderRejected orderRejected = ref MemoryMarshal.AsRef<OrderRejected>(rdst);
-                        // A manual order is not the algo's: its refusal never pauses the strategy it books to (see Spec.md).
+                        // A manual order is not the algo's: its refusal never stops the strategy it books to (see Spec.md).
                         if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
-                            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId, orderRejected.OrderHeader.OrderId.InstrumentId, AlgoStatus.Paused);
+                            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId, orderRejected.OrderHeader.OrderId.InstrumentId, AlgoStatus.Stopped);
                         break;
                     }
                     case (byte)ControlType.RiskLimit:
@@ -271,8 +271,9 @@ public class Server : IDisposable
                     {
                         ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rdst);
                         OnControlAlgoStatus(controlAlgoStatus.StrategyId, controlAlgoStatus.InstrumentId, controlAlgoStatus.AlgoStatus);
-                        // Why: a user's pause stops the algo's orders now, not on its next tick; a reject's pause (above) leaves them to the algo
-                        if (controlAlgoStatus.AlgoStatus == AlgoStatus.Paused)
+                        // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
+                        // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
+                        if (controlAlgoStatus.AlgoStatus != AlgoStatus.Live)
                             CancelAlgoOrders(controlAlgoStatus.StrategyId, controlAlgoStatus.InstrumentId);
                         break;
                     }
@@ -280,6 +281,12 @@ public class Server : IDisposable
                     {
                         ref readonly ControlTransferPosition controlTransferPosition = ref MemoryMarshal.AsRef<ControlTransferPosition>(rdst);
                         OnControlTransferPosition(in controlTransferPosition);
+                        break;
+                    }
+                    case (byte)OrderType.PositionOrderTarget:
+                    {
+                        ref readonly PositionOrderTarget positionOrderTarget = ref MemoryMarshal.AsRef<PositionOrderTarget>(rdst);
+                        OnPositionOrderTarget(in positionOrderTarget);
                         break;
                     }
                     default:
@@ -456,14 +463,37 @@ public class Server : IDisposable
         WriteToAudit(coreGroupId, in fill);
     }
 
-    // Cancels the working algo orders a user's pause stops: the master switch every strategy's on the instrument, a strategy's
+    // CoreGroup thread only: the position order target rows' sole writer. Numbers and stamps a client's target and writes it to its
+    // position's row: one row per position, so a new one replaces the working one, and Done cancels it. Cold: a user's click.
+    public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget)
+    {
+        // Step 1: a target the algo could not work is dropped; the widget checks the same (see Spec.md "Position orders")
+        if (!positionOrderTarget.IsValid())
+            return;
+
+        // Step 2: numbered past the row's revision and stamped as a position row is: the creep counts from here
+        int strategyId = positionOrderTarget.OrderHeader.OrderId.StrategyId;
+        int instrumentId = positionOrderTarget.OrderHeader.OrderId.InstrumentId;
+        ref SharedArrayEntry<PositionOrderTarget> positionOrderTargetEntry = ref _serverContext.GetPositionOrderTarget(strategyId, instrumentId);
+        Timestamp now = Clock.Now;
+        PositionOrderTarget acceptedPositionOrderTarget = positionOrderTarget;
+        acceptedPositionOrderTarget.OrderHeader.Seq = positionOrderTargetEntry.GetReadonlyRef().OrderHeader.Seq + 1;
+        acceptedPositionOrderTarget.OrderHeader.ExchangeTimestamp = now;
+        acceptedPositionOrderTarget.OrderHeader.NicTimestamp = now;
+
+        // Step 3: the row, then on record as a switch's row is
+        positionOrderTargetEntry.Write(in acceptedPositionOrderTarget);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.CoreGroupId, in acceptedPositionOrderTarget);
+    }
+
+    // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy's
     // switch that strategy's. Algo orders only: a manual order (a GUI's, the ServerStrategy's) is never touched. CoreGroup thread only.
     private void CancelAlgoOrders(int strategyId, int instrumentId)
     {
         bool isMasterSwitch = strategyId == OrderIdAllocator.ServerStrategyId;
         foreach ((OrderState orderState, OrderTarget orderTarget) in _serverContext.EnumerateOrders(instrumentId, isMasterSwitch ? -1 : strategyId))
         {
-            // Step 1: orders the server has and still works (an unread Create is refused AlgoIsPaused when it arrives), the algo's own only
+            // Step 1: orders the server has and still works (an unread Create is refused AlgoIsStopped when it arrives), the algo's own only
             if (!orderState.OrderHeader.OrderId.IsAlgoOrder())
                 continue;
 
@@ -475,7 +505,7 @@ public class Server : IDisposable
         }
     }
 
-    // Sends a target the server itself originates (a gone client's close-out, a user's pause). CoreGroup thread only.
+    // Sends a target the server itself originates (a gone client's close-out, a user's stop). CoreGroup thread only.
     // Why: in no audit otherwise; written before OnOrderTarget so the tap records it ahead of its reject or Done
     private void SendServerOrderTarget(in OrderTarget orderTarget)
     {
@@ -624,9 +654,9 @@ public class Server : IDisposable
         WriteToExecution(in orderRejected.OrderHeader, in orderRejected);
         if (orderRejected.IsDiscarded)
             return;
-        // A manual order is not the algo's: its refusal is reported but never pauses the strategy it books to (see Spec.md).
+        // A manual order is not the algo's: its refusal is reported but never stops the strategy it books to (see Spec.md).
         if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
-            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId, orderRejected.OrderHeader.OrderId.InstrumentId, AlgoStatus.Paused);
+            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId, orderRejected.OrderHeader.OrderId.InstrumentId, AlgoStatus.Stopped);
         OrderRejected?.Invoke(orderRejected, message);
     }
 

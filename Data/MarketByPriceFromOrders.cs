@@ -55,8 +55,12 @@ public sealed class PriceLevelsByTicks
         _outlierCount = 0;
         _levelCount = 0;
         _isAnchored = anchorTicks.HasValue;
-        _baseTicks = (anchorTicks ?? 0) - _width / 2;
+        _baseTicks = GetBaseTicks(anchorTicks ?? 0);
     }
+
+    // The window's first ticks when centred on these. Why clamped in 64-bit: near int.MinValue or int.MaxValue the window would wrap (see Spec.md "Market by price from orders")
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int GetBaseTicks(int anchorTicks) => (int)Math.Clamp((long)anchorTicks - _width / 2, int.MinValue, (long)int.MaxValue - _width + 1);
 
     /// Moves the level at these ticks by delta. Returns false, changing nothing, when the total would go negative or a new level
     /// outside the window finds the outlier list full: the feed no longer describes this book.
@@ -66,14 +70,15 @@ public sealed class PriceLevelsByTicks
         // Step 1: the first level of an unanchored side centres the window on itself
         if (!_isAnchored)
         {
-            _baseTicks = ticks - _width / 2;
+            _baseTicks = GetBaseTicks(ticks);
             _isAnchored = true;
         }
 
-        // Step 2: inside the window, the array, its bit and the level count
-        int offset = ticks - _baseTicks;
-        if ((uint)offset >= (uint)_width)
+        // Step 2: inside the window, the array, its bit and the level count. Why 64-bit: a far price would wrap into the window
+        long longOffset = (long)ticks - _baseTicks;
+        if ((ulong)longOffset >= (ulong)_width)
             return TryAddOutlier(ticks, delta, out total);
+        int offset = (int)longOffset;
         ref int quantity = ref _quantities[offset];
         total = quantity + delta;
         if (total < 0)
@@ -90,8 +95,8 @@ public sealed class PriceLevelsByTicks
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int GetQuantity(int ticks)
     {
-        int offset = ticks - _baseTicks;
-        if ((uint)offset < (uint)_width)
+        long offset = (long)ticks - _baseTicks;   // Why 64-bit: a far price would wrap into the window
+        if ((ulong)offset < (ulong)_width)
             return _quantities[offset];
         for (int outlierIndex = 0; outlierIndex < _outlierCount; outlierIndex++)
             if (_outliers[outlierIndex].Ticks == ticks)
@@ -310,9 +315,10 @@ public sealed class MarketByPriceFromOrders
         }
 
         // Step 2: the levels past the old window's edge, or past the new best, up to the new window's edge
-        int newEdgeTicks = sideByPrice.BestTicks + step * windowTicks;
-        int _ticks = step * Math.Max(step * (emptiedBestTicks + step * windowTicks), step * sideByPrice.BestTicks);
-        while (levels.TryGetNextWorse(_ticks, out int nextTicks) && step * (newEdgeTicks - nextTicks) >= 0)
+        // Why 64-bit, the start clamped to int: an edge past int.MinValue or int.MaxValue would wrap and the walk would never end
+        long newEdgeTicks = (long)sideByPrice.BestTicks + step * windowTicks;
+        int _ticks = (int)Math.Clamp(step * Math.Max(step * ((long)emptiedBestTicks + step * windowTicks), step * (long)sideByPrice.BestTicks), int.MinValue, int.MaxValue);
+        while (levels.TryGetNextWorse(_ticks, out int nextTicks) && step * (newEdgeTicks - nextTicks) >= 0L)
         {
             int nextQuantity = levels.GetQuantity(nextTicks);
             sideByPrice.TrySetQuantity(nextTicks, nextQuantity, out _);
@@ -376,10 +382,10 @@ public sealed class MarketByPriceFromOrders
         if (!levels.TryGetNextWorse(betterThanEveryTicks, out int bestTicks))
             return;
         int step = sideByPrice.Side == Side.Buy ? -1 : 1;
-        int edgeTicks = bestTicks + step * (SideByPrice64.Capacity - 1);
+        long edgeTicks = (long)bestTicks + step * (SideByPrice64.Capacity - 1);   // Why 64-bit: an edge past the int range would wrap and the walk would never end
         int _ticks = bestTicks;
         sideByPrice.TrySetQuantity(bestTicks, levels.GetQuantity(bestTicks), out _);
-        while (levels.TryGetNextWorse(_ticks, out int nextTicks) && step * (edgeTicks - nextTicks) >= 0)
+        while (levels.TryGetNextWorse(_ticks, out int nextTicks) && step * (edgeTicks - nextTicks) >= 0L)
         {
             sideByPrice.TrySetQuantity(nextTicks, levels.GetQuantity(nextTicks), out _);
             _ticks = nextTicks;

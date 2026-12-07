@@ -17,6 +17,7 @@ public interface IManualClient : IDisposable
     void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit);
     void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest);
     void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition);
+    void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget);
     void WriteSocket();
     void ReadSocket();
 }
@@ -88,6 +89,8 @@ public sealed class RemoteClient : IManualClient
     public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest) => _clientSocket.Write(in riskLimitRequest);
 
     public void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition) => _clientSocket.Write(in controlTransferPosition);
+
+    public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget) => _clientSocket.Write(in positionOrderTarget);
 
     // Nothing queued. Why: every call comes from the UI thread, the ring's only writer, so it is written as it is made.
     public void WriteSocket() { }

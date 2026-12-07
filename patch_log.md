@@ -4,6 +4,145 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-07 — Calendar: economic, holiday, corporate, index and contract events, filed per server and windowed for strategies
+
+- `Data/CalendarEvent.cs` (new) — `CalendarEvent` (80 B) heading `EconomicEvent`, `HolidayEvent`, `CorporateEvent`,
+  `IndexEvent` and `ContractEvent`, with their sub-type enums; `CalendarEvent128`, the 128-byte row with typed views,
+  `ToLine`/`FromLine` and the identity (`IsSameEvent`); `ContractEvent.AddContractEvents` (a future's dates, plus FrontMonthRoll
+  and TickSizeChange from a catalog schedule); `ICalendarEventFilter`; and `CalendarEvents`, the window with
+  `TryGetNext<TFilter>` and `WriteWindow`.
+- `Provider/Context.cs` — the `<server>/CalendarEvents` shared array (1,024 × 128 B), right after
+  `InstrumentHeaderIdByInstrumentId`; `GetCalendarEventsFilePath` and `GetCalendarEventsDirectoryPath`;
+  `ServerContext.NewCalendarEventsWriter()`.
+- `Provider/CalendarEventFiles.cs` (new) — appends only new or changed records, one line each, to
+  `<server>/CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent`. On reading, the last line for an event wins.
+- `Logging/ForexFactoryCalendar.cs` (new) — the weekly export, mapped to `EconomicEvent`s. `Logging/LoggingServer.cs`: live
+  only, a calendar thread at startup and every whole hour.
+- `Simulator/ServerSimulator.cs` — in a backtest, at the clock's start: files the allocated futures' dates, including the
+  schedule's, and loads the run's days once. At each simulated midnight it rewrites the window as a copy only.
+- `Data/Currency.cs` — `CNY = 18` and `All = 255`. `Data/Instrument.cs` — the flat-by decision moved onto
+  `FutureDefinition.FlatByTimestamp`, and `Future`'s forwards to it (no change in behaviour).
+- Widgets:
+  - `Widget/CalendarWidget` (new), registered in `Widgets.NewWidget`, the Workspace's Widgets menu and the phone's picker.
+  - `WidgetMenus.NewFilterMenuItem` moved out of `AuditTrailWidget`, which now calls it too.
+- Why: the user wants a warning before news, holidays and contract dates, so that algos can pause. See Spec.md "Calendar".
+- Breaks: the new array changes the Mirror layout hash, so both Mirror ends and the phone redeploy together. C#-only: the C++
+  server neither creates nor writes it (cpp_alignment_report_2026-10-12.md §8). Array ids after
+  `InstrumentHeaderIdByInstrumentId` shift by one.
+- Hot path: none. The calendar is cold. The simulator's midnight rewrite copies rows and does not allocate. `TryGetNext`
+  does not allocate.
+- Verified:
+  - The solution builds.
+  - A scratch harness ran on a Simulation server: the live pass with the feed served locally, the backtest path through
+    `Clock.Start`, and `TryGetNext` with struct filters (see Spec.md "Calendar", Verified).
+  - Not built: the Phone project, which is not in `HFT.slnx`. The widget has not been opened in a GUI.
+
+## 2026-12-07 — Position orders: a GUI tells a strategy's algo to trade its position to a size
+
+- `Execution/Order.cs` — `OrderType.PositionOrderTarget = 19`, `PositionOrderState = 20`; `PositionOrderType { Pegged = 0 }`,
+  `ReferencePriceType { Best = 0, Mid = 1 }`; the two 64-byte rows, both carrying an `OrderHeader` (template id, `Seq`) and an
+  `OrderStateStatus`. `PositionOrderTarget` owns `IsValid`, `IsConfirmedBy`, `IsReached`, `NewPositionOrderState` and
+  `NewTargets` (the pegged, creeping ladder). `Target` moved here from `Provider/Position.cs`, unchanged, so `Execution` can
+  build a ladder.
+- `Socket/SharedArray.cs` — `SharedArrayEntry<T>.TryCopy(out T)`: the existing non-waiting copy, public and typed.
+- `Provider/Context.cs` — `<server>/PositionOrderTargets` (server writes) and `PositionOrderStates` (algo writes), right after
+  `OrderTargets`, one row per position; `GetPositionOrderTarget/State(strategyId, instrumentId)`; both reset at `AllocatePosition`.
+- `Provider/Server.cs` — `ReadExecution` case and `OnPositionOrderTarget`: drop when not `IsValid`, number (`Seq` + 1), stamp,
+  write the row, write it on record. `Provider/Client.cs` (`ManualClient.OnPositionOrderTarget`; the strategy's read switch
+  ignores the record), `Provider/RemoteClient.cs`, `Mirror/LocalMirror.cs` (a remote desk's pass-through),
+  `Logging/LoggingServer.cs` (audit).
+- `Strategy/Algo.cs` — `Target`/`TryTarget` check the row's sequence first. A working target replaces the strategy's targets
+  with its ladder, sent best effort; the state row is written on a change of revision or status. The old body is `TargetCore`,
+  unchanged.
+- `Widget/SendOrderWidget` — the Create/Amend mode became `SendOrderMode` (Create, Amend, Position), and a switch made in code
+  now notifies `SelectedTabIndex` too. New Position tab (strategy workspaces only): target, per level, ticks from, creep,
+  reference, a status line, and Exit Position, Send Target and Cancel Target. `SetCreateOrder` became
+  `SetInstrument(instrument, mode, …)`. `Widget/PositionsWidget` — "Position Order…".
+- Deleted: the `Proxy` project (unused; the user's call), and its line in `HFT.slnx`.
+- Why: the user wants to exit or resize a strategy's position through its own algo, with risk and the algo switches still
+  in force, instead of manual orders the algo cannot see. See Spec.md "Position orders". C++: P72, which must deploy with this
+  build. The new arrays change the Mirror layout hash, so both Mirror ends redeploy together.
+- Breaks: five sibling-repo files used `Target` from `Provider` without `using Execution;`, and fail to build until it is added:
+  PRODUCTION_Equity/SecondOutright/QuoteAlgo.cs, MarketMaking/Micros/Hedge.cs, MarketMaking/Micros/Quote.cs,
+  Markout/Markout/Layer.cs, Bitcoin/Claude/MbtStudy/PortLadder.cs.
+- Hot path: with no target, `Target` adds one sequence read and a compare; no allocation. Not benchmarked yet.
+- Verified: the solution builds with no errors and no new warnings. Not yet run: no sim has sent a target, and the GUI has not
+  been opened. The ladder preview on the order widget's ladder waits on the user's decision on a shared ladder-row builder.
+
+## 2026-12-07 — Leg trades, and one rule for every print in live and backtests
+
+- `Data/Tick.cs` — `AggressorSide.LegBuy = 6`, `LegSell = 7`: an aggressor in another book whose implied match took
+  displayed asks (bids) here. `AggressorSides.TryGetTakenSide` is the one owner of which prints move a book (`Buy`/`LegBuy`
+  the asks, `Sell`/`LegSell` the bids); `IsSeller` says which array a print rides; `GetSign` is unchanged (0 for legs).
+  `Order.AggressorSide` and `Order.NewTrade` read and build a print's byte 0.
+- `Data/MarketByPrice.cs` — `OnTrade` asks `TryGetTakenSide`, so a leg print takes its lots at once instead of waiting for
+  the update.
+- `Simulator/ServerSimulator.cs` — pass 1 handles one kind at a time in live's order (outright, implied, leg per side), each its
+  own `Trade`; `OnPrint` is the one step for a print at one price, shared with replayed `Trade` files (which before dropped
+  implied prints); traded-price bookkeeping counts only prints that took lots.
+- `Data/OwnOrderFilter.cs` — a resting order's fills are shared with prints that took its side (`EventPrint.TakenSide`);
+  aggressive orders match by `GetSign`.
+- Why: backtests filled our simulated orders on implied lots and left leg lots in the book until the update. The rule (Spec.md
+  "Implied trades", per trade entry, auction per entry, unknown orders kept and counted) is agreed by this session, the CME
+  session and the Databento session; the converter and CME's BookBuilder apply it. Files written before it hold only
+  `Buy` (bid array), `Sell` (ask array) and `None` (counted on YM/RTY/NQ/NKD/EMD for 2025-11-25), and every changed path
+  treats those three exactly as before. A whole-sim before/after replay could not show it: the Testing strategy's fills
+  differ between two runs of the same old code (from about 00:05 on that day). The converter's staging ZL file (values
+  4-7) replays without error, and every maker fill is a print or a logged cross, none implied. C++: P71.
+- Hot path: no allocation; `TryGetTakenSide` is two compares where `OnTrade` had one sign test. Not benchmarked.
+- Open: the overflow wait (the user's), the recorded-day acceptance test, ZL's match algorithm K.
+
+## 2026-12-07 — Market by price from orders: no wrap at the ends of the int range
+
+- `Data/MarketByPriceFromOrders.cs` — `PriceLevelsByTicks.GetBaseTicks` centres the array in 64-bit and clamps it inside the
+  int range (`Clear`, `TryAdd`); `TryAdd` and `GetQuantity` take the offset in 64-bit; `Fill` and `Refill` keep the window's
+  far edge in 64-bit and clamp `Refill`'s start.
+- Why: a price near `int.MinValue` or `int.MaxValue` wrapped the offset into the wrong slot and made the `Fill`/`Refill` walk
+  endless, so `EndSnapshot` hung. Found by the C++ session (§29). Ordinary prices are unchanged (checked in scratch). See
+  Spec.md "Market by price from orders". C++: P70.
+- Hot path: no allocation; a 64-bit subtract and compare where a 32-bit one was. Not benchmarked.
+
+## 2026-12-07 — The book counts the ticks it refuses
+
+- `Data/MarketByPrice.cs` — `MarketByPrice64.RefusedTickCount` (`int`, after `NicTimestamp`; the struct grows 4 bytes);
+  `TryStamp(in TickHeader)` refuses and counts an older tick or stamps the three times, shared by `TrySet` and
+  `TrySetAsDeltas` (their copied stamping lines are gone). `TrySetAsDeltas` checks for a snapshot before the time.
+- Why: a refused tick was silent, and a refused removal left a dead level that later showed as a crossed book. The ILink
+  session traced every CME refusal to our own builder's stamps (fixed there); the count makes any future one visible.
+  See Spec.md "Refused ticks". C++: P69, bundled with the next CME production restart.
+- Hot path: no allocation; the normal path does the same compare and three stores as before, the increment runs only on a
+  refusal. Not benchmarked yet.
+
+## 2026-12-07 — Implied trades take no outright level
+
+- `Data/Tick.cs` — `AggressorSide.ImpliedBuy = 4`, `ImpliedSell = 5`; `GetSign` gives ±1 for them (the aggressor's direction).
+  `Data/MarketByPrice.cs` — comment only: `OnTrade` already moves the book only for `Buy` and `Sell`.
+- `Simulator/ServerSimulator.cs` — `InstrumentSimulator.OnTrade(in Trade)` fills queues for `Buy` and `Sell` only, no longer
+  through `GetSign`.
+- Why: on CME production implied lots took outright levels off the grain books; CME's trade message does not say a trade is
+  implied. The CME server now sends one matching event as an outright `Trade` and an implied one, same exchange timestamp.
+  The forecasters merge the two halves as before (same time, same sign). See Spec.md "Implied trades". C++: P68.
+- Open: backtests. The simulator's market-by-order path still fills on implied prints; the Fill-record design with the
+  Databento session is noted in the Spec, not approved.
+
+## 2026-12-07 — Reduce-only algo switch
+
+- `Execution/Order.cs` — `AlgoStatus.ReduceOnly = 2` (values now explicit); `OrderRejectedReason.PositionNotReduced = 48`,
+  discarded.
+- `Provider/RiskLayer.cs` — `RiskRoom` (Position, Fills, Reduce) replaces the room function's `isFillsRoom` bool; the reduce
+  room (toward flat, working lots counted) is checked first for an algo order under a reduce-only switch and clipped to by
+  `TryClipToRiskLimit`. A client applies either switch to its strategy's position, the server only the master to the firm's.
+- `Provider/Context.cs` — `IsAlgoLive` renamed `CanAlgoTrade` (not Paused; ReduceOnly trades); `IsAlgoReduceOnly`.
+  `Position.IsAlgoLive` renamed `CanAlgoTrade`.
+- `Provider/Server.cs` — a switch to ReduceOnly cancels the algo orders it governs, as a Pause does.
+- `Widget/PositionsWidget` — ⬇ Reduce Only All Algos beside ▶ and ⏸; a row's menu offers every status it is not in.
+- Why: a risk switch that lets an algo get out but never in. See Spec.md "Algo stop". C++: P67.
+- Rename: the switch's off value `AlgoStatus.Paused` is `Stopped` (value 0 kept) and `AlgoIsPaused` is `AlgoIsStopped` (46
+  kept), so "paused" is free for an algo's own gates. Position files and audit lines store the status by name: the new
+  `AlgoStatusJsonConverter` reads the old "Paused" as Stopped, so older files and the unported C++ server still load. The
+  Positions widget shows ⏹ Stop for ⏸ Pause. QueueConveyor's one use renamed on disk (it builds against Staging).
+  Not updated: the risk-desk guides (`Publish/RiskDesk/Guide`), whose text and screenshots show ⏸ Pause.
+
 ## 2026-12-06 — Market by price from orders: Reset and a snapshot in parts
 
 - `Data/MarketByPriceFromOrders.cs`:

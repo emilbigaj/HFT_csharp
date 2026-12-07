@@ -76,6 +76,18 @@
 								</ComboBox>
 							</Grid>
 						</TabItem>
+
+						<TabItem Header="Position" FontSize="12" FontWeight="SemiBold" MinHeight="26"
+                                 IsEnabled="{Binding IsPositionTabEnabled}">
+							<Grid ColumnDefinitions="*" Margin="5,5,5,0">
+								<ComboBox Grid.Column="0"
+                                          HorizontalAlignment="Stretch"
+                                          ItemsSource="{Binding SubscribedInstruments}"
+                                          DisplayMemberBinding="{Binding ShortSymbol}"
+                                          SelectedItem="{Binding SelectedCreateOrderInstrument}"
+                                          DropDownOpened="OnInstrumentComboDropDownOpened"/>
+							</Grid>
+						</TabItem>
 					</TabControl>
 
 					<ToggleButton Classes="LockBtn"
@@ -88,7 +100,7 @@
                                   VerticalContentAlignment="Center"/>
 				</Grid>
 
-				<Grid Grid.Row="2" ColumnDefinitions="*, 15, *">
+				<Grid Grid.Row="2" IsVisible="{Binding !IsPositionMode}" ColumnDefinitions="*, 15, *">
 					<Grid Grid.Column="0" RowDefinitions="25, 35, 25">
 						<Button Grid.Row="0" Click="OnPriceUp" Content="▲"
                                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
@@ -120,6 +132,23 @@
 					</Grid>
 				</Grid>
 
+				<Grid Grid.Row="2" IsVisible="{Binding IsPositionMode}"
+                      ColumnDefinitions="Auto, 5, *, 10, Auto, 5, *" RowDefinitions="Auto, 5, Auto, 5, Auto, 5, Auto">
+					<TextBlock Grid.Row="0" Grid.Column="0" Text="Target" VerticalAlignment="Center"/>
+					<TextBox Grid.Row="0" Grid.Column="2" Text="{Binding TargetPositionQuantity}" HorizontalContentAlignment="Center"/>
+					<TextBlock Grid.Row="0" Grid.Column="4" Text="Per Level" VerticalAlignment="Center"/>
+					<TextBox Grid.Row="0" Grid.Column="6" Text="{Binding QuantityPerLevel}" HorizontalContentAlignment="Center"/>
+					<TextBlock Grid.Row="2" Grid.Column="0" Text="Ticks From" VerticalAlignment="Center"/>
+					<TextBox Grid.Row="2" Grid.Column="2" Text="{Binding TicksFrom}" HorizontalContentAlignment="Center"/>
+					<TextBlock Grid.Row="2" Grid.Column="4" Text="Creep (s)" VerticalAlignment="Center"/>
+					<TextBox Grid.Row="2" Grid.Column="6" Text="{Binding CreepIntervalSeconds}" HorizontalContentAlignment="Center"/>
+					<TextBlock Grid.Row="4" Grid.Column="0" Text="Reference" VerticalAlignment="Center"/>
+					<ComboBox Grid.Row="4" Grid.Column="2" HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding ReferencePriceTypes}" SelectedItem="{Binding ReferencePriceType}"/>
+					<TextBlock Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="7" Text="{Binding PositionOrderStatusText}"
+                               TextWrapping="Wrap" Foreground="#505050"/>
+				</Grid>
+
 				<Panel Grid.Row="3"/>
 
 				<StackPanel Grid.Row="4" Spacing="10">
@@ -135,7 +164,7 @@
                             Height="40"
                             Click="OnSendCreateClick"/>
 
-					<Grid IsVisible="{Binding !IsCreateMode}" ColumnDefinitions="*, 10, *">
+					<Grid IsVisible="{Binding IsAmendMode}" ColumnDefinitions="*, 10, *">
 						<Button Grid.Column="0"
                                 Content="Amend"
                                 Background="{Binding AmendButtonBrush}"
@@ -159,6 +188,42 @@
                                 Height="40"
                                 IsEnabled="{Binding SelectedOrderToAmend, Converter={x:Static ObjectConverters.IsNotNull}}"
                                 Click="OnSendCancelClick"/>
+					</Grid>
+
+					<Grid IsVisible="{Binding IsPositionMode}" ColumnDefinitions="*, 10, *, 10, *">
+						<Button Grid.Column="0"
+                                Content="Exit Position"
+                                Background="#808080"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                VerticalContentAlignment="Center"
+                                Height="40"
+                                Click="OnExitPositionClick"/>
+
+						<Button Grid.Column="2"
+                                Content="Send Target"
+                                Background="#505050"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                VerticalContentAlignment="Center"
+                                Height="40"
+                                IsEnabled="{Binding IsPositionOrderTargetValid}"
+                                Click="OnSendPositionOrderTargetClick"/>
+
+						<Button Grid.Column="4"
+                                Content="Cancel Target"
+                                Background="#DC322F"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                VerticalContentAlignment="Center"
+                                Height="40"
+                                Click="OnCancelPositionOrderTargetClick"/>
 					</Grid>
 				</StackPanel>
 

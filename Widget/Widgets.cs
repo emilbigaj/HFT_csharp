@@ -34,6 +34,7 @@ public static class Widgets
         nameof(RiskLimitRequestsWidget) => new RiskLimitRequestsWidget(workspaceContext),
         nameof(MessageEfficiencyWidget) => new MessageEfficiencyWidget(workspaceContext),
         nameof(RateLimitWidget) => new RateLimitWidget(workspaceContext),
+        nameof(CalendarWidget) => new CalendarWidget(workspaceContext),
         nameof(MarkoutsWidget) => new MarkoutsWidget(workspaceContext.Primary),
         _ => null
     };

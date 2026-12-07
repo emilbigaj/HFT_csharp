@@ -245,6 +245,9 @@ public sealed class LocalMirror
             case (byte)ControlType.TransferPosition:
                 manualClient.OnControlTransferPosition(in MemoryMarshal.AsRef<ControlTransferPosition>(message));
                 break;
+            case (byte)OrderType.PositionOrderTarget:
+                manualClient.OnPositionOrderTarget(in MemoryMarshal.AsRef<PositionOrderTarget>(message));
+                break;
         }
 
         // Step 3: sent at once: a GUI detached later in this batch keeps its last calls

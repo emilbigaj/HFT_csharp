@@ -20,7 +20,7 @@ public sealed class ManualClient : Client, IManualClient
 
     // Manual orders book to the principal. A server workspace books to the reserved ServerStrategy id, which
     // also keeps ClientId != StrategyId — that is what makes the RiskLayer treat them as human
-    // intervention rather than algo flow (no pause gate, no algo rate limit).
+    // intervention rather than algo flow (no stop gate, no algo rate limit).
     private readonly int _strategyId;
     public override int StrategyId() => _strategyId;
 
@@ -172,6 +172,14 @@ public sealed class ManualClient : Client, IManualClient
     {
         ControlTransferPosition copy = controlTransferPosition;
         _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.CoreGroupId, in copy));
+    }
+
+    // Set or cancel a strategy's position order target, on the instrument's execution channel so the CoreGroup thread that owns the
+    // row writes it. The row shows the result.
+    public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget)
+    {
+        PositionOrderTarget copy = positionOrderTarget;
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.OrderHeader.OrderId.InstrumentId).Header.CoreGroupId, in copy));
     }
 
     // Any-thread API: allocate an instrument to this GUI client. The first allocation of an
@@ -552,9 +560,11 @@ public abstract class Client
             case (byte)OrderType.Position:
                 OnPositionHeader(rsrcObj);
                 break;
-            case (byte)OrderType.OrderTarget:   // a cancel the server sent (a user's pause, or this client's previous process): recorded by the audit, nothing to apply
+            case (byte)OrderType.OrderTarget:   // a cancel the server sent (a user's stop, or this client's previous process): recorded by the audit, nothing to apply
                 break;
             case (byte)OrderType.RiskLimit:     // an edit of this strategy's limit, sent so the audit keeps its file: the row itself is in shared memory
+                break;
+            case (byte)OrderType.PositionOrderTarget:   // a target for this strategy's algo, sent so the audit keeps it: the algo reads the row in shared memory
                 break;
             default:
                 throw new NotImplementedException($"Unknown message type: {type}");
@@ -743,7 +753,7 @@ public abstract class Client
             RiskLayer.OnOrderRejected(in orderRejected);
 
         // Non-discarded rejections raise the event regardless of source, so exchange/server
-        // rejections severe enough to pause the algo reach the AlertManager too.
+        // rejections severe enough to stop the algo reach the AlertManager too.
         if (orderRejected.IsDiscarded)
             return;
 

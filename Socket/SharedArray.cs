@@ -103,6 +103,15 @@ public unsafe struct SharedArrayEntry<T> where T : unmanaged
         return GetSeq() == seq;
     }
 
+    /// The row, as TryCopy takes it: false while it is unwritten or being written, and never a wait, so a writer that died mid-write
+    /// cannot hang the reader. The value is meaningless when false.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryCopy(out T value)
+    {
+        value = default;
+        return TryCopy(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref value, 1)));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadOnlySpan<byte> Read(Span<byte> dstObj)
     {

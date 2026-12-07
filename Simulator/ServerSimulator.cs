@@ -203,10 +203,15 @@ public class InstrumentSimulator
                 _exchangeEventBestBidTicks = _marketByPrice64.BidsCount > 0 ? _marketByPrice64.BestBid.Ticks : int.MinValue;
                 _exchangeEventBestAskTicks = _marketByPrice64.AsksCount > 0 ? _marketByPrice64.BestAsk.Ticks : int.MaxValue;
             }
-            OnMarketByOrderTrades(in mbo, mbo.BidsAsSpan(src));
-            PublishTrade(in mbo.TickHeader, AggressorSide.Buy);
-            OnMarketByOrderTrades(in mbo, mbo.AsksAsSpan(src));
-            PublishTrade(in mbo.TickHeader, AggressorSide.Sell);
+            // Why one trade per kind, outright first: live sends a matching event so: what took this book, what came through others, what a leg took here
+            ReadOnlySpan<Order> bids = mbo.BidsAsSpan(src);
+            ReadOnlySpan<Order> asks = mbo.AsksAsSpan(src);
+            OnMarketByOrderTrades(in mbo, bids, AggressorSide.Buy);
+            OnMarketByOrderTrades(in mbo, bids, AggressorSide.ImpliedBuy);
+            OnMarketByOrderTrades(in mbo, bids, AggressorSide.LegBuy);
+            OnMarketByOrderTrades(in mbo, asks, AggressorSide.Sell);
+            OnMarketByOrderTrades(in mbo, asks, AggressorSide.ImpliedSell);
+            OnMarketByOrderTrades(in mbo, asks, AggressorSide.LegSell);
             OnMarketByOrder(mbo.BidsAsSpan(src), Buys);
             OnMarketByOrder(mbo.AsksAsSpan(src), Sells);
 
@@ -242,26 +247,28 @@ public class InstrumentSimulator
             throw new InvalidOperationException($"InstrumentSimulator.OnMarketByOrder: instrument {InstrumentId}, MBO message at {header.ExchangeTimestamp} cannot be applied (a level went negative, an unknown action or too many far prices); the tick file is corrupt, rebuild it from the raw download");
     }
 
-    // Pass 1 of an MBO update: the trades, in stream order within the array. A print that filled our own live orders carries how many
-    // of its lots did; while those orders were the best price on their side that share is kept or left out (see Spec.md "Own orders").
-    private void OnMarketByOrderTrades(in MarketByOrder mbo, ReadOnlySpan<Order> orders)
+    // Pass 1 of an MBO update: one kind of print, in stream order within the array, then the trade the client is told of. A print that
+    // filled our own live orders carries how many of its lots did; while those orders were the best price on their side that share is
+    // kept or left out (see Spec.md "Own orders"). Only a print that took displayed lots here fills a queue (see Spec.md "Implied trades").
+    private void OnMarketByOrderTrades(in MarketByOrder mbo, ReadOnlySpan<Order> orders, AggressorSide aggressorSide)
     {
-        for (int i = 0; i < orders.Length; i++)
+        for (int orderIndex = 0; orderIndex < orders.Length; orderIndex++)
         {
-            ref readonly Order order = ref orders[i];
-            if (!order.IsPrint)
+            ref readonly Order order = ref orders[orderIndex];
+            if (!order.IsPrint || order.AggressorSide != aggressorSide)
                 continue;
+            bool isTaking = aggressorSide.TryGetTakenSide(out Side takenSide);
             if (order.OrderAction == MarketByOrderAction.OwnTakerTrade)
             {
                 // Why only the mask: our own live order was the aggressor, and the lots it took leave the recorded book beside it; it fills nobody
-                if (TradingStatus == TradingStatus.Open)
-                    ReleaseMask((sbyte)order.Side, order.Level.Quantity);
+                if (TradingStatus == TradingStatus.Open && isTaking)
+                    ReleaseMask((sbyte)(-(int)takenSide), order.Level.Quantity);
                 continue;
             }
             int ownFillQuantity = order.OwnFillQuantity;
             int quantity = order.Level.Quantity;
             // Why: at a price nobody else was at or better than when the aggressor came, the print may have come only because our order was there
-            bool isOwnInsideTrade = ownFillQuantity > 0 && IsInsideMarket((Side)(-(int)order.Side), order.Level.Ticks);
+            bool isOwnInsideTrade = ownFillQuantity > 0 && isTaking && IsInsideMarket(takenSide, order.Level.Ticks);
             if (isOwnInsideTrade && !ExchangeSimulator.IsOwnInsideTradeKept)
             {
                 quantity -= ownFillQuantity;   // left out: the print is only what filled others
@@ -269,8 +276,9 @@ public class InstrumentSimulator
             }
             if (quantity == 0)
                 continue;
-            OnTrade(in mbo.TickHeader, (sbyte)order.Side, new Level(order.Level.Ticks, quantity), ownFillQuantity);   // masks + opposite-side queue fills + trade prints to clients, unchanged
+            OnPrint(in mbo.TickHeader, aggressorSide, new Level(order.Level.Ticks, quantity), ownFillQuantity);   // masks + queue fills + trade prints to clients
         }
+        PublishTrade(in mbo.TickHeader, aggressorSide);
     }
 
     /// True when a price was better than every recorded order's on its side just before the current exchange event: a bid above
@@ -610,10 +618,20 @@ public class InstrumentSimulator
     {
         _isTradeOpen = true;
         foreach (Level level in trade.LevelsAsSpan(src))
-            OnTrade(in trade.TickHeader, (sbyte)trade.AggressorSide.GetSign(), level);
+            OnPrint(in trade.TickHeader, trade.AggressorSide, level);
         PublishTrade(in trade.TickHeader, trade.AggressorSide);
         _isTradeOpen = false;
         UpdateMarketByPrice();
+    }
+
+    // One recorded print at one price. A trade that took displayed lots here, outright or through a leg, goes through the queues; an
+    // implied one took none, so it only joins the trade the client is told of (see Spec.md "Implied trades").
+    private void OnPrint(in TickHeader tickHeader, AggressorSide aggressorSide, Level level, int ownFillQuantity = 0)
+    {
+        if (aggressorSide.TryGetTakenSide(out Side takenSide))
+            OnTrade(in tickHeader, (sbyte)(-(int)takenSide), level, ownFillQuantity);
+        else if (TradingStatus == TradingStatus.Open && aggressorSide is AggressorSide.ImpliedBuy or AggressorSide.ImpliedSell)
+            AddTradeLevel(level);
     }
 
     // Lots traded at a price join the trade being matched, one level per price.
@@ -636,9 +654,13 @@ public class InstrumentSimulator
     {
         if (_tradeLevels.Count == 0)
             return;
-        ArrayList<int> tradedTicks = aggressorSide == AggressorSide.Buy ? _tradedAskTicks : _tradedBidTicks;
-        foreach (Level tradeLevel in _tradeLevels)
-            tradedTicks.Add(tradeLevel.Ticks);
+        // Why only a trade that took lots: the next book message states the prices it took; an implied trade took none here
+        if (aggressorSide.TryGetTakenSide(out Side takenSide))
+        {
+            ArrayList<int> tradedTicks = takenSide == Side.Sell ? _tradedAskTicks : _tradedBidTicks;
+            foreach (Level tradeLevel in _tradeLevels)
+                tradedTicks.Add(tradeLevel.Ticks);
+        }
         ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Trade(in tickHeader, aggressorSide, _tradeLevels.AsSpan());
         _tradeLevels.Clear();
     }
@@ -1475,6 +1497,10 @@ public class ServerSimulator
         Clock.TickTock += OnTickTock;
 
         Init();
+
+        // After Init: the clock's start runs its handlers in order, and Init's waits until the clients have allocated their instruments
+        _onCalendarDay = OnCalendarDay;
+        Clock.Started += OnClockStartedLoadCalendar;
     }
     public bool OpenConsoleForLogger { get; set; } = false;
     private void StartLoggingServer(string loggingName)
@@ -1757,6 +1783,47 @@ public class ServerSimulator
         InstrumentHeader256 changedHeader256 = header256Entry.Read();
         InstrumentDetails.ApplyScheduled(instrumentDetail, ref changedHeader256);
         header256Entry.Write(changedHeader256);
+    }
+
+    private CalendarEvent128[] _calendarEvent128s = [];   // every filed event the run's windows can show, in time order; loaded at the clock's start (clock thread)
+    private readonly Action<Timestamp> _onCalendarDay;    // OnCalendarDay, made once so each midnight's reminder allocates no delegate
+
+    // The calendar in a backtest, at the clock's start (warm-up): the allocated futures' dates from the catalog, with its schedule,
+    // filed; then every filed event the run's windows can show, loaded once (see Spec.md "Calendar").
+    private void OnClockStartedLoadCalendar(Timestamp begin)
+    {
+        // Why only a backtest: live the LoggingServer writes the calendar
+        if (Clock.Mode != ClockMode.Simulation)
+            return;
+
+        // Step 1: the allocated futures' dates, filed
+        List<CalendarEvent128> _contractEvent128s = new();
+        foreach (int instrumentId in ServerContext.InstrumentIds)
+        {
+            int instrumentHeaderId = ServerContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
+            InstrumentHeader256 header256 = ServerContext.GetInstrumentHeader(instrumentHeaderId).Read();
+            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Future)
+                continue;
+            List<InstrumentDetail>? schedule = _instrumentDetailsByInstrumentHeaderId.TryGetValue(instrumentHeaderId, out InstrumentDetails? instrumentDetails) ? instrumentDetails.Schedule : null;
+            ContractEvent.AddContractEvents(in header256.AsFuture(), schedule, _contractEvent128s);
+        }
+        CalendarEventFiles.AppendCalendarEvents(ServerContext.DirectoryPath, _contractEvent128s);
+
+        // Step 2: every filed event the run's windows can show; an open-ended run reads every day from its start
+        Timestamp endDay = Clock.End == Timestamp.MaxValue ? Timestamp.MaxValue : CalendarEvents.GetWindowEnd(Clock.End);
+        _calendarEvent128s = CalendarEventFiles.ReadCalendarEvents(ServerContext.DirectoryPath, CalendarEvents.GetWindowStart(begin), endDay).ToArray();
+
+        // Step 3: the first window, then one at each midnight
+        OnCalendarDay(begin);
+    }
+
+    // Moves the window to now and sets the next midnight's reminder, within the run. No allocation: the events were loaded at the start.
+    private void OnCalendarDay(Timestamp now)
+    {
+        ServerContext.CalendarEvents.WriteWindow(_calendarEvent128s, now);
+        Timestamp nextDay = now.Date.AddDays(1);
+        if (nextDay < Clock.End)
+            Clock.AddReminder(new Reminder(nextDay, _onCalendarDay));
     }
 
     public void Init()

@@ -235,6 +235,19 @@ public static class WidgetMenus
     /// A menu's bold, unclickable first line naming what was right-clicked.
     public static MenuItem NewTitleMenuItem(string header) => new() { Header = header, FontWeight = FontWeight.Bold, IsEnabled = false };
 
+    /// A checkbox item, ticked while value is in visibleValues, that toggles it there and refilters the rows.
+    public static MenuItem NewFilterMenuItem<T>(string header, HashSet<T> visibleValues, T value, Action applyFilter)
+    {
+        MenuItem menuItem = new() { Header = header, ToggleType = MenuItemToggleType.CheckBox, IsChecked = visibleValues.Contains(value) };
+        menuItem.Click += (_, _) =>
+        {
+            if (!visibleValues.Remove(value))
+                visibleValues.Add(value);
+            applyFilter();
+        };
+        return menuItem;
+    }
+
     /// One checkbox item per column of the grid, toggling whether it shows.
     public static void AddColumnVisibilityMenuItems(this ContextMenu contextMenu, DataGrid dataGrid)
     {

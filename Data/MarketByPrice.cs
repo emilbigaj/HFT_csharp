@@ -471,6 +471,7 @@ namespace Data
 
         /// <summary>NIC timestamp of the local capture.</summary>
         public Timestamp NicTimestamp;
+        public int RefusedTickCount;   // ticks refused as older than the last applied; 0 unless the builder feeding this book has a bug. Written by the book's one writer (see Spec.md "Refused ticks")
 
         public bool IsCrossed => Bids.Count > 0 && Asks.Count > 0 && Bids.BestTicks >= Asks.BestTicks;
 
@@ -581,19 +582,28 @@ namespace Data
             return ref mbp;
         }
 
+        /// Stamps the book with this tick's times, or refuses and counts a tick older than the last applied.
+        /// Returns false if refused.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryStamp(in TickHeader tickHeader)
+        {
+            if (tickHeader.ExchangeTimestamp < ExchangeTimestamp)
+            {
+                RefusedTickCount++;
+                return false;
+            }
+            ExchangeTimestamp = tickHeader.ExchangeTimestamp;
+            SendingTimestamp = tickHeader.SendingTimestamp;
+            NicTimestamp = tickHeader.NicTimestamp;
+            return true;
+        }
+
         /// <summary>Applies an MBP snapshot/update into the book.</summary>
         public bool TrySet(ReadOnlySpan<byte> src)
         {
             ref readonly MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(src);
-
-            if (mbp.TickHeader.ExchangeTimestamp < ExchangeTimestamp)
-            {
+            if (!TryStamp(in mbp.TickHeader))
                 return false;
-            }
-
-            ExchangeTimestamp = mbp.TickHeader.ExchangeTimestamp;
-            SendingTimestamp = mbp.TickHeader.SendingTimestamp;
-            NicTimestamp = mbp.TickHeader.NicTimestamp;
 
             if (mbp.TickHeader.TickType == TickType.MarketByPriceSnapshot)
             {
@@ -633,15 +643,10 @@ namespace Data
         public bool TrySetAsDeltas(Span<byte> src)
         {
             ref MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(src);
-            if (mbp.TickHeader.ExchangeTimestamp < ExchangeTimestamp)
-                return false;
-
             if (mbp.TickHeader.TickType == TickType.MarketByPriceSnapshot)
                 throw new ArgumentException("Not allowed, Unsupported.");
-
-            ExchangeTimestamp = mbp.TickHeader.ExchangeTimestamp;
-            SendingTimestamp = mbp.TickHeader.SendingTimestamp;
-            NicTimestamp = mbp.TickHeader.NicTimestamp;
+            if (!TryStamp(in mbp.TickHeader))
+                return false;
 
             mbp.TickHeader.TickType = TickType.MarketByPriceDelta;
             bool any = false;
@@ -666,10 +671,9 @@ namespace Data
         /// Returns false if the book did not change; else deltaSpan starts with one book message of those levels' changes.
         public bool OnTrade(in Trade trade, ReadOnlySpan<byte> src, Span<byte> deltaSpan)
         {
-            // Step 1: the side the aggressor traded against. Why only a buy or a sell: an auction, a hidden trade and an unknown one took no displayed level
-            if (trade.AggressorSide is not (AggressorSide.Buy or AggressorSide.Sell))
+            // Step 1: the side the trade took lots from, here or through a leg; an implied, auction, hidden or unknown trade took none
+            if (!trade.AggressorSide.TryGetTakenSide(out Side restingSide))
                 return false;
-            Side restingSide = trade.AggressorSide == AggressorSide.Buy ? Side.Sell : Side.Buy;
             ref SideByPrice64 sideByPrice = ref restingSide == Side.Buy ? ref Bids : ref Asks;
 
             // Step 2: each level it traded at, less its lots; a price the book does not hold is left out

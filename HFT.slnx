@@ -18,7 +18,6 @@
   <Project Path="Logging/Logging.csproj" />
   <Project Path="Mirror/Mirror.csproj" />
   <Project Path="Provider/Provider.csproj" />
-  <Project Path="Proxy/Proxy.csproj" Id="3b89e7c0-2a8e-41db-86a5-f5963f693984" />
   <Project Path="Simulator/Simulator.csproj" Id="d2e99745-e131-464e-ab7b-7c3cb8f71cc1" />
   <Project Path="Socket/Socket.csproj" />
   <Project Path="Strategy/Strategy.csproj" />

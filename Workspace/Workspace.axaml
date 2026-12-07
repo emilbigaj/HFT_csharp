@@ -50,6 +50,7 @@
 						<MenuItem Header="Risk Limit Requests" Tag="RiskLimitRequestsWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Message Efficiency" Tag="MessageEfficiencyWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Rate Limits" Tag="RateLimitWidget" Click="OnAddWidgetClick"/>
+						<MenuItem Header="Calendar" Tag="CalendarWidget" Click="OnAddWidgetClick"/>
 					</MenuItem>
 				</Menu>
 				<TextBlock x:Name="TimestampText"

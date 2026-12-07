@@ -80,7 +80,7 @@ public struct ControlAlgoStatus()
     public int ClientId = -1;
     public int StrategyId = -1;
     public int InstrumentId = -1;
-    public AlgoStatus AlgoStatus = AlgoStatus.Paused;
+    public AlgoStatus AlgoStatus = AlgoStatus.Stopped;
     public override string ToString()
     {
         return Json.Serialize(this);

@@ -1,0 +1,48 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Widget"
+             x:Class="Widget.CalendarWidget"
+             x:DataType="local:WidgetCalendarEvent">
+
+	<UserControl.Styles>
+		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
+	</UserControl.Styles>
+
+	<DataGrid x:Name="CalendarGrid"
+			  Background="Transparent"
+			  AutoGenerateColumns="False"
+			  IsReadOnly="True"
+			  GridLinesVisibility="All"
+			  BorderThickness="1"
+			  BorderBrush="Gray"
+			  RowBackground="White"
+			  HeadersVisibility="Column"
+			  CanUserSortColumns="True"
+			  CanUserResizeColumns="True"
+			  CanUserReorderColumns="True"
+			  MinColumnWidth="60"
+			  RowHeight="24">
+
+		<DataGrid.Styles>
+			<!-- The next event highlighted, past events dimmed -->
+			<Style Selector="DataGridRow">
+				<Setter Property="Background" Value="{Binding RowBackground}"/>
+				<Setter Property="Foreground" Value="{Binding RowForeground}"/>
+			</Style>
+		</DataGrid.Styles>
+
+		<DataGrid.ContextMenu>
+			<ContextMenu Opened="OnContextMenuOpened" />
+		</DataGrid.ContextMenu>
+
+		<DataGrid.Columns>
+			<DataGridTextColumn Header="Time (UTC)" Binding="{Binding Time}" SortMemberPath="Time" Width="Auto"/>
+			<DataGridTextColumn Header="Countdown" Binding="{Binding Countdown}" SortMemberPath="CountdownSeconds" Width="Auto"/>
+			<DataGridTextColumn Header="Type" Binding="{Binding Type}" SortMemberPath="Type" Width="Auto"/>
+			<DataGridTextColumn Header="SubType" Binding="{Binding SubType}" SortMemberPath="SubType" Width="Auto"/>
+			<DataGridTextColumn Header="Impact" Binding="{Binding Impact}" SortMemberPath="Impact" Width="Auto"/>
+			<DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="*"/>
+			<DataGridTextColumn Header="Subject" Binding="{Binding Subject}" SortMemberPath="Subject" Width="Auto"/>
+		</DataGrid.Columns>
+	</DataGrid>
+</UserControl>

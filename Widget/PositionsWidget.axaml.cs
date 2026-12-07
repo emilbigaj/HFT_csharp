@@ -57,8 +57,8 @@ public sealed class WidgetPosition : INotifyPropertyChanged
     }
 }
 
-/// Lists the primary client's position on each allocated instrument, with algo pause and resume, order entry and a
-/// ladder on right-click, and Pause/Resume All in the title bar. The rows are refreshed on a timer thread and applied
+/// Lists the primary client's position on each allocated instrument, with algo stop, reduce only and resume, order entry, a
+/// position order and a ladder on right-click, and Resume/Reduce Only/Stop All in the title bar. The rows are refreshed on a timer thread and applied
 /// on the UI thread. Cold path (GUI).
 public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
 {
@@ -118,27 +118,34 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
             AddAllAlgoStatusMenuItems(contextMenu);
     }
 
-    /// Pause All Algos and Resume All Algos.
+    /// Stop All Algos, Reduce Only All Algos and Resume All Algos.
     private void AddAllAlgoStatusMenuItems(ContextMenu contextMenu)
     {
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Pause All Algos", "⏸", () => PerformChangeAllAlgoStatus(AlgoStatus.Paused)));
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Stop All Algos", "⏹", () => PerformChangeAllAlgoStatus(AlgoStatus.Stopped)));
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Reduce Only All Algos", "⬇", () => PerformChangeAllAlgoStatus(AlgoStatus.ReduceOnly)));
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Resume All Algos", "▶", () => PerformChangeAllAlgoStatus(AlgoStatus.Live)));
     }
 
-    /// The position's title, its algo's pause or resume, order entry and the ladder.
+    /// The position's title, its algo's switch, order entry and the ladder.
     private void AddPositionMenuItems(ContextMenu contextMenu, WidgetPosition widgetPosition)
     {
-        // Step 1: title and the algo's pause or resume, whichever changes it
+        // Step 1: title and the algo's switch, one item for each status it is not in
         contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetPosition.ShortSymbol));
         contextMenu.Items.Add(new Separator());
-        bool isAlgoLive = widgetPosition.AlgoStatus == AlgoStatus.Live;
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem(isAlgoLive ? "Pause Algo" : "Resume Algo", isAlgoLive ? "⏸" : "▶",
-            () => PerformChangeAlgoStatus(widgetPosition, isAlgoLive ? AlgoStatus.Paused : AlgoStatus.Live)));
+        if (widgetPosition.AlgoStatus != AlgoStatus.Stopped)
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Stop Algo", "⏹", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.Stopped)));
+        if (widgetPosition.AlgoStatus != AlgoStatus.ReduceOnly)
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Reduce Only", "⬇", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.ReduceOnly)));
+        if (widgetPosition.AlgoStatus != AlgoStatus.Live)
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Resume Algo", "▶", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.Live)));
 
         // Step 2: order entry
         contextMenu.Items.Add(new Separator());
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Order", "📝", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, widgetPosition.Instrument))));
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Close Order", "❌", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, widgetPosition.Instrument, quantity: -widgetPosition.Quantity))));
+        // Why only a strategy workspace: a position order is worked by the strategy's algo, and the ServerStrategy has none
+        if (_context.Primary is ClientContext)
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Position Order…", "🎯", () => this.AddToHost(SendOrderWidget.NewPositionOrder(_context, widgetPosition.Instrument))));
 
         // Step 3: a transfer between books, which only a server workspace sees
         if (_context.Primary is ServerContext serverContext)
@@ -149,7 +156,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Open Ladder", "🪜", () => this.AddToHost(LadderWidget.NewLadder(_context, widgetPosition.InstrumentId))));
     }
 
-    /// Sends the control that pauses or resumes the workspace's switch on this position's instrument (the master switch from a server workspace).
+    /// Sends the control that sets the workspace's switch on this position's instrument (the master switch from a server workspace).
     private void PerformChangeAlgoStatus(WidgetPosition widgetPosition, AlgoStatus targetAlgoStatus)
     {
         // Step 1: the server polls the control's execution channel only once the manual client holds the instrument
@@ -192,14 +199,16 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    /// Pauses or resumes the algo of every position the grid shows. Why Rows: only the UI thread writes it, so a click mid-refresh sees a whole list
+    /// Stops, reduces or resumes the algo of every position the grid shows. Why Rows: only the UI thread writes it, so a click mid-refresh sees a whole list
     private void PerformChangeAllAlgoStatus(AlgoStatus targetAlgoStatus)
     {
         foreach (WidgetPosition widgetPosition in Rows)
             PerformChangeAlgoStatus(widgetPosition, targetAlgoStatus);
     }
 
-    public void OnPauseAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.Paused);
+    public void OnStopAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.Stopped);
+
+    public void OnReduceOnlyAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.ReduceOnly);
 
     public void OnResumeAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.Live);
 

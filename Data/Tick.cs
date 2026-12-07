@@ -35,14 +35,37 @@ public enum AggressorSide : sbyte
     None = 0,      // no aggressor known
     Buy = 1,       // a buyer took the asks
     Auction = 2,   // an auction's uncross: both sides matched at once, no aggressor
-    Hidden = 3,    // against liquidity the book never showed (a hidden or midpoint order): no displayed level was taken
+    Hidden = 3,        // against liquidity the book never showed (a hidden or midpoint order): no displayed level was taken
+    ImpliedBuy = 4,    // a buyer's lots that matched through implied liquidity: no outright level here was taken (see Spec.md "Implied trades")
+    ImpliedSell = 5,   // a seller's lots that matched through implied liquidity: no outright level here was taken
+    LegBuy = 6,        // a buyer in another book whose implied match took displayed asks here
+    LegSell = 7,       // a seller in another book whose implied match took displayed bids here
 }
 
 public static class AggressorSides
 {
-    /// +1 for a buyer, -1 for a seller, 0 for a trade with no aggressor (none, auction, hidden). Use it wherever a trade is signed.
+    /// The direction of an aggressor in this book, for order flow: +1 a buyer, -1 a seller, outright or implied; 0 none, auction,
+    /// hidden, and a leg (its aggressor was in another book, where it counts). Never what a trade took off the book: see TryGetTakenSide.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetSign(this AggressorSide aggressorSide) => aggressorSide switch { AggressorSide.Buy => 1, AggressorSide.Sell => -1, _ => 0 };
+    public static int GetSign(this AggressorSide aggressorSide) => aggressorSide switch
+    {
+        AggressorSide.Buy or AggressorSide.ImpliedBuy => 1,
+        AggressorSide.Sell or AggressorSide.ImpliedSell => -1,
+        _ => 0,
+    };
+
+    /// The book side a trade took displayed lots from: the asks for a buy, the bids for a sell, here or through a leg.
+    /// Returns false for a trade that took none: implied, auction, hidden or unknown.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryGetTakenSide(this AggressorSide aggressorSide, out Side takenSide)
+    {
+        takenSide = aggressorSide is AggressorSide.Buy or AggressorSide.LegBuy ? Side.Sell : Side.Buy;
+        return aggressorSide is AggressorSide.Buy or AggressorSide.Sell or AggressorSide.LegBuy or AggressorSide.LegSell;
+    }
+
+    /// True for a seller, here, through other books or through a leg: its print rides a market-by-order message's ask array.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsSeller(this AggressorSide aggressorSide) => aggressorSide is AggressorSide.Sell or AggressorSide.ImpliedSell or AggressorSide.LegSell;
 }
 
 // dont ever edit this! TickHistory will break.
@@ -287,12 +310,16 @@ public enum MarketByOrderAction : byte
 [RegisterJson]
 public struct Order
 {
-    // byte 0 = side, byte 1 = action, bytes 2-7 = priority id (48 bits)
+    // byte 0 = the resting order's Side for an add, reduce or cancel, the AggressorSide for a print; byte 1 = action; bytes 2-7 = priority id (48 bits)
     private ulong _packedPriorityIdAndAction;
     public ulong PriorityId => _packedPriorityIdAndAction >> 16;
     public MarketByOrderAction OrderAction => (MarketByOrderAction)((_packedPriorityIdAndAction >> 8) & 0xFF);
-    //Side of aggresor if Trade, side of maker if Add/Modify/Cancel
-    public Side Side => (Side)(sbyte)(_packedPriorityIdAndAction & 0xFF); 
+    /// The resting order's side: an add, a reduce or a cancel.
+    public Side Side => (Side)(sbyte)(_packedPriorityIdAndAction & 0xFF);
+    /// A print's kind: who started it and whether it took levels in this book. A file before 2026-12-07 holds only Buy, Sell and None,
+    /// the same numbers its side byte had (see Spec.md "Implied trades").
+    [JsonIgnore]   // derived view of byte 0, which Side already shows
+    public AggressorSide AggressorSide => (AggressorSide)(sbyte)(_packedPriorityIdAndAction & 0xFF);
 
     public Level Level;
     public Order(ulong priorityId, MarketByOrderAction mboAction, Side sideOfMaker, int ticks, int quantity)
@@ -308,6 +335,13 @@ public struct Order
     /// How many of this print's lots filled our own resting live orders: 0 on anything but an OwnMakerTrade.
     [JsonIgnore]   // derived view of the priority id field
     public int OwnFillQuantity => OrderAction == MarketByOrderAction.OwnMakerTrade ? (int)PriorityId : 0;
+
+    /// A print of this kind: lots at one price.
+    public static Order NewTrade(AggressorSide aggressorSide, int ticks, int quantity) => new()
+    {
+        _packedPriorityIdAndAction = ((ulong)MarketByOrderAction.Trade << 8) | (byte)aggressorSide,
+        Level = new Level { Ticks = ticks, Quantity = quantity },
+    };
 
     /// This print as one whose aggressor was our own live order.
     public Order NewOwnTakerTrade() => new(0, MarketByOrderAction.OwnTakerTrade, Side, Level.Ticks, Level.Quantity);

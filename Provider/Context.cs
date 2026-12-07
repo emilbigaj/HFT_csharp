@@ -163,6 +163,18 @@ public abstract class Context
         return Path.Combine(directoryPath, "Audit");
     }
 
+    // One file per type and UTC day, a line appended per new or amended record (see Spec.md "Calendar").
+    public static FileSystemPath GetCalendarEventsFilePath(FileSystemPath directoryPath, CalendarEventType calendarEventType, DateTime date)
+    {
+        string fileName = $"{date:yyyy-MM-dd}.calendarevent";
+        return Path.Combine(GetCalendarEventsDirectoryPath(directoryPath, calendarEventType), fileName);
+    }
+
+    public static FileSystemPath GetCalendarEventsDirectoryPath(FileSystemPath directoryPath, CalendarEventType calendarEventType)
+    {
+        return Path.Combine(directoryPath, "CalendarEvents", calendarEventType.ToString());
+    }
+
     public static FileSystemPath GetWorkspacesDirectoryPath(FileSystemPath directoryPath)
     {
         return Path.Combine(directoryPath, "Workspaces");
@@ -237,6 +249,9 @@ public abstract class Context
     protected readonly SharedArray<InstrumentHeader256> _instrumentHeaders;
     protected readonly SharedArray<int> _instrumentHeaderIdByInstrumentId;
 
+    // calendar
+    public CalendarEvents CalendarEvents { get; }   // the window, in time order; one writer, the LoggingServer live or the simulator in a backtest (see Spec.md "Calendar")
+
     // subscriptions
     protected readonly SharedArray<Bitset64> _instrumentIdsByClientId;
     protected readonly SharedArray<Bitset64> _positionIdsByClientId;   // per client: its position ids. A position id IS its instrument's id (one position per client and instrument), so a subset of the instruments it reads
@@ -255,6 +270,8 @@ public abstract class Context
     // orders
     protected readonly SharedArray<OrderState> _orderStates;
     protected readonly SharedArray<OrderTarget> _orderTargets;
+    protected readonly SharedArray<PositionOrderTarget> _positionOrderTargets;   // per strategy and instrument; the server's CoreGroup thread writes, the algo and widgets read
+    protected readonly SharedArray<PositionOrderState> _positionOrderStates;     // per strategy and instrument; the strategy's algo writes, the server resets each row at allocation
 
     // execution
     protected readonly SharedArray<MessageEfficiency> _messageEfficiency;
@@ -322,6 +339,9 @@ public abstract class Context
         _instrumentHeaders = NewSharedArray<InstrumentHeader256>(serverName / "InstrumentHeaders", serverHeader.InstrumentsCapacity, ServerAccess);
         _instrumentHeaderIdByInstrumentId = NewSharedArray<int>(serverName / "InstrumentHeaderIdByInstrumentId", serverHeader.InstrumentIds.Length, ServerAccess);
 
+        // After the instruments, whose dates it shows. Writable only where the server's context is: the simulator's, in a backtest
+        CalendarEvents = new CalendarEvents(NewSharedArray<CalendarEvent128>(serverName / s_calendarEventsName, CalendarEvents.s_capacity, ServerAccess));
+
         _instrumentIdsByClientId = NewSharedArray<Bitset64>(serverName / "InstrumentIdsByClientId", serverHeader.ClientIds.Length, ServerAccess);
         // Beside the set it is a subset of: a position id is its instrument's id
         _positionIdsByClientId = NewSharedArray<Bitset64>(serverName / "PositionIdsByClientId", serverHeader.ClientIds.Length, ServerAccess);
@@ -342,6 +362,9 @@ public abstract class Context
 
         _orderStates = NewSharedArray<OrderState>(serverName / "OrderStates", serverHeader.OrdersCapacity, ServerAccess, false);
         _orderTargets = NewSharedArray<OrderTarget>(serverName / "OrderTargets", serverHeader.OrdersCapacity, ClientAccess, false);
+        _positionOrderTargets = NewSharedArray<PositionOrderTarget>(serverName / "PositionOrderTargets", serverHeader.LocalPositionsCapacity, ServerAccess, false);
+        // Why writable on both sides: the server resets each row at allocation, the algo moves it
+        _positionOrderStates = NewSharedArray<PositionOrderState>(serverName / "PositionOrderStates", serverHeader.LocalPositionsCapacity, ServerAccess == Access.Write ? Access.Write : ClientAccess, false);
 
         // Why writable on both sides: the server claims, loads and ends each group's day; strategies count into it
         _messageEfficiency = NewSharedArray<MessageEfficiency>(serverName / "MessageEfficiency", serverHeader.InstrumentIds.Length, ServerAccess == Access.Write ? Access.Write : ClientAccess);
@@ -349,7 +372,7 @@ public abstract class Context
         _coreGroups = NewSharedArray<CoreGroup>(serverName / "CoreGroups", serverHeader.CoreGroupIds.Length, ServerAccess);
         _latencies = NewSharedArray<Duration>(serverName / "Latency", serverHeader.CoreGroupIds.Length, ServerAccess);
         // Dollars for one unit of each currency, by Currency value. The server loads it at startup; the Mirror copies it to
-        // every desk like any other array. Last, so no existing array id moves.
+        // every desk like any other array.
         _exchangeRates = NewSharedArray<double>(serverName / "ExchangeRates", Currencies.s_capacity, ServerAccess);
 
         _instruments = new Instrument[serverHeader.InstrumentIds.Length];
@@ -368,6 +391,11 @@ public abstract class Context
 
     // Every array by id, in creation order, write-capable: the mirror reads and writes them (see Spec.md "Remote workspaces").
     public SharedArray GetSharedArray(int arrayId) => _sharedArrays[arrayId];
+
+    private const string s_calendarEventsName = "CalendarEvents";   // the calendar window's region under the server's name
+
+    // The calendar window opened for writing, by the one process that writes it live: the LoggingServer, whose context only reads (see Spec.md "Calendar").
+    public CalendarEvents NewCalendarEventsWriter() => new CalendarEvents(new SharedArray<CalendarEvent128>(ServerName / s_calendarEventsName, CalendarEvents.s_capacity, Access.Write));
 
     // A fingerprint of the array layout (each array's row size and capacity, in creation order): two Mirror ends agree only when theirs match.
     public uint GetLayoutHash()
@@ -456,12 +484,18 @@ public abstract class Context
         return ref _localPositionHeaders.GetEntry(localPositionIndex);
     }
 
-    // An algo may trade the instrument only while both switches are Live: its strategy's row and the server's, the master switch
-    // a server workspace turns (see Spec.md "Algo pause"). Hot path: two plain byte reads, no allocation.
+    // An algo may trade the instrument only while neither switch is Stopped: its strategy's row and the server's, the master switch
+    // a server workspace turns; ReduceOnly trades (see Spec.md "Algo stop"). Hot path: two plain byte reads, no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsAlgoLive(int strategyId, int instrumentId) =>
-        GetPositionHeader(strategyId, instrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.Live
-        && _serverPositionHeaders.GetEntry(instrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.Live;
+    public bool CanAlgoTrade(int strategyId, int instrumentId) =>
+        GetPositionHeader(strategyId, instrumentId).GetReadonlyRef().AlgoStatus != AlgoStatus.Stopped
+        && _serverPositionHeaders.GetEntry(instrumentId).GetReadonlyRef().AlgoStatus != AlgoStatus.Stopped;
+
+    // True while either switch makes the strategy's algo reduce its own position only: what a client's RiskLayer applies. Hot path: two byte reads.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsAlgoReduceOnly(int strategyId, int instrumentId) =>
+        GetPositionHeader(strategyId, instrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.ReduceOnly
+        || _serverPositionHeaders.GetEntry(instrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.ReduceOnly;
 
     // True when the transfer may go ahead against the rows as they are now: the server enforces it and a server workspace's dialog
     // checks it before sending, so the two never disagree (see Spec.md "Position transfer"). Cold path.
@@ -490,9 +524,9 @@ public abstract class Context
             return false;
 
         // Step 4: no algo may trade either position meanwhile; the ServerStrategy has none
-        bool isEitherAlgoLive = (fromStrategyId != OrderIdAllocator.ServerStrategyId && IsAlgoLive(fromStrategyId, instrumentId))
-            || (toStrategyId != OrderIdAllocator.ServerStrategyId && IsAlgoLive(toStrategyId, instrumentId));
-        return !isEitherAlgoLive;
+        bool canEitherAlgoTrade = (fromStrategyId != OrderIdAllocator.ServerStrategyId && CanAlgoTrade(fromStrategyId, instrumentId))
+            || (toStrategyId != OrderIdAllocator.ServerStrategyId && CanAlgoTrade(toStrategyId, instrumentId));
+        return !canEitherAlgoTrade;
     }
 
     public abstract bool TryGetInstrumentId(int instrumentHeaderId, out int instrumentId);
@@ -516,6 +550,12 @@ public abstract class Context
 
     // This context's own waiting request: its strategy's on a client, the firm's on the server.
     public ref SharedArrayEntry<RiskLimitRequest> GetRiskLimitRequest(int instrumentId) => ref GetRiskLimitRequest(StrategyId, instrumentId);
+
+    // A strategy's position order target on the instrument: the server writes it, every context reads it.
+    public ref SharedArrayEntry<PositionOrderTarget> GetPositionOrderTarget(int strategyId, int instrumentId) => ref _positionOrderTargets.GetEntry(GetLocalPositionIndex(strategyId, instrumentId));
+
+    // A strategy's algo's acknowledgement of that target: the algo writes it, every context reads it.
+    public ref SharedArrayEntry<PositionOrderState> GetPositionOrderState(int strategyId, int instrumentId) => ref _positionOrderStates.GetEntry(GetLocalPositionIndex(strategyId, instrumentId));
 
     // This context's own exposure, the one its RiskLayer moves and checks: the firm's on the server, the strategy's on a client.
     public abstract ref SharedArrayEntry<WorkingRisk> GetWorkingRisk(int instrumentId);
@@ -1327,7 +1367,7 @@ public sealed class ServerContext : Context
         PositionHeader positionHeader = positionLine != null ? Json.Deserialize<PositionHeader>(positionLine) : new PositionHeader();
         // Server-wide row: no owning order; template id carries the ids (clientId 0 stands in for the old -1 sentinel)
         positionHeader.OrderHeader.OrderId = new OrderId { InstrumentId = instrumentId };
-        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace pauses it
+        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace stops it
         positionHeader.AlgoStatus = AlgoStatus.Live;
         _serverPositionHeaders.GetEntry(instrumentId).Write(positionHeader);
         _serverWorkingRisks.GetEntry(instrumentId).Write(new WorkingRisk { Position = positionHeader.Quantity });
@@ -1359,17 +1399,20 @@ public sealed class ServerContext : Context
         PositionHeader positionHeader = positionLine != null ? Json.Deserialize<PositionHeader>(positionLine) : new PositionHeader();
         positionHeader.OrderHeader.OrderId = new OrderId { ClientId = clientId, StrategyId = clientId, InstrumentId = instrumentId };
 
-        // A backtest has no operator to un-pause it, and the RiskLayer rejects a paused algo with
-        // AlgoIsPaused. Realtime is forced Paused rather than left to whatever the restored row said:
+        // A backtest has no operator to restart it, and the RiskLayer rejects a stopped algo with
+        // AlgoIsStopped. Realtime is forced Stopped rather than left to whatever the restored row said:
         // a persisted Live would otherwise re-arm a strategy at startup with nobody asking for it.
         // Enabling a strategy in production is a deliberate human act.
-        positionHeader.AlgoStatus = Clock.Mode == ClockMode.Simulation ? AlgoStatus.Live : AlgoStatus.Paused;
+        positionHeader.AlgoStatus = Clock.Mode == ClockMode.Simulation ? AlgoStatus.Live : AlgoStatus.Stopped;
 
         GetPositionHeader(clientId, instrumentId).Write(positionHeader);
         // Why the server seeds it too: the row is then readable (a remote desk's Risk Limits) before the strategy first runs; the strategy reseeds it at its start
         _localWorkingRisks.GetEntry(GetLocalPositionIndex(clientId, instrumentId)).Write(new WorkingRisk { Position = positionHeader.Quantity });
         GetRiskLimit(clientId, instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(clientName, symbology.Symbol).ToString(), instrumentId));
         GetRiskLimitRequest(clientId, instrumentId).Write(new RiskLimitRequest());   // Why: a reused row must not show the request its last owner left
+        // Why: a reused row must not hand its last owner's target to a new algo; both restart at Seq 0, so the state never claims a revision it has not seen
+        GetPositionOrderTarget(clientId, instrumentId).Write(new PositionOrderTarget());
+        GetPositionOrderState(clientId, instrumentId).Write(new PositionOrderState());
 
         ref SharedArrayEntry<Bitset64> positionIdsEntry = ref GetPositionIdsByClientId(clientId);
         positionIdsEntry.AcquireLock();

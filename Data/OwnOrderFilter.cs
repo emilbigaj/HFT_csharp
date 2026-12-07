@@ -33,11 +33,11 @@ public sealed class OwnOrderFilter
     /// Where one print sits in the file: its message's two times and its place among that message's records.
     private readonly record struct PrintKey(long ExchangeNanoseconds, long NicNanoseconds, int RecordIndex);
 
-    /// One aggressor print of the exchange event being matched, and how many of its lots our fills have taken so far.
+    /// One print of the exchange event being matched that took displayed lots here, and how many of its lots our fills have taken so far.
     private struct EventPrint
     {
         public PrintKey PrintKey;
-        public Side AggressorSide;
+        public Side TakenSide;   // the book side it took lots from: the asks for a buy, outright or through a leg
         public int Ticks;
         public int Quantity;
         public int OwnFillQuantity;
@@ -181,14 +181,14 @@ public sealed class OwnOrderFilter
     /// prints and removals to the exchange event's.
     private void MatchMessage(MatchState matchState, in MarketByOrder marketByOrder, ReadOnlySpan<Order> records)
     {
-        // Step 1: the message's aggressor prints join the event's first: a fill's print can ride in the message of its removal
+        // Step 1: the message's prints that took lots here join the event's first: a fill's print can ride in the message of its removal
         long nanoseconds = marketByOrder.TickHeader.ExchangeTimestamp.NanosSinceEpoch;
         long nicNanoseconds = marketByOrder.TickHeader.NicTimestamp.NanosSinceEpoch;
         for (int recordIndex = 0; recordIndex < records.Length; recordIndex++)
         {
             Order record = records[recordIndex];
-            if (record.OrderAction == MarketByOrderAction.Trade && record.Side != Side.Flat)
-                matchState.EventPrints.Add(new EventPrint { PrintKey = new PrintKey(nanoseconds, nicNanoseconds, recordIndex), AggressorSide = record.Side, Ticks = record.Level.Ticks, Quantity = record.Level.Quantity });
+            if (record.OrderAction == MarketByOrderAction.Trade && record.AggressorSide.TryGetTakenSide(out Side takenSide))
+                matchState.EventPrints.Add(new EventPrint { PrintKey = new PrintKey(nanoseconds, nicNanoseconds, recordIndex), TakenSide = takenSide, Ticks = record.Level.Ticks, Quantity = record.Level.Quantity });
         }
 
         // Step 2: each open event against the records no event has claimed
@@ -305,7 +305,8 @@ public sealed class OwnOrderFilter
         for (int recordIndex = 0; recordIndex < records.Length && openEvent.TakerQuantityLeft > 0; recordIndex++)
         {
             Order record = records[recordIndex];
-            bool isOfThisOrder = record.OrderAction == MarketByOrderAction.Trade && record.Side == openEvent.OwnOrderEvent.Side && record.Level.Ticks == openEvent.OwnOrderEvent.Ticks;
+            // Why GetSign: our order is this book's aggressor, its lots outright or implied; a leg print's aggressor was in another book
+            bool isOfThisOrder = record.OrderAction == MarketByOrderAction.Trade && record.AggressorSide.GetSign() == (int)openEvent.OwnOrderEvent.Side && record.Level.Ticks == openEvent.OwnOrderEvent.Ticks;
             if (isClaimed[recordIndex] || !isOfThisOrder || record.Level.Quantity > openEvent.TakerQuantityLeft)
                 continue;
             isClaimed[recordIndex] = true;
@@ -372,9 +373,9 @@ public sealed class OwnOrderFilter
         return share;
     }
 
-    /// True when a print traded against a resting record's side at its price: its aggressor was on the other side.
+    /// True when a print took lots from a resting record's side at its price.
     private static bool IsPrintAgainst(in EventPrint eventPrint, in Order restingRecord) =>
-        eventPrint.AggressorSide != restingRecord.Side && eventPrint.Ticks == restingRecord.Level.Ticks;
+        eventPrint.TakenSide == restingRecord.Side && eventPrint.Ticks == restingRecord.Level.Ticks;
 
     /// True for a record that takes quantity off a resting order: a fill's, when it follows a print.
     private static bool IsRemoval(in Order record) => record.OrderAction is MarketByOrderAction.Reduce or MarketByOrderAction.Cancel;

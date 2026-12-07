@@ -27,6 +27,8 @@ public enum Currency : byte
     USDC = 15,
     BTC = 16,
     ETH = 17,
+    CNY = 18,    // onshore yuan: the economic calendar's China releases; no instrument pays in it yet
+    All = 255,   // the economic calendar's event that moves every currency (OPEC, G20); never an instrument's or a rate's
 }
 
 // One day's dollars for one unit of a currency, a line in <server>/ExchangeRates/<currency>.exchangerate.

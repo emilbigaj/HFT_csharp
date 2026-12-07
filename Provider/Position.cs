@@ -18,42 +18,6 @@ public record struct ActiveTarget(ulong ClientOrderId, int QuantityAhead, int Qu
 }
 
 [RegisterJson]
-public record struct Target(int Ticks, int WorkingQuantity, TimeInForce TimeInForce = TimeInForce.Day)
-{
-    public readonly static Target Cancel = new Target(0, 0);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void SetQuantity(int workingQuantity)
-    {
-        WorkingQuantity = workingQuantity;
-    }
-
-    public int Sign
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => Math.Sign(WorkingQuantity);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsThisMoreAggressive(int ticks)
-    {
-        return Sign > 0 ? Ticks > ticks : Ticks < ticks;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsThisCrossing(int ticks)
-    {
-        return Sign > 0 ? Ticks >= ticks : Ticks <= ticks;
-    }
-
-    public override string ToString()
-    {
-        return Json.Serialize(this);
-    }
-}
-
-
-[RegisterJson]
 public struct Profit(Timestamp timestamp, double total, double floating, double realized, int quantity, double avgPrice, double midPrice)
 {
     public Timestamp Timestamp = timestamp;
@@ -76,8 +40,8 @@ public sealed class Position
 {
     public AlgoStatus AlgoStatus => _headerEntry.GetReadonlyRef().AlgoStatus;
 
-    // True while this strategy's algo may trade the instrument: its own switch and the server's master both Live. Hot path: two byte reads.
-    public bool IsAlgoLive => _context.IsAlgoLive(_clientId, Instrument.InstrumentId);
+    // True while this strategy's algo may trade the instrument: neither its own switch nor the server's master is Stopped. Hot path: two byte reads.
+    public bool CanAlgoTrade => _context.CanAlgoTrade(_clientId, Instrument.InstrumentId);
 
     // Context reference removed.
     public Instrument Instrument { get; }

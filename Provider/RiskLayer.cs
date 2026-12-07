@@ -8,6 +8,14 @@ using Socket;
 
 namespace Provider;
 
+// Which room RiskLayer.GetAbsAllowedOrderQuantity measures on each leg.
+public enum RiskRoom : byte
+{
+    Position,   // up to the risk limit's MaxPositionQuantity
+    Fills,      // up to the risk limit's MaxFillsPerSession, both sides; algo orders only
+    Reduce,     // toward flat and no further: a reduce-only switch's
+}
+
 // This class is not thread safe. Only one thread should ever use it.
 public class RiskLayer
 {
@@ -21,7 +29,7 @@ public class RiskLayer
     // server must NOT run this check: ids come from one per-client counter but travel on per-core-
     // group rings read by different threads, so two same-instant creates on different instruments
     // can legitimately arrive out of allocation order — the old per-client array rejected the
-    // slower one (ClientOrderIdOutOfOrder) and paused the algo, nondeterministically.
+    // slower one (ClientOrderIdOutOfOrder) and stopped the algo, nondeterministically.
     private OrderId _maxClientOrderId;
     private readonly OrderRejectedSource _orderRejectedSource;
     public RiskLayer(Context context, OrderRejectedSource orderRejectedSource)
@@ -267,11 +275,11 @@ public class RiskLayer
 
 
     // The largest |order quantity| (filled included) this order may carry and still pass one limit: its current worst plus the
-    // room left on every leg, the position's or (isFillsRoom, algo orders only) the session's fills', where every working algo lot
-    // on both sides may fill. Past the limit ValidateOrder lets it keep its worst (a cut always passes); isWithinLimit cuts it back to what fits
-    // the limit instead, which the server always accepts (see Spec.md).
+    // room left on every leg, the position's, (algo orders only) the session's fills', where every working algo lot on both sides
+    // may fill, or a reduce-only switch's, toward a flat position. Past the limit ValidateOrder lets it keep its worst (a cut always
+    // passes); isWithinLimit cuts it back to what fits the limit instead, which the server always accepts (see Spec.md).
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int GetAbsAllowedOrderQuantity(in OrderTarget orderTarget, bool isFillsRoom, bool isWithinLimit = false)
+    public int GetAbsAllowedOrderQuantity(in OrderTarget orderTarget, RiskRoom riskRoom, bool isWithinLimit = false)
     {
         // A Create's row still holds the previous order's values until ValidateOrder resets it.
         int worstOrderQuantity = orderTarget.OrderTargetAction == OrderTargetAction.Create ? 0 : GetOrderRisk(orderTarget.OrderHeader.OrderId).GetAbsWorstOrderQuantity();
@@ -284,9 +292,11 @@ public class RiskLayer
             int legSide = sign * Math.Sign(leg.Weight);
             ref readonly RiskLimit riskLimit = ref _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef();
             ref readonly WorkingRisk workingRisk = ref _context.GetWorkingRisk(leg.InstrumentId).GetReadonlyRef();
-            long room = isFillsRoom ? (long)riskLimit.MaxFillsPerSession - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
-                : legSide > 0 ? (long)riskLimit.MaxPositionQuantity - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
-                : (long)riskLimit.MaxPositionQuantity + workingRisk.Position + workingRisk.WorstWorkingShortQuantity;
+            long room = riskRoom == RiskRoom.Fills ? (long)riskLimit.MaxFillsPerSession - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
+                : riskRoom == RiskRoom.Position ? (legSide > 0 ? (long)riskLimit.MaxPositionQuantity - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
+                    : (long)riskLimit.MaxPositionQuantity + workingRisk.Position + workingRisk.WorstWorkingShortQuantity)
+                : legSide > 0 ? (long)Math.Max(-workingRisk.Position, 0) - workingRisk.WorstWorkingLongQuantity
+                : (long)Math.Max(workingRisk.Position, 0) + workingRisk.WorstWorkingShortQuantity;
             // Past the limit nothing may grow: keep the worst, or within the limit cut by the overshoot rounded up to whole orders.
             int absWeight = Math.Abs(leg.Weight);
             long roomOrderQuantity = room >= 0 ? room / absWeight : isWithinLimit ? -((absWeight - 1 - room) / absWeight) : 0;
@@ -295,11 +305,22 @@ public class RiskLayer
         return (int)absAllowedOrderQuantity;
     }
 
-    // ValidateOrder's position and fills checks: what TryAdd would add must fit that room on every leg.
+    // ValidateOrder's position, fills and reduce-only checks: what TryAdd would add must fit that room on every leg.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsWithinRiskLimit(in OrderTarget orderTarget, bool isFillsRoom)
+    public bool IsWithinRiskLimit(in OrderTarget orderTarget, RiskRoom riskRoom)
     {
-        return Math.Abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(in orderTarget, isFillsRoom);
+        return Math.Abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(in orderTarget, riskRoom);
+    }
+
+    // An algo order that may only take its position toward flat. Why the copies differ: a client's room is its strategy's own position,
+    // which either switch reduces; the server's is the firm's, which only the master governs (see Spec.md "Algo stop"). Hot path: byte reads.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsReduceOnly(in OrderTarget orderTarget)
+    {
+        OrderId orderId = orderTarget.OrderHeader.OrderId;
+        return orderId.IsAlgoOrder() && (_orderRejectedSource == OrderRejectedSource.Server
+            ? _context.GetPositionHeader(orderId.InstrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.ReduceOnly
+            : _context.IsAlgoReduceOnly(orderId.StrategyId, orderId.InstrumentId));
     }
 
     // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
@@ -343,7 +364,9 @@ public class RiskLayer
         int absQuantityFilled = orderTarget.OrderTargetAction != OrderTargetAction.Create && orderState.OrderHeader.OrderId == orderId ? Math.Abs(orderState.QuantityFilled) : 0;
 
         // Position room, TryAdd's cap, and the per-order limit ValidateOrder applies to the working quantity on each leg.
-        long absAllowedOrderQuantity = Math.Min(Math.Min(GetAbsAllowedOrderQuantity(in orderTarget, isFillsRoom: false, isWithinLimit: true), GetAbsAllowedOrderQuantity(in orderTarget, isFillsRoom: true, isWithinLimit: true)), OrderRisk.MaxOrderQuantity);
+        long absAllowedOrderQuantity = Math.Min(Math.Min(GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Position, isWithinLimit: true), GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Fills, isWithinLimit: true)), OrderRisk.MaxOrderQuantity);
+        if (IsReduceOnly(in orderTarget))
+            absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Reduce, isWithinLimit: true));
         foreach (InstrumentLeg leg in _context.GetInstrument(orderId.InstrumentId).Legs)
             absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, absQuantityFilled + (long)_context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity / Math.Abs(leg.Weight));
 
@@ -449,11 +472,11 @@ public class RiskLayer
                 }   
             }
 
-            // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo pause")
+            // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo stop")
             bool isCancel = orderTarget.OrderTargetAction == OrderTargetAction.Cancel;
-            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.IsAlgoLive(orderTarget.OrderHeader.OrderId.StrategyId, orderTarget.OrderHeader.OrderId.InstrumentId))
+            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderTarget.OrderHeader.OrderId.StrategyId, orderTarget.OrderHeader.OrderId.InstrumentId))
             {
-                orderRejectedReasons.Set((int)OrderRejectedReason.AlgoIsPaused);
+                orderRejectedReasons.Set((int)OrderRejectedReason.AlgoIsStopped);
                 return false;
             }
 
@@ -489,6 +512,13 @@ public class RiskLayer
                 int quantityFilled = orderState.OrderHeader.OrderId == orderTarget.OrderHeader.OrderId ? orderState.QuantityFilled : 0;
                 int workingQuantity = orderTarget.OrderProfile.Quantity - quantityFilled;
 
+                // Why first: a reduce-only refusal is discarded, so an order the switch stops never stops its algo for another reason
+                if (IsReduceOnly(in orderTarget) && !IsWithinRiskLimit(in orderTarget, RiskRoom.Reduce))
+                {
+                    orderRejectedReasons.Set((int)OrderRejectedReason.PositionNotReduced);
+                    return false;
+                }
+
                 // Max order quantity per leg, in LEG units — before TryAdd, so rejects need no back-out.
                 foreach (InstrumentLeg leg in instrument.Legs)
                 {
@@ -500,13 +530,13 @@ public class RiskLayer
                 }
 
                 // Phase 1 — pure: check every leg, write nothing.
-                if (!IsWithinRiskLimit(in orderTarget, isFillsRoom: false))
+                if (!IsWithinRiskLimit(in orderTarget, RiskRoom.Position))
                 {
                     orderRejectedReasons.Set((int)OrderRejectedReason.PositionExceedsRiskLimit);
                     return false;
                 }
                 // Why algo only: a manual order is how an operator exits an algo that used up the fills, so it must never be refused for them
-                if (orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !IsWithinRiskLimit(in orderTarget, isFillsRoom: true))
+                if (orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !IsWithinRiskLimit(in orderTarget, RiskRoom.Fills))
                 {
                     orderRejectedReasons.Set((int)OrderRejectedReason.TooManyFillsPerSession);
                     return false;

@@ -687,27 +687,43 @@ fills. The admin thread's only remaining row writes are allocation. One conseque
 server polls a client's execution channel only for CoreGroups that client has allocated in, so a
 workspace allocates the instrument to its manual client before sending a control for it.
 
-### Algo pause: two switches, the strategy's and the server's master (2026-10-15)
+### Algo stop: two switches, the strategy's and the server's master (2026-10-15)
 
-An algo may trade an instrument only while two switches are both Live: its strategy's own (`AlgoStatus` on the strategy's
+The switch's off position was named `Paused` until 2026-12-07 and is `Stopped` now (value 0 unchanged; `AlgoStatusJsonConverter` still reads "Paused" in older records and from the C++ server until it ports P67), so that "paused" is free for an algo's own gates. Older sections that say an algo "pauses" mean its switch is set to Stopped.
+
+An algo may trade an instrument only while neither of two switches is Stopped: its strategy's own (`AlgoStatus` on the strategy's
 row in `LocalPositionHeaders`) and the server's master for that instrument (`AlgoStatus` on the server row in
-`ServerPositionHeaders`). `Context.IsAlgoLive(strategyId, instrumentId)` is the one check; the algo (`Position.IsAlgoLive`
-in `Algo.Target`), the client's risk copy and the server's risk copy all use it, so a paused algo sends nothing, and an
-order that races a pause is refused `AlgoIsPaused` at the server.
-- A strategy workspace's Pause/Resume turns its strategy's switch, as before. A server workspace's turns the master: its
+`ServerPositionHeaders`). `Context.CanAlgoTrade(strategyId, instrumentId)` is the one check; the algo (`Position.CanAlgoTrade`
+in `Algo.Target`), the client's risk copy and the server's risk copy all use it, so a stopped algo sends nothing, and an
+order that races a stop is refused `AlgoIsStopped` at the server.
+- **Reduce only (2026-12-07).** A switch can also be `ReduceOnly` (2): the algo keeps trading, but an algo order is accepted only
+  if, with every working lot on its side filled, the position it is checked against moves toward flat and no further: a buy's
+  room is `max(-Position, 0) - WorstWorkingLongQuantity`, a sell's `max(Position, 0) + WorstWorkingShortQuantity`, per leg as
+  the position room is (`RiskRoom.Reduce` in `RiskLayer.GetAbsAllowedOrderQuantity`). It is a risk switch, owned by the risk
+  layers, and separate from anything an algo decides for itself.
+  - Each risk layer checks the position it holds: a client's is its strategy's own, so either switch makes it reduce that;
+    the server's is the firm's, so only the master makes the server refuse what would grow the firm's position. A strategy's
+    own reduce-only is therefore checked by its client only, as its own risk limit is.
+  - `TryTarget` clips an algo's orders to the room, so an algo quotes only the reducing side, down to flat, with no algo code.
+    A refusal is `PositionNotReduced` (48), discarded like `AlgoIsStopped`: it never stops the algo.
+  - Turning a switch to ReduceOnly cancels the algo orders it governs at once, as a Stop does (`Server.CancelAlgoOrders`):
+    a working order could otherwise still grow the position. The algo sends again what the room allows on its next tick.
+  - Manual orders are never checked: they are how an operator gets out. The Positions widget sets it per row or for all rows
+    (⬇, beside ▶ and ⏹). At startup a strategy's switch is Stopped in realtime and the master Live, whatever the file says.
+- A strategy workspace's Stop/Resume turns its strategy's switch, as before. A server workspace's turns the master: its
   control carries strategy 0, and `Server.OnControlAlgoStatus` writes the server row only, never a strategy's (the
-  ServerStrategy has no algo, so strategy 0's own status means nothing). Pause All in a server workspace stops every algo.
+  ServerStrategy has no algo, so strategy 0's own status means nothing). Stop All in a server workspace stops every algo.
 - The master is a kill switch: Live at every start, whatever its file says (`ServerContext.AllocateInstrument`). Its
   changes go on record as a fill's server row does, on the audit channel to `<server>/Positions`.
-- A user's Pause (the control, from either workspace) also cancels at once, on the server, the working algo orders it
+- A user's Stop (the control, from either workspace) also cancels at once, on the server, the working algo orders it
   stops: every strategy's on the instrument for the master, that strategy's for its own switch (`Server.CancelAlgoOrders`,
   2026-10-20). Algo orders only (`ClientId == StrategyId`): a manual order, a GUI's booked to a strategy or the
   ServerStrategy's, is never cancelled. The cancel is numbered as a GUI's cancel of an algo order is
   (`OrderTarget.s_foreignCancelSeqJump`, see "Manual orders"), so the algo's own cancel on its next tick, or a racing
-  amend, finds the order gone and is discarded (`StateIsDone`); a Create still unread is refused `AlgoIsPaused`. A pause after an algo
+  amend, finds the order gone and is discarded (`StateIsDone`); a Create still unread is refused `AlgoIsStopped`. A stop after an algo
   order's reject cancels nothing: the algo cancels its own on its next tick, as before. Without this a quiet or stuck
   algo's orders kept working until its next tick.
-- A refusal for `AlgoIsPaused` alone is discarded (`OrderRejected.IsDiscarded`), so it never auto-pauses the strategy:
+- A refusal for `AlgoIsStopped` alone is discarded (`OrderRejected.IsDiscarded`), so it never auto-stops the strategy:
   turning the master off and on leaves every strategy's own switch as it was.
 - Every context maps `ServerPositionHeaders` (read-only in a client).
 - Cost: one more byte read per algo decision and per algo order check. The server rewrites the row on every fill of the
@@ -1271,6 +1287,66 @@ position to another strategy.
   strategy from a remote desk through a Local and a Remote Mirror; rows, both strategies' own risk copies, the fills each
   strategy received and the audit's fills all as above; a live algo refused in the dialog; an over-sized request refused by
   the server with nothing moved. That run had the since-removed refusal messages and throw; the checks are unchanged.
+
+## Position orders (2026-12-07)
+
+A strategy workspace tells a strategy's algo to trade one of its positions to a given size, with a ladder that creeps in toward
+the market. While the target works it replaces the strategy's own targets; once cancelled, the strategy trades again.
+
+- **Two rows per position, one writer each.** `PositionOrderTarget` (`OrderType` 19, 64 bytes) is written only by the server, on
+  the instrument's CoreGroup thread. `PositionOrderState` (`OrderType` 20, 64 bytes) is written only by the strategy's algo. One
+  row of each per position, at `GetLocalPositionIndex(strategyId, instrumentId)`, in `<server>/PositionOrderTargets` and
+  `<server>/PositionOrderStates` (created right after `OrderTargets`). One row per position means at most one target at a time:
+  a new one replaces the old. The server resets both rows at `AllocatePosition`, so a reused row never hands its last owner's
+  target to a new algo.
+- **They reuse `OrderHeader`.** Its `OrderId` is a template id, as on a position row: the sending GUI's manual client, the
+  strategy and the instrument. The server sets `Seq` to the row's `Seq` + 1 for each target it accepts and stamps both timestamps.
+  The state copies the target's header: its `Seq` is the revision the algo has seen (`IsConfirmedBy`), and its `NicTimestamp` is
+  when the algo wrote it.
+- **Status reuses `OrderStateStatus`.** On the target, `Active` means the algo works it and `Done` means there is none (a cancel
+  is a target with `Done`). On the state, `Active` means the algo is still trading toward the target; `Done` means it stands at
+  the target, or has seen the cancel.
+- **Wire.** The GUI calls `AllocatePositionToManualClient`, then sends the target on the instrument's execution channel
+  (`ManualClient.OnPositionOrderTarget`). A remote desk sends it the same way, through the Mirror to the stand-in.
+  `Server.OnPositionOrderTarget` drops a target that fails `IsValid`, numbers and stamps it, writes the row, and writes it
+  on record on the strategy's channel. The LoggingServer tap puts it in the audit, and the strategy's client ignores it.
+- **`IsValid`.** A cancel is always valid. A working target needs `QuantityPerLevel > 0`, `CreepInterval > 0` and `TicksFrom >= 0`.
+  The widget greys out Send Target on the same check.
+- **The algo.** On every `Target`/`TryTarget` call it reads the target row's sequence. When that has moved, it copies the row
+  with `TryCopy`, which never waits: during a write it keeps its last copy for that pass, so a server that died mid-write cannot
+  hang it.
+  - With an `Active` target, the algo builds the ladder (`PositionOrderTarget.NewTargets`) and sends it through the strategy's
+    path best effort (`TargetCore`, as `TryTarget`): risk clips it and never rejects it. The algo switches still apply: a stopped
+    algo cancels everything.
+  - Its state stays `Active` until the position equals the target, then turns `Done`. From then on the ladder is empty, so
+    every order is cancelled, and the algo holds there until the target is cancelled, even if a fill moves it away.
+  - With a `Done` target, the algo writes its state as `Done` for that revision, and the strategy's own targets run.
+  - The state row is written only when its revision or status changes.
+- **The ladder (`Pegged`).**
+  - Remaining = target − position; its sign is the side.
+  - The reference is our side's best price (a buy pegs to the best bid, a sell to the best ask), or for `Mid` the mid rounded
+    away from crossing. While that side of the book (both sides, for `Mid`) is empty, the algo sends nothing.
+  - The nearest level is `max(0, TicksFrom − elapsed / CreepInterval)` ticks from the reference, where elapsed counts from the
+    target's `NicTimestamp`. So an edit, which the server stamps again, restarts the creep.
+  - `QuantityPerLevel` lots go at each tick further out, and the last level holds the rest. The ladder stops at the list's
+    capacity (64, the algo's order cap), so the lots beyond it wait until levels fill.
+  - Example: the strategy holds −3 and the best bid is tick 1,000. Target +1, 1 per level, 3 ticks from, 60 s creep, `Best`:
+    remaining 4, so it buys 1 at each of 997, 996, 995 and 994. 90 s later 2 lots have filled (position −1, remaining 2) and the
+    creep has moved one tick: 998 and 997. At +1 the state turns `Done` and every order is cancelled.
+- **GUI.** In the order widget's Position tab (strategy workspaces only: the ServerStrategy has no algo), also opened by the
+  Positions widget's "Position Order…".
+  - On opening, the tab shows the working target to amend; with none, it fills the target with the position now, so a stray
+    Send changes nothing.
+  - Exit Position sets the target to 0. Send Target sends it `Active`; Cancel Target sends it `Done`.
+  - The status line reads both rows: no target; sent and waiting for the algo (shown for as long as the strategy is not
+    running); working (position to target); at the target and holding; cancelled.
+- **Cost on the hot path.** With no target, one read of the row's sequence and a compare per `Target` call; no allocation. While
+  a target works: a 64-byte copy when the row changes, the ladder build and a `Clock.Now` per call; still no allocation.
+- **Residuals.**
+  - The creep advances only when the strategy calls `Target`, so a strategy that calls rarely creeps late.
+  - A server or strategy restart allocates the position again (`LoadPositions`, or the client's reconnect, which clears its
+    position set), and the allocation resets both rows. Any working target ends, and the strategy trades on its own again. This
+    matches the restart rule for the algo switch: nothing re-arms itself (a realtime strategy starts Stopped).
 
 ## Spreads must be two-leg +1/-1 calendars
 
@@ -3575,6 +3651,121 @@ off our book.
   `Auction` and `Hidden` at either price take nothing; `GetSign`; the enum is one signed byte with the old numbers.
 - Hot path: the book's test is two integer compares where it was a negate and a compare; no allocation. Not benchmarked.
 
+## Implied trades: ImpliedBuy, ImpliedSell, LegBuy and LegSell (2026-12-07)
+
+A trade takes its lots off the outright book as soon as it arrives ("A trade moves the book"). Lots matched through implied
+liquidity (from the spreads and the other legs) never rested in this outright book, so taking them off removed outright levels
+that were still there. On the grain books this showed live on CME production. CME's trade message does not say whether a
+trade was implied, and one aggressor's fill can be part outright and part implied, even at one price.
+
+- **Split.** One trade entry with implied lots becomes two `Trade`s with the same exchange timestamp: first the outright
+  part (`Buy` or `Sell`, outright lots per price), which takes its lots off as any trade does; then the implied part
+  (`ImpliedBuy` or `ImpliedSell`, implied lots per price), which moves nothing. A fully implied fill sends only the second; a
+  fully outright fill is one `Trade` as before. A price can be in both, with different lots. No layout change: the `Trade`
+  message, the tick files and P62 are as they were. (A per-level implied quantity was the alternative: a new level type in
+  `Trade`, a new tick-file format and a C++ change for the same result.) The user's choice, 2026-12-07.
+- **Values.** `AggressorSide` (`Data/Tick.cs`), all on the wire and in tick files:
+  - `Buy = 1` / `Sell = -1`: the aggressor took displayed orders in this book.
+  - `ImpliedBuy = 4` / `ImpliedSell = 5`: the aggressor's lots in this book that matched through other books; nothing here was taken.
+  - `LegBuy = 6` / `LegSell = 7` (added the same day): an aggressor in another book whose implied match took displayed asks (bids)
+    here. Before them a leg print was `None`, so a book waited for the update to drop those lots.
+  - `Auction = 2`: an uncross, fills on both sides and no aggressor. `None = 0`: unknown.
+  An earlier draft had one `Implied = 4`, which could not keep the side; it was never committed.
+- **The book.** `AggressorSides.TryGetTakenSide` is the one owner of "did this trade take displayed lots, and from which side":
+  the asks for `Buy` and `LegBuy`, the bids for `Sell` and `LegSell`, none for the rest. `MarketByPrice64.OnTrade` (server and
+  every client), the simulator's queues and its traded-prices bookkeeping, and `OwnOrderFilter` all ask it. The server still
+  broadcasts every kind.
+- **The sign.** `GetSign()` is the direction of an aggressor in this book, for order flow: +1 for `Buy` and `ImpliedBuy`, −1 for
+  `Sell` and `ImpliedSell`, 0 for the rest, legs included (their aggressor was in another book, where it is counted once as
+  implied). So the forecasters, which treat records of one exchange time and one sign as one message, merge the outright and
+  implied halves into the message they saw before the split, a leg adds nothing to them (as `None` did), and a ladder algo's
+  sweep run does not flip. Code that moves a book or fills a queue never uses `GetSign`; it uses `TryGetTakenSide`.
+- **The rule, live and in backtests alike** (agreed 2026-12-07 by this session, the CME session and the Databento session). Per
+  instrument, per trade entry: one entry of CME's trade message (template 48) and the orders it lists, never pooled with other
+  entries of the same TransactTime (Databento's T row and the F rows after it):
+  1. The entry lists the orders it filled, in sequence, continued in overflow messages; under an aggressor entry the first is
+     the aggressor's own, which is skipped (Databento: the F row with the T row's order id).
+  2. A listed order on the side opposite the entry's aggressor is that entry's outright lots: `Buy`/`Sell`.
+  3. Every other listed order (under a no-aggressor entry, or on the aggressor's own side) is leg lots on the side it rested:
+     `LegBuy` if it was an ask, `LegSell` if a bid. The own-side case is real: 18 lots on ZL on 2026-11-24.
+  4. An aggressor entry's lots less its outright lots are implied: `ImpliedBuy`/`ImpliedSell`.
+  5. A no-aggressor entry whose orders rested on both sides: `Auction`. One side only is a leg (step 3), the one-sided prints
+     of an opening uncross included. Why per entry: two side-N entries of one TransactTime in different packets (ZLF7-ZLH7,
+     13:09 CT, 13 lots filling bids then 1 filling asks) are two legs, and pooled they looked like an auction.
+  6. One `Trade` per kind, in the order outright, implied, leg, at the entry's exchange timestamp, in the packet of the
+     entry's last listed order (so only an entry whose list overflows moves to a later packet).
+  A listed order's side comes from the order table: live the CME server's, seeded from the market-by-order snapshot, in
+  backtests the converter's. An order the table does not hold keeps its lots (live: its side from the best bid/ask before the
+  event; Databento: the F row's own side) and is counted as a `GhostFill`, one counter per channel live, one per conversion
+  in the converter; after a seeded start a non-zero count is a table bug. A no-aggressor entry's lots that no listed order
+  covers stay a `None` print and are counted (`UnlistedTradeLots`, 0 on ZL that day). On ZL on 2026-11-24 (Databento, per entry): 183,791
+  aggressor lots = 151,617 outright + 32,174 implied (17.5%); 64,272 leg lots under one-sided side-N entries plus 18
+  same-side; 23 auctions of 661 lots. Pooling by TransactTime gave 27 lots the wrong kind. The converter's staging run of that
+  day (cataloged instruments only, so no butterflies, user-defined or ZL-MZL spreads) matched an independent scan of the raw
+  file lot for lot: outright 151,121, implied 32,111, legs 62,240, auction 22 entries / 660 lots, 0 GhostFills, 0 prints in the
+  wrong array. ILink's earlier structural rule
+  (98.6% agreement) is replaced by this one.
+- **Tick files.** A print stays `MarketByOrderAction.Trade`; its side byte holds the `AggressorSide` (`Order.AggressorSide`,
+  `Order.NewTrade`). Files written before this hold only `Buy` (bid array), `Sell` (ask array) and `None`. YM, RTY, NQ, NKD
+  and EMD on 2025-11-25 were counted, and every changed path (book, simulator, own-order filter) treats those three as before.
+  A seller's print (`AggressorSides.IsSeller`: `Sell`, `ImpliedSell`, `LegSell`) rides the ask array, every other print the bid
+  array. The Databento converter applies the rule from Databento's T and F rows (each F row follows the T row whose orders it
+  lists); no fill rows go into the file, and the add, reduce and cancel rows do not change. All history is re-converted with
+  the contract-month migration.
+- **The simulator.** Pass 1 of a market-by-order message handles one kind at a time, in live's order (`Buy`, `ImpliedBuy`,
+  `LegBuy`, then the same for sells), each published as its own `Trade`. `OnPrint` is the one step for a print at one price,
+  shared with replayed `Trade` files: a trade that took lots goes through the queues (`OnTrade`), an implied one only joins the
+  published trade. So our simulated orders fill on outright and leg lots, never on implied ones, and a leg's queue moves the
+  moment its trade arrives. `None`, `Auction` and `Hidden` prints are not published, as before. A leg print is a historical
+  trade on its side, so it also decays that side's Mask; a masked recorded order at our price can then cross our resting
+  order. Checked on the converter's staging ZLZ6 file for 2026-11-24 with the Testing strategy:
+  - the simulator saw every print in the file, per kind, lot for lot;
+  - of 167 maker fills, 54 came from an outright print, 61 from a leg print only, 45 from a logged cross (2 of them beside an
+    implied print, which filled nothing), and 7 from both;
+  - none came from an implied print.
+- **Own orders.** `OwnOrderFilter` shares our resting orders' recorded fills with the prints that took lots from their side
+  (`Buy`/`Sell` and now `LegBuy`/`LegSell`), and finds our aggressive orders' prints by `GetSign` (outright and implied).
+- **Open.**
+  - Overflow: CME sends a long order list on in later template-48 messages, in later packets, with the same TransactTime (2 of
+    1,991 trade messages on grains, 11 of 71,930 on channel 318, none on ES, 6 to 30 µs later). The CME session proposes
+    sending each entry once its own orders are in, so only an overflowing sweep's tail waits; the converter stamps each entry
+    with the packet its orders completed in (Databento: 254 F rows in 91 ZL trades, 2.2 to 17.1 µs later, always at the price
+    of the last T row, never another row of that instrument between). Rule step 6 assumes the wait; the user's decision.
+  - Acceptance test: one full recorded day of MDP3 (channels 340, 318, 310) run through the CME server's code offline, against
+    the Databento conversion of the same day; every Trade's side and levels identical per instrument and exchange time. Needs
+    the user's OK to record.
+  - Our own live aggressive order filled through implied takes leg lots in other books; the filter works per instrument, so
+    those leg prints still fill the simulated queues there.
+  - Not about implied: ZL matches by CME's Configurable algorithm (K), not first-in-first-out; the simulator's queues are
+    first-in-first-out. Measured and parked as its own design.
+
+## Refused ticks: the book counts them (2026-12-07)
+
+A `MarketByPrice64` applies an update only if it is not older than the last one it applied (`ExchangeTimestamp`; an equal
+time is applied). An older one is refused. That rule stays: it stops a stale message overwriting newer data. What changes is
+that a refusal is no longer silent.
+
+- **The count.** `MarketByPrice64.RefusedTickCount` (an `int` after `NicTimestamp`) counts every refused tick. `TrySet` and
+  `TrySetAsDeltas` share one helper, `TryStamp`, that either stamps the three times or refuses and counts; `OnTrade` goes
+  through `TrySetAsDeltas`. The book's own writer is the only writer (the server's CoreGroup thread for the shared row, under
+  its lock). The count survives `Clear` (a snapshot) and starts at 0 when the instrument is allocated
+  (`Context` writes a new `MarketByPrice64`).
+- **Why it matters.** A refused removal leaves a level the exchange no longer has: bid 6000.25 × 5 stays, the asks come down
+  to 6000.25, and the book is crossed with nothing to say why. Before the count, nothing recorded the refusal.
+- **What a non-zero count means.** A bug in the builder that fed that instrument. CME never sends an instrument's updates out
+  of time order: packets are applied by sequence number, and A/B duplicates and replays are dropped by sequence, not by time.
+  Every refusal seen on CME production came from our own builder stamping a book ahead of time: snapshot recovery stamped it
+  with the snapshot packet's send time, and a trade published partway through a packet carried a later stamp than the book
+  message after it. The CME server now keeps a per-instrument monotonic stamp; replays show 0 refusals on 318 and the
+  grains, and its 15 crossed-book resyncs on 318 are gone. The count guards every source alike (Databento backtests, future
+  feeds).
+- **Who reads it.** It sits in the book row in `<server>/MarketsByPrice`, so the CME server's health output, a GUI or `od` on
+  the box reads it there. A strategy's own book counts its own refusals the same way.
+- **Layout.** `MarketByPrice64` grows 4 bytes, so the shared array's row does too: the C# and C++ servers and every client
+  deploy together (C++ P69; bundled with the next CME production restart, which already breaks the layout).
+- **Order change in `TrySetAsDeltas`.** The snapshot check now comes before the time check. A snapshot passed there is a
+  misuse either way, so nothing that worked behaves differently.
+
 ## The future header carries the contract's own month (2026-12-05)
 
 (Superseded the same day by "Instruments: definitions, periods, names and venues": the three byte fields became the
@@ -3721,6 +3912,14 @@ MarketByPriceFromOrders.cs`).
   of the order's whole remaining quantity; a Change to a smaller quantity at the same price is a reduce by the difference;
   a Change of price, or to a larger quantity, is a cancel at the old price and an add at the new (the order loses its
   place, as at CME).
+- **Prices at the ends of the int range (2026-12-07).** The array's offset (`ticks − _baseTicks`) and the book window's far
+  edge (`best ± 63`) are worked out in 64-bit, and the array's first ticks are clamped so the whole array stays inside the
+  int range. In 32-bit they wrapped: a bid at `int.MinValue + 10` beside an ask at `int.MaxValue − 10` landed in the wrong
+  slot, and the walk in `Fill` or `Refill` went round for ever, hanging `EndSnapshot`. No real contract trades near ±2.1
+  billion ticks, so only a garbage price reaches it; the fix keeps the live feed thread from freezing on one. Found by the
+  C++ session (its §29); in scratch the case that hung gives the right bests, before and after both are cancelled, and
+  ordinary prices give the same book as before. The converter's `TickHistoryParser.Ticks` throws on a price outside the int
+  range instead of wrapping it (Databento session, 2026-12-07; live with its new binaries at the contract-month migration).
 - **Speed**, measured on whole recorded days, best of 7 passes: 15 to 25 ns an order event including the book write; the old
   aggregation plus its changed-levels path, which did less, 19 to 21 ns.
 - **Verified:**
@@ -3795,7 +3994,8 @@ one contract whatever cycle the date belongs to (LME's third-Wednesday monthly i
 Tick files carry the same names. `TickHistory.FromFilePath` reads a file name from the right, so a dot inside a symbol (a
 strike `C110.5`, a share class) no longer breaks it.
 
-**Flat by.** `Future.FlatByTimestamp` is the earlier of the first position day's open and the last trade: the last moment a
+**Flat by.** `FutureDefinition.FlatByTimestamp` (with `Future.FlatByTimestamp` forwarding to it since 2026-12-07; see
+"Calendar") is the earlier of the first position day's open and the last trade: the last moment a
 holder who never takes delivery may hold the contract. First notice, first and last delivery and final settlement stay in
 the catalog only; history before CME's Reference Data API has none of them, so they stay unknown unless a rule derives them.
 
@@ -3915,6 +4115,119 @@ them, the first time a position is got, beside its markouts.
   00:04. The position series (2026-12-05), 4 more checks in run 1, all passed: ES Mar's position 1, 0, −1 and ES Jun's 2;
   the ES root's 1, 0, then 1 with ES Jun at 2 and ES Mar at −1 open together; a position that never left flat (NQ) wrote
   no point; no book position series. In run 2 ES Jun reads 0 again and the ES root 0, ES Mar's −1 having left with it.
+
+## Calendar (2026-12-07)
+
+The calendar is a warning, not a news feed: it tells a strategy that a release, a holiday, a company or index event or one of
+its contracts' dates is near, so it can pause or reduce. It holds no forecast, previous or actual figures.
+
+**Rows.** `CalendarEvent` (80 bytes: `Timestamp`, `CalendarEventType`, `Name`) heads one struct per type, as
+`InstrumentHeader` heads the instrument types:
+
+| Type | Its own fields |
+|---|---|
+| `EconomicEvent` (100 B) | `EconomicEventType` (Release, Speech, Testimony, Decision, Meeting, Auction), `ImpactType` (Low, Medium, High), `Currency`, `Institution` |
+| `HolidayEvent` (104 B) | `HolidayType` (Closed, EarlyClose, LateOpen), `Exchange`, `EndTimestamp` |
+| `CorporateEvent` (104 B) | `CorporateEventType` (Earnings, ExDividend, Split, Guidance, InvestorDay, ProductEvent), `TimeOfDay`, `Root`, `Exchange` |
+| `IndexEvent` (112 B) | `IndexEventType` (Rebalance, Reconstitution, Addition, Deletion), `IndexName`, `Root` |
+| `ContractEvent` (112 B) | `ContractEventType` (FirstPosition, LastTrade, FlatBy, FrontMonthRoll, TickSizeChange), `Exchange`, `Root`, `Contract` |
+
+`CalendarEvent128` is the 128-byte row that holds any of them. Its typed views (`AsEconomic()` … `AsContract()`) work as
+`InstrumentHeader256`'s do, and a view of the wrong type throws.
+
+**Files.** Each server has its own: `<server>/CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent`
+(`Context.GetCalendarEventsFilePath`).
+- There is one folder per type and one file per UTC day of the event. Records are appended, one JSON line each.
+- A record is appended only when it is new or has changed. On reading, the last line for an event's identity wins.
+- The identity is the type, `Timestamp`, `Name` and the subject:
+  - Economic: `Currency`;
+  - Holiday: `Exchange`;
+  - Corporate: `Root` and `Exchange`;
+  - Index: `IndexName` and `Root`;
+  - Contract: `Exchange`, `Root` and `Contract`.
+- A line may leave out `CalendarEventType`, because the folder names it. A hand-written holiday or earnings line needs only
+  its own fields.
+- Holidays, corporate events and index events have no fetcher. Their files are written by hand.
+
+**The window.** The shared array `<server>/CalendarEvents` sits after `InstrumentHeaderIdByInstrumentId`.
+- It holds 1,024 rows of 128 bytes: every filed event from yesterday's UTC midnight up to 15 midnights ahead, in time
+  order. Unused rows are None.
+- What does not fit is dropped from the end and counted in the log.
+- It is C#-only. The Mirror copies it like any other array, so the Mirror's layout hash changed: the desk, the box and the
+  phone deploy together.
+
+**Writers.** There is one per mode.
+- **Live:** the LoggingServer's calendar thread. It runs at startup and every whole hour, which includes each UTC midnight.
+  Each pass does three things:
+  1. It fetches the Forex Factory weekly export (`ForexFactoryCalendar.ThisWeekUrl`).
+  2. It adds the allocated futures' FirstPosition, LastTrade and FlatBy dates, taken from their headers.
+  3. It appends what is new, then rewrites the window from the files.
+
+  A failed fetch is logged and retried the next hour; the window is still rewritten from the files. The thread opens the
+  window for writing with `ServerContext.NewCalendarEventsWriter()`, on its read-only context.
+- **Backtest:** the ServerSimulator, when the clock starts (warm-up).
+  1. It files the allocated futures' dates, including two from the catalog's schedule: FrontMonthRoll (an `IsFrontMonth`
+     entry turning true) and TickSizeChange (a `TickSize` or `TickBands` entry).
+  2. It reads, once, every filed day the run's windows can show.
+  3. It writes the window at the start and again at each simulated midnight. This is a copy only and does not allocate.
+
+  A backtest server reads its own folder. To replay live's economic calendar, copy the live server's `CalendarEvents`
+  folder into it.
+
+**Reading.** `CalendarEvents.TryGetNext<TFilter>(from, ref filter, out row)` takes a struct filter (`ICalendarEventFilter`).
+It returns a copy of the first row at or after `from` that the filter matches, and does not allocate. A row that is being
+written is skipped for that pass; the read never waits for it.
+
+**The Forex Factory mapping.**
+- The title becomes `Name`, cut to 64 characters.
+- The country becomes `Currency`. `CNY` (18) and `All` (255) were added for China's releases and for the events that move
+  every currency. An unknown code throws, and the next hour retries.
+- The impact maps High and Medium to themselves and anything else to Low.
+- The feed's Holiday rows are skipped: exchange holidays are their own type.
+- `EconomicEventType` is taken from the title's words:
+  - Speaks: Speech;
+  - Testifies or Testimony: Testimony;
+  - Auction: Auction;
+  - the rate words: Decision;
+  - Statement, Minutes, Press Conference and the like: Meeting;
+  - anything else: Release.
+- `Institution` is the currency's central bank, except for a Release or an Auction.
+- The time is converted to UTC from the feed's offset.
+
+**Widget.** `CalendarWidget` shows the window.
+- Columns: time (UTC), countdown, type, sub-type, impact, name, subject.
+- Filters: toggles by type and by impact, plus the column regex filters.
+- Past rows are grey and the next event is yellow.
+- "Now" is `Clock.Now` live, and the latest market-data timestamp in a backtest.
+- It is on the phone as well.
+
+**Flat by moved.** The decision now lives on `FutureDefinition.FlatByTimestamp`, so a contract event can be built from the
+definition alone. `Future.FlatByTimestamp` forwards to it, and the behaviour is unchanged.
+
+**Residuals.**
+- A rescheduled feed event keeps its old line. Its new time is a new identity, so both rows show until the old one is past.
+- Live files no FrontMonthRoll or TickSizeChange, because the LoggingServer does not read the catalog.
+- A `ContractEvent` names its contract (`Exchange`, `Root`, `Contract`), not an `InstrumentId`, because a filed record
+  outlives a run's ids. A FrontMonthRoll is filed on the contract that becomes the front month.
+- The feed is fetched at most once an hour within a process, but a restart fetches again at once. Only the feed's current
+  week is fetched.
+- DST changes are not filed.
+
+**Verified** in a scratch harness: a Simulation server with two synthetic CL futures, run over 2026-12-07 to 2026-12-10,
+with the feed served from a cached copy.
+- Live pass:
+  - The first pass filed 107 lines and the second filed 0.
+  - A refused feed was logged, and the window was still written: 108 rows.
+  - The hand-written holiday's second line won: its `EndTimestamp` was 22:00, not the first line's 23:00.
+  - The hand-typed corporate line without a type was read as Corporate.
+- Backtest:
+  - At the clock's start it added FrontMonthRoll (12-10) and TickSizeChange (12-15).
+  - At the 12-09 midnight the window was 88 rows, from 12-08 00:01 onwards.
+- `TryGetNext` from 12-09 returned:
+  - High USD: the Federal Funds Rate at 19:00;
+  - CL: CL 2027-02 FrontMonthRoll;
+  - XCME holiday: the test early close;
+  - High JPY: none.
 
 ## Open items
 

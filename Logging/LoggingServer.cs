@@ -435,6 +435,66 @@ public class LoggingServer : IDisposable
     public void Start()
     {
         _serverSocket.Listen();
+        // Why only live: in a backtest the simulator writes the calendar, on its own clock (see Spec.md "Calendar")
+        if (Clock.Mode == ClockMode.Realtime)
+            LowLatency.StartBackgroundThread("LoggingServer.Calendar", CalendarLoop);
+    }
+
+    // The calendar, live: at startup and every whole hour, which includes each UTC midnight, files this week's economic feed and the
+    // allocated futures' dates, then rewrites the window from the files (see Spec.md "Calendar"). Its own thread, until the process exits.
+    private void CalendarLoop()
+    {
+        // Step 1: the server's context, once the server is up (its constructor waits for the header), and the window to write
+        ServerContext serverContext = new ServerContext(Path.GetDirectoryName(Name.Path)!, Access.Read);
+        CalendarEvents calendarEventsWriter = serverContext.NewCalendarEventsWriter();
+        while (!_disposed)
+        {
+            // Step 2: this hour's calendar. Why the catch: one failed hour must not end the calendar; the next hour retries
+            try
+            {
+                WriteCalendar(serverContext, calendarEventsWriter);
+            }
+            catch (Exception exception)
+            {
+                OnException(exception);
+            }
+
+            // Step 3: sleep to the next whole hour
+            Timestamp now = Clock.Now;
+            Timestamp nextHour = new Timestamp((now.NanosSinceEpoch / Duration.NanosecondsPerHour + 1) * Duration.NanosecondsPerHour);
+            Thread.Sleep((nextHour - now).ToTimeSpanLossy());
+        }
+    }
+
+    // One pass: the feed and the allocated futures' dates filed, then the window from the files.
+    private void WriteCalendar(ServerContext serverContext, CalendarEvents calendarEventsWriter)
+    {
+        // Step 1: this week's economic feed. Why the catch: a feed that is down or refusing must not stop the window being rewritten from the files
+        List<CalendarEvent128> _calendarEvent128s = new();
+        try
+        {
+            _calendarEvent128s.AddRange(ForexFactoryCalendar.FetchThisWeek());
+        }
+        catch (Exception exception)
+        {
+            Log($"LoggingServer.WriteCalendar: the economic feed failed, retried next hour: {exception.Message}");
+        }
+
+        // Step 2: the allocated futures' dates, from their headers (the catalog's schedule is only the simulator's), then everything new filed
+        foreach (int instrumentId in serverContext.InstrumentIds)
+        {
+            int instrumentHeaderId = serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
+            bool isFuture = serverContext.GetInstrumentHeader(instrumentHeaderId).TryCopy(out InstrumentHeader256 header256) && header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Future;
+            if (isFuture)
+                ContractEvent.AddContractEvents(in header256.AsFuture(), schedule: null, _calendarEvent128s);
+        }
+        int appendedCount = CalendarEventFiles.AppendCalendarEvents(serverContext.DirectoryPath, _calendarEvent128s);
+
+        // Step 3: the window from the files
+        Timestamp now = Clock.Now;
+        List<CalendarEvent128> filedCalendarEvent128s = CalendarEventFiles.ReadCalendarEvents(serverContext.DirectoryPath, CalendarEvents.GetWindowStart(now), CalendarEvents.GetWindowEnd(now));
+        int overflowCount = calendarEventsWriter.WriteWindow(CollectionsMarshal.AsSpan(filedCalendarEvent128s), now);
+        Log($"LoggingServer.WriteCalendar: {appendedCount} lines filed, {filedCalendarEvent128s.Count - overflowCount} events in the window, {overflowCount} did not fit");
     }
 
     private void OnDirectSubscribed(in SocketHeader socketHeader)
@@ -1080,6 +1140,7 @@ public class AuditWriter : ObjectWriter
             case (byte)OrderType.OrderTarget: WriteWithSymbol<OrderTarget>(src); break;
             case (byte)OrderType.Fill: WriteWithSymbol<Fill>(src, GetSymbolWriter<Fill>(_fillWriters, Context.GetFillsFilePath, GetSymbol(src))); break;
             case (byte)OrderType.Position: WriteWithSymbol<PositionHeader>(src, GetSymbolWriter<PositionHeader>(_positionWriters, Context.GetPositionFilePath, GetSymbol(src)), _serverNameJson); break;
+            case (byte)OrderType.PositionOrderTarget: WriteWithSymbol<PositionOrderTarget>(src); break;
             default: base.Write(src); break;
         }
     }

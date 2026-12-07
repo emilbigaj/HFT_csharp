@@ -156,6 +156,10 @@ public struct FutureDefinition()
     private byte _reserved5;
     private byte _reserved6;                     // @31
 
+    // The last moment a market maker who never takes delivery may hold it: the first position day's open for a physical contract
+    // (a long can be assigned delivery from then), else its last trade (see Spec.md "Flat by")
+    public readonly Timestamp FlatByTimestamp => FirstPositionTimestamp == Timestamp.MinValue || LastTradeTimestamp < FirstPositionTimestamp ? LastTradeTimestamp : FirstPositionTimestamp;
+
     public readonly FutureSymbology NewSymbology(in InstrumentDefinition definition) => new FutureSymbology(definition.Exchange.ToString(), definition.Root.ToString(), Contract);
 }
 
@@ -671,10 +675,7 @@ public sealed class Future : Instrument
     public ContractPeriod Contract => FutureHeader.Future.Contract;
     public Timestamp LastTradeTimestamp => FutureHeader.Future.LastTradeTimestamp;
     public Timestamp FirstPositionTimestamp => FutureHeader.Future.FirstPositionTimestamp;
-
-    // The last moment a market maker who never takes delivery may hold it: the first position day's open for a physical contract
-    // (a long can be assigned delivery from then), else its last trade (see Spec.md "Flat by")
-    public Timestamp FlatByTimestamp => FirstPositionTimestamp == Timestamp.MinValue || LastTradeTimestamp < FirstPositionTimestamp ? LastTradeTimestamp : FirstPositionTimestamp;
+    public Timestamp FlatByTimestamp => FutureHeader.Future.FlatByTimestamp;
 
     public Future(SharedArrayEntry<FutureHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
         : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
