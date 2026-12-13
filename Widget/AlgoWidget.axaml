@@ -1,0 +1,46 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Widget"
+             x:Class="Widget.AlgoWidget"
+             x:DataType="local:WidgetAlgo">
+
+	<UserControl.Styles>
+		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
+	</UserControl.Styles>
+
+	<DataGrid x:Name="AlgosGrid"
+			  Background="Transparent"
+			  AutoGenerateColumns="False"
+			  IsReadOnly="True"
+			  GridLinesVisibility="All"
+			  BorderThickness="1"
+			  BorderBrush="Gray"
+			  RowBackground="White"
+			  HeadersVisibility="Column"
+			  CanUserSortColumns="True"
+			  CanUserResizeColumns="True"
+			  CanUserReorderColumns="True"
+			  MinColumnWidth="80"
+			  RowHeight="24">
+
+		<DataGrid.Styles>
+			<Style Selector="DataGridRow:nth-child(2n)">
+				<Setter Property="Background" Value="#F0F0F0" />
+			</Style>
+		</DataGrid.Styles>
+
+		<DataGrid.ContextMenu>
+			<ContextMenu Opened="OnContextMenuOpened" />
+		</DataGrid.ContextMenu>
+
+		<DataGrid.Columns>
+			<DataGridTextColumn Header="ShortSymbol"     Binding="{Binding ShortSymbol}" SortMemberPath="ShortSymbol"           Width="Auto"/>
+			<DataGridTextColumn Header="Symbol"          Binding="{Binding Symbol}" SortMemberPath="Symbol"                Width="Auto" IsVisible="False"/>
+			<DataGridTextColumn Header="InstrumentId"    Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId"          Width="Auto" IsVisible="False"/>
+			<DataGridTextColumn Header="AlgoStatus"      Binding="{Binding AlgoStatus}" SortMemberPath="AlgoStatus"            Width="Auto"/>
+			<DataGridTextColumn Header="Behaviours"      Binding="{Binding Behaviours}" SortMemberPath="Behaviours"            Width="Auto"/>
+			<DataGridTextColumn Header="Timestamp"       Binding="{Binding Timestamp}" SortMemberPath="Timestamp"             Width="Auto"/>
+			<DataGridTextColumn Header="PositionOrder"   Binding="{Binding PositionOrderStatusText}" SortMemberPath="PositionOrderStatusText" Width="Auto"/>
+		</DataGrid.Columns>
+	</DataGrid>
+</UserControl>

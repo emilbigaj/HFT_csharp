@@ -79,33 +79,14 @@ public enum TickType : byte
     MarketByPriceUpdate = 4,
     MarketByPricePartialUpdate = 5,
     MarketByPriceDelta = 6,
-    Settlement = 7,
+    // 7 was Settlement, now GenericTickType.Settlement: never reuse
     MarketByOrder = 8,
     MarketByOrderSnapshot = 9,
     MarketByOrderUpdate = 10,
     MarketByOrderPartialUpdate = 11,
     MarketByOrderDelta = 12,
-    TradingStatus = 20,
+    GenericTick = 20,                        // a 64-byte Tick whose TickHeader.GenericTickType says what it holds; 20 was TradingStatus, whose records read as GenericTickType 0 (see Spec.md "Generic ticks")
 }
-
-public static class TickTypeExtensions
-{
-    // A record stored as one 64-byte Tick (header plus fixed fields), not a variable-length message: Settlement, TradingStatus.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsTick(this TickType tickType) => tickType == TickType.Settlement || tickType == TickType.TradingStatus;
-}
-
-
-[RegisterJson]
-public enum TradingStatus : byte
-{
-    Unknown = 0,   // uninitialized, CME UnknownorInvalid(20) / NoValue(255)
-    Open,          // ReadyToTrade(17)
-    Closed,        // Close(4), NotAvailableForTrading(18), PostClose(26)
-    Auction,       // PreOpen(21), NewPriceIndication(15), PreCross(24), Cross(25)
-    Halted,        // TradingHalt(2)
-};
-
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
@@ -136,13 +117,17 @@ public struct TickHeader(TickType tickType, int instrumentId, Timestamp exchange
 {
     public TickType TickType = tickType;
     public Venue Venue = venue;   // @1: where it happened; Own (0) for every CME tick and every file written before venues
-    // Why: plain bytes, not a fixed buffer: a fixed buffer puts a stack-cookie check in every frame holding the struct
-    private byte _reserved1;
+    public GenericTickType GenericTickType;   // @2: what a GenericTick holds; 0 on every other TickType
+    // Why: a plain byte, not a fixed buffer: a fixed buffer puts a stack-cookie check in every frame holding the struct
     private byte _reserved2;
     public int InstrumentId = instrumentId;
     public Timestamp ExchangeTimestamp = exchangeTimestamp; // message was received by the Market Segment Gateway and had FIFO order handling applied
     public Timestamp SendingTimestamp = sendingTimestamp; // timestamp from the exchange - when did the exchange put the packet on the wire
     public Timestamp NicTimestamp = nicTimestamp; // when did the packet arrive at the useres network card
+
+    /// The header of a generic tick of this type.
+    public static TickHeader NewGenericTick(GenericTickType genericTickType, int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, Venue venue = Venue.Own) =>
+        new(TickType.GenericTick, instrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp, venue) { GenericTickType = genericTickType };
 
     public override string ToString() => Json.Serialize(this);
 }
@@ -177,80 +162,6 @@ public struct Quote
     public double BidPrice => Bid.Ticks * TickSize;
     public double AskPrice => Ask.Ticks * TickSize;
 }
-
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
-[RegisterJson]
-public struct Tick
-{
-    public TickHeader TickHeader;
-
-    public int SizeOf()
-    {
-        return TickHeader.TickType switch
-        {
-            TickType.Settlement => Unsafe.SizeOf<Settlement>(),
-            TickType.TradingStatus => Unsafe.SizeOf<TradingStatusUpdate>(),
-            _ => throw new NotSupportedException($"Unsupported tick type: {TickHeader.TickType}")
-        };
-    }
-
-    public ref Settlement AsSettlement()
-    {
-        ref Settlement settlement = ref Unsafe.As<Tick, Settlement>(ref Unsafe.AsRef(in this));
-        if (settlement.TickHeader.TickType != TickType.Settlement)
-            throw new NotSupportedException();
-        return ref settlement;
-    }
-
-    public ref TradingStatusUpdate AsTradingStatusUpdate()
-    {
-        ref TradingStatusUpdate tradingStatusUpdate = ref Unsafe.As<Tick, TradingStatusUpdate>(ref Unsafe.AsRef(in this));
-        if (tradingStatusUpdate.TickHeader.TickType != TickType.TradingStatus)
-            throw new NotSupportedException();
-        return ref tradingStatusUpdate;
-    }
-    public override string ToString()
-    {
-        return Json.Serialize(this);
-    }
-}
-
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
-[RegisterJson]
-public struct Settlement
-{
-    public TickHeader TickHeader;
-    public double Price;
-    public Settlement(int instrumentId, Timestamp timestamp, double price)
-    {
-        TickHeader = new(TickType.Settlement, instrumentId, timestamp, timestamp, timestamp);
-        Price = price;
-    }
-    public override string ToString()
-    {
-        return Json.Serialize(this);
-    }
-
-}
-
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
-[RegisterJson]
-public struct TradingStatusUpdate
-{
-    public TickHeader TickHeader;
-    public TradingStatus TradingStatus;
-    public TradingStatusUpdate(int instrumentId, Timestamp timestamp, TradingStatus tradingStatus)
-    {
-        TickHeader = new(TickType.TradingStatus, instrumentId, timestamp, timestamp, timestamp);
-        TradingStatus = tradingStatus;
-    }
-    public override string ToString()
-    {
-        return Json.Serialize(this);
-    }
-
-}
-
 
 /// One matching event in one packet: every price one aggressor traded at, with the lots there, one level per price. So a Trade has
 /// one aggressor (AggressorSide), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two

@@ -43,6 +43,8 @@
 			<DataGridTextColumn Header="Impact" Binding="{Binding Impact}" SortMemberPath="Impact" Width="Auto"/>
 			<DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="*"/>
 			<DataGridTextColumn Header="Subject" Binding="{Binding Subject}" SortMemberPath="Subject" Width="Auto"/>
+			<DataGridTextColumn Header="Details" Binding="{Binding Details}" SortMemberPath="Details" Width="Auto"/>
+			<DataGridTextColumn Header="Updated (UTC)" Binding="{Binding Updated}" SortMemberPath="Updated" Width="Auto"/>
 		</DataGrid.Columns>
 	</DataGrid>
 </UserControl>

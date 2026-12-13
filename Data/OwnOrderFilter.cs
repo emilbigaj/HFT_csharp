@@ -113,7 +113,7 @@ public sealed class OwnOrderFilter
         for (int bytesNeeded = tickHistoryReader.MoveNext(headerBuffer, out TickType tickType); bytesNeeded > 0; bytesNeeded = tickHistoryReader.MoveNext(headerBuffer, out tickType))
         {
             Span<byte> message = messageBuffer.AsSpan(0, bytesNeeded);
-            if (tickType.IsTick())
+            if (tickType == TickType.GenericTick)
             {
                 headerBuffer.AsSpan(0, Unsafe.SizeOf<Tick>()).CopyTo(message);
                 tickHistoryReader.ReadTick(message);

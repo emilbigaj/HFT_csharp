@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Calendar;
 using Execution;
 using Mirror;
 using Provider;
@@ -39,6 +40,8 @@ static void RunLocal(FileSystemPath serverName, TcpLinkConnector tcpLinkConnecto
 {
     // Step 1: attach to the running server, read-only
     ContextManager.Initialize(serverName);
+    // Why here: the calendar's rings are arrays the Mirror copies, opened after the server's on both ends so the layouts match (see Spec.md "Calendar")
+    new CalendarRings(ContextManager.ServerContext, Access.Read);
     // Why exit with the server: a dead server's stand-ins are read by no one, and its restart cannot post its header while this process maps it
     int serverProcessId = ContextManager.ServerContext.ServerHeader.GetReadonlyRef().ServerProcessId;
     // Why check before the AlertManager: it waits forever for the dead server's Logging, which exits with that server

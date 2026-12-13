@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -23,6 +24,7 @@ public enum OrderType : byte
     MessageEfficiency = 18,   // a MessageEfficiency row the server posts on its audit channel at a session's close and at shutdown
     PositionOrderTarget = 19, // a client's PositionOrderTarget, and the server's row of it
     PositionOrderState = 20,  // an algo's PositionOrderState row
+    AlgoState = 21,           // an algo's AlgoState row
 }
 
 [RegisterJson]
@@ -36,6 +38,50 @@ public enum ReferencePriceType : byte   // explicit values: in the row; what a P
 {
     Best = 0,   // the best price on the side the order trades
     Mid = 1,    // the mid, rounded away from crossing
+}
+
+[RegisterJson]
+public enum AlgoBehaviour : byte   // explicit values: indexes in the AlgoState row, at most 16; the strategy's label for the trader, which an algo may act on (Algo.IsBehaviourActive)
+{
+    Pull = 0,           // rests nothing, either side
+    PullBids = 1,       // rests no bids
+    PullAsks = 2,       // rests no offers
+    PullExits = 3,      // rests nothing that reduces the position
+    Widen = 4,          // quotes wider, both sides
+    WidenBids = 5,      // bids wider
+    WidenAsks = 6,      // offers wider
+    WidenEntries = 7,   // quotes wider on what adds to the position
+    WidenExits = 8,     // quotes wider on what reduces the position
+    ReduceOnly = 9,     // trades only toward flat
+    HedgeOnly = 10,     // trades only toward a flat net with its hedge
+    Wait = 11,          // does nothing for a while; what that means is the trader's
+    Creep = 12,         // steps toward its price a tick at a time
+}
+
+[RegisterJson]
+public enum AlgoBehaviourReason : byte   // explicit values: bit positions in the AlgoState row, at most 64; renumbered into groups 2026-12-13
+{
+    // The strategy itself
+    Initializing = 0,      // the strategy's statistics are not yet initialized
+    // The market
+    InvalidQuote = 1,      // the book has no two-sided quote
+    LiquidityGone = 2,     // the book is too thin to trade
+    VolatilitySpike = 3,
+    BidAskForecast = 4,
+    DailyPriceBands = 5,   // near the exchange's daily price limit
+    // The calendar
+    SessionOpen = 6,       // around the session's open
+    SessionClose = 7,      // was EndOfSession
+    WeekClose = 8,         // was EndOfWeek
+    Holiday = 9,
+    FlatBy = 10,           // a contract the strategy trades or prices from is near its flat-by (see Spec.md "Flat by")
+    // Scheduled events
+    EconomicEvent = 11,
+    ReportEvent = 12,
+    EarningsEvent = 13,
+    WeatherEvent = 14,
+    // Risk
+    DailyStopLoss = 15,    // the strategy's loss today has reached its daily stop
 }
 
 [RegisterJson]
@@ -623,15 +669,15 @@ public record struct Target(int Ticks, int WorkingQuantity, TimeInForce TimeInFo
 [method: MethodImpl(MethodImplOptions.AggressiveInlining)]   // Why: the compiler zeroes every field, so the JIT judges the constructor too big to inline
 public struct PositionOrderTarget()
 {
-    public Header<OrderType> Header = new(OrderType.PositionOrderTarget);   // @0
-    public OrderHeader OrderHeader;                       // @1: a template OrderId (sender, strategy, instrument); Seq +1 per accepted change and both timestamps = accepted at, by the server
-    public PositionOrderType PositionOrderType;           // @29
-    public ReferencePriceType ReferencePriceType;         // @30
-    public OrderStateStatus PositionOrderTargetStatus;    // @31: Active: the algo works it; Done: none, the strategy trades (a cancel writes Done)
-    public int TargetPositionQuantity;                    // @32: signed
-    public int QuantityPerLevel;                          // @36: lots per level, the last level holding the rest
-    public int TicksFrom;                                 // @40: the nearest level's distance from the reference at acceptance
-    public Duration CreepInterval;                        // @44: one tick closer each interval, counted from OrderHeader.NicTimestamp
+    public Header<OrderType> Header = new(OrderType.PositionOrderTarget);   // @0: 4 bytes, the type in the first
+    public OrderHeader OrderHeader;                       // @4: a template OrderId (sender, strategy, instrument); Seq +1 per accepted change and both timestamps = accepted at, by the server
+    public PositionOrderType PositionOrderType;           // @32
+    public ReferencePriceType ReferencePriceType;         // @33
+    public OrderStateStatus PositionOrderTargetStatus;    // @34: Active: the algo works it; Done: none, the strategy trades (a cancel writes Done)
+    public int TargetPositionQuantity;                    // @35: signed
+    public int QuantityPerLevel;                          // @39: lots per level, the last level holding the rest
+    public int TicksFrom;                                 // @43: the nearest level's distance from the reference at acceptance
+    public Duration CreepInterval;                        // @47: one tick closer each interval, counted from OrderHeader.NicTimestamp
 
     /// True when the algo could work it: a cancel always; a working target needs lots per level, a creep interval and a distance of
     /// 0 or more. The server drops any other; the widget greys out its send on the same check.
@@ -712,9 +758,49 @@ public struct PositionOrderTarget()
 [method: MethodImpl(MethodImplOptions.AggressiveInlining)]   // Why: the compiler zeroes every field, so the JIT judges the constructor too big to inline
 public struct PositionOrderState()
 {
-    public Header<OrderType> Header = new(OrderType.PositionOrderState);   // @0
-    public OrderHeader OrderHeader;                      // @1: the target's, Seq the revision the algo saw; NicTimestamp = when the algo wrote it
-    public OrderStateStatus PositionOrderStateStatus;    // @29: Active while away from the target; Done at it, or once a cancel is seen
+    public Header<OrderType> Header = new(OrderType.PositionOrderState);   // @0: 4 bytes, the type in the first
+    public OrderHeader OrderHeader;                      // @4: the target's, Seq the revision the algo saw; NicTimestamp = when the algo wrote it
+    public OrderStateStatus PositionOrderStateStatus;    // @32: Active while away from the target; Done at it, or once a cancel is seen
+
+    public override string ToString() => Json.Serialize(this);
+}
+
+/// What one algo is doing because its strategy's code said so, and why: for each AlgoBehaviour, the reasons holding it on. Several
+/// can hold at once, like a reject's reasons. A label for the AlgoWidget, which an algo may act on (Algo.IsBehaviourActive). Written only by that strategy's
+/// algo, when a reason changes (the server resets it at allocation). Hot path to write, cold to read (see Spec.md "Algo behaviours").
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 192)]   // Why: 144 bytes used, three cache lines; Size pads the tail, not a fixed buffer: that puts a stack-cookie check in every frame holding the struct
+[RegisterJson]
+[method: MethodImpl(MethodImplOptions.AggressiveInlining)]   // Why: the compiler zeroes every field, so the JIT judges the constructor too big to inline
+public struct AlgoState()
+{
+    public Header<OrderType> Header = new(OrderType.AlgoState);   // @0: 4 bytes, the type in the first
+    private byte _reserved0;                                       // @4
+    private byte _reserved1;                                       // @5
+    private byte _reserved2;                                       // @6
+    private byte _reserved3;                                       // @7
+    public Timestamp Timestamp;                                    // @8: when a reason last changed
+    public Array16<Bitset64> ReasonsByBehaviour;                   // @16: indexed by AlgoBehaviour, the AlgoBehaviourReasons holding it on
+
+    /// "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)": each behaviour that is on, with its reasons; empty when
+    /// none is. Cold: the widget's and the JSON's.
+    public readonly string BehavioursString
+    {
+        get
+        {
+            List<string> behaviourStrings = new();
+            for (int behaviourIndex = 0; behaviourIndex < Array16<Bitset64>.Length; behaviourIndex++)
+            {
+                Bitset64 reasons = ReasonsByBehaviour[behaviourIndex];
+                if (reasons.IsEmpty)
+                    continue;
+                List<string> reasonNames = new();
+                foreach (int reasonIndex in reasons)
+                    reasonNames.Add(((AlgoBehaviourReason)reasonIndex).ToString());
+                behaviourStrings.Add($"{(AlgoBehaviour)behaviourIndex}({string.Join(", ", reasonNames)})");
+            }
+            return string.Join(" | ", behaviourStrings);
+        }
+    }
 
     public override string ToString() => Json.Serialize(this);
 }

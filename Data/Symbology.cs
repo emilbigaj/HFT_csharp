@@ -97,6 +97,9 @@ public readonly record struct ContractPeriod(PeriodType PeriodType, short Year, 
         throw new FormatException($"ContractPeriod.FromString: '{text}', must be yyyy-MM, yyyy-MM-dd, yyyy-MMwN or yyyy-QN");
     }
 
+    /// The month a moment falls in, UTC, as a monthly contract period: 2026-12-09 is "2026-12".
+    public static ContractPeriod FromTimestamp(Timestamp timestamp) => new ContractPeriod(PeriodType.Month, (short)timestamp.Year, (byte)timestamp.Month);
+
     // Why the period last: a month and the quarter it starts both begin on the 1st; the shorter sorts first
     public int CompareTo(ContractPeriod other) => (Year, Month, Day, Week, PeriodType).CompareTo((other.Year, other.Month, other.Day, other.Week, other.PeriodType));
 }

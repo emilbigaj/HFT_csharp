@@ -4,7 +4,9 @@ using Execution;
 using Provider;
 using Socket;
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Tools;
 using Workspace;
 
@@ -112,11 +114,11 @@ public class Strategy
 
     public ClockMode Mode => Clock.Mode;
 
-    /// A strategy on the client given: its positions, fills, statistics and workspace are that client's; with none given, the scenario's own.
-    public Strategy(Scenario scenario, Client? client = null)
+    /// A strategy on a client of its own, built in the directory given: its positions, fills, statistics and workspace are that client's.
+    public Strategy(Scenario scenario, FileSystemPath clientDirectoryPath)
     {
         Scenario = scenario;
-        Client = client ?? scenario.Clients[0];
+        Client = scenario.NewClient(clientDirectoryPath);
         InitDirectories();
 
     }
@@ -169,6 +171,99 @@ public class Strategy
         Series<Markout> markoutSeries = new Series<Markout>(filePath, Client.Context.LoggingServerName);
         LoggableManager.OnLogging(markoutSeries);
         return new Markouts(Client, position, markoutSeries, MarkoutDurations);
+    }
+
+    /// The nearest future of root whose contract is contract or later, on this strategy's client: of contract's period and, given
+    /// months, of one of those contract months. Null when there is none. In simulation it first loads the product into the simulator.
+    public Future GetFuture(string exchange, string root, ContractPeriod contract, int[]? months = null)
+    {
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months))
+            return (Client.GetInstrument(instrumentHeaderId) as Future)!;
+        return default!;
+    }
+
+    /// The future of the same root and period listed next after this one, on this strategy's client: corn's May after its March.
+    /// Null when there is none.
+    public Future GetNextMonth(Future future)
+    {
+        // Why skip its own row: a root lists one future per contract, so the first other row from its contract on is the next one
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(future.Exchange, future.Root, future.Contract, months: null))
+            if (instrumentHeaderId != future.Header.InstrumentHeaderId)
+                return (Client.GetInstrument(instrumentHeaderId) as Future)!;
+        return default!;
+    }
+
+    /// Every future of root whose contract is contract or later, on this strategy's client, chosen as GetFuture chooses, nearest
+    /// first. In simulation it first loads the product into the simulator.
+    public FutureChain GetFutureChain(string exchange, string root, ContractPeriod contract, int[]? months = null)
+    {
+        List<Future> futures = new List<Future>();
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months))
+            futures.Add((Client.GetInstrument(instrumentHeaderId) as Future)!);
+        return new FutureChain(futures);
+    }
+
+    /// The first spread of root, on this strategy's client, whose bought leg still trades at longMaturity and whose sold leg at
+    /// shortMaturity; null when there is none. In simulation it first loads the product into the simulator.
+    public Spread GetSpread(string exchange, string root, Timestamp longMaturity, Timestamp shortMaturity)
+    {
+        Scenario.AddProductSearch(exchange, root);
+
+        Context context = ContextManager.ServerContext;
+
+        String8 exchangeString8 = new String8(exchange);
+        String8 rootString8 = new String8(root);
+        foreach (InstrumentHeader256 header256 in context.EnumerateInstrumentHeaders())
+        {
+            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Spread)
+                continue;
+            ref LeggedHeader leggedHeader = ref header256.AsLegged();
+            if (leggedHeader.InstrumentHeader.Definition.Exchange == exchangeString8 && leggedHeader.InstrumentHeader.Definition.Root == rootString8)
+            {
+                LegHeader _longLegHeader = default;
+                LegHeader _shortLegHeader = default;
+                foreach (LegHeader legHeader in leggedHeader.Legs)
+                {
+                    if (legHeader.Weight > 0)
+                        _longLegHeader = legHeader;
+                    else if (legHeader.Weight < 0)
+                        _shortLegHeader = legHeader;
+                }
+
+                ref readonly FutureHeader longFutureHeader = ref context.GetInstrumentHeader(_longLegHeader.InstrumentHeaderId).GetReadonlyRef().AsFuture();
+                ref readonly FutureHeader shortFutureHeader = ref context.GetInstrumentHeader(_shortLegHeader.InstrumentHeaderId).GetReadonlyRef().AsFuture();
+                if (longFutureHeader.Future.LastTradeTimestamp >= longMaturity && shortFutureHeader.Future.LastTradeTimestamp >= shortMaturity)
+                {
+                    return (Client.GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
+                }
+            }
+        }
+        return default!;
+    }
+
+    // The root's futures of contract's period whose contract is contract or later and whose contract month is one of months (any when
+    // null), nearest first. Why the period: a root may list weeklies or dailies beside its monthlies, and a chain must not mix them
+    private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, ContractPeriod contract, int[]? months)
+    {
+        // Step 1: the product, loaded into the simulator first
+        Scenario.AddProductSearch(exchange, root);
+
+        // Step 2: every wanted row, keyed by its contract so they come out nearest first, not in row order
+        String8 exchangeString8 = new String8(exchange);
+        String8 rootString8 = new String8(root);
+        SortedDictionary<ContractPeriod, int> futureHeaderIdsByContract = new SortedDictionary<ContractPeriod, int>();
+        foreach (InstrumentHeader256 header256 in ContextManager.ServerContext.EnumerateInstrumentHeaders())
+        {
+            ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
+            if (definition.InstrumentType != InstrumentType.Future || definition.Exchange != exchangeString8 || definition.Root != rootString8)
+                continue;
+            ref readonly FutureDefinition future = ref header256.AsFuture().Future;
+            bool isWantedContract = future.Contract.PeriodType == contract.PeriodType && future.Contract.CompareTo(contract) >= 0;
+            bool isWantedMonth = months == null || months.Contains(future.Contract.Month);
+            if (isWantedContract && isWantedMonth)
+                futureHeaderIdsByContract.Add(future.Contract, header256.AsInstrumentHeader().InstrumentHeaderId);
+        }
+        return futureHeaderIdsByContract.Values;
     }
 
     /// The strategy's position in this instrument; the first time it is got, its markouts and its profit series start recording.

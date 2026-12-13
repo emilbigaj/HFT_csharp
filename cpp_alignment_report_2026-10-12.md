@@ -1798,19 +1798,21 @@ together (§10).
     `DisplayFactor` @48.
   - Run time: `InstrumentHeaderId` @56, `InstrumentId` @60, `CoreGroupId` @64, `TradingStatus` @65, `ProductGroupId` @66,
     reserved @67-71, `TradingStatusTimestamp` @72, `TickSize` @80, `InverseTickSize` @88, `Fee ExchangeMakerFee` @96,
-    `ExchangeTakerFee` @105, `ClearingFee` @114 (P63's 9-byte Fee), reserved to 128.
+    `ExchangeTakerFee` @105, `ClearingFee` @114 (P63's 9-byte Fee), reserved to 128. P73 changes this from @67:
+    `IsImpliedMatching` @67, the band @68 and @72, and the six fields after it 4 bytes down.
   - `TickSize` is run time (it can change); writing it always writes `InverseTickSize` = 1 / TickSize, exact in decimal.
 - **ContractPeriod (8 B).**
   - Fields: `PeriodType` @0 (`Month` 0, `Day` 1, `Week` 2, `Quarter` 3), `Year` int16 @1, `Month` @3, `Day` @4, `Week` @5,
     2 reserved.
   - Text: `2027-01`, `2027-01-20`, `2027-01w3`, `2027-Q1`. For a quarter, `Month` is its first month.
 - **FutureHeader (161 B).** `LastTradeTimestamp` @128, `FirstPositionTimestamp` @136 (MinValue when none), `Contract` @144,
-  `SettlementType` @152 (`Unknown` 0, `Cash` 1, `Physical` 2), reserved to 160, `IsFrontMonth` @160. `Multiplier` and
+  `SettlementType` @152 (`Unknown` 0, `Cash` 1, `Physical` 2), `AssetClass` @153 (P74), reserved to 160, `IsFrontMonth` @160. `Multiplier` and
   `MaturityDate` are gone from here (`Multiplier` is in the definition; `MaturityDate` was the last trade).
 - **OptionHeader (164 B).** `StrikePrice` @128, `LastTradeTimestamp` @136, `Contract` @144, `OptionType` @152 (`Put` 0,
-  `Call` 1), `ExerciseType` @153 (`European` 0, `American` 1), `SettlementType` @154, reserved to 160,
+  `Call` 1), `ExerciseType` @153 (`European` 0, `American` 1), `SettlementType` @154, `AssetClass` @155 (P74), reserved to 160,
   `UnderlyingInstrumentHeaderId` @160 (-1 none).
-- **StockHeader (168 B).** `Isin` String16 @128, `PrimaryExchange` String8 @144, `ListingDate` @152, `RoundLotSize` int @160.
+- **StockHeader (169 B).** `Isin` String16 @128, `PrimaryExchange` String8 @144, `ListingDate` @152, `RoundLotSize` int @160,
+  `ShortSaleStatus` uint8 @168 (P73, P79).
 - **PerpetualHeader (176 B).** `FundingInterval` @128, `IsInverse` @136, reserved to 144, `FundingRate` @144,
   `NextFundingTimestamp` @152, `MarkPrice` @160, `IndexPrice` @168.
 - **Other types.**
@@ -1858,8 +1860,8 @@ together (§10).
 - **Feed handler's contract** (it owns the order-id table: side, price, quantity per live order): New = add; Delete =
   cancel of the whole remaining quantity; Change to a smaller quantity at the same price = reduce by the difference; Change
   of price or to a larger quantity = cancel at the old price, then add at the new. Outright orders only.
-- **Full depth.** Per side: int quantities over 65,536 ticks centred on the side's best at the last snapshot (or its first
-  level), a 1,024-word occupancy bitmap for "next level worse than X" (LZCNT below for bids, TZCNT above for asks), and up to 64
+- **Full depth.** Per side: int quantities over 131,072 ticks (P77) centred on the side's best at the last snapshot (or its first
+  level), a 2,048-word occupancy bitmap for "next level worse than X" (LZCNT below for bids, TZCNT above for asks), and up to 64
   (ticks, quantity) entries outside the array. Use 64-bit arithmetic for the offset of an extreme price (int max/min).
 - **Failure.** A level going negative, an unknown action or a 65th far price: empty the book and stop applying until the next
   snapshot. Never throw on the feed thread.
@@ -1944,27 +1946,29 @@ together (§10).
   place of its `Buy`/`Sell` test, so a leg print takes its lots at once. `IsSeller(aggressorSide)` = `Sell`, `ImpliedSell` or
   `LegSell`: the print rides the ask array in a market-by-order message. `GetSign` is unchanged: 0 for legs.
 - **The rule (CME server, `BookBuilder::PublishTrades`), agreed by the C#, CME and Databento sessions.** Per instrument, per
-  trade entry of template 48 with the orders it lists (continued in overflow messages; never pooled with other entries of the
-  same TransactTime):
+  trade entry of template 48 with the orders it lists (dealt from the event's one order queue, P76; never pooled with other
+  entries of the same TransactTime):
   1. Under an aggressor entry, skip the first listed order (the aggressor's own).
   2. Listed orders on the side opposite the aggressor: outright lots, `Buy`/`Sell`.
   3. Every other listed order (under a side-N entry, or on the aggressor's own side): leg lots on the side it rested, `LegBuy`
      for an ask, `LegSell` for a bid.
-  4. The aggressor entry's quantity less its outright lots: `ImpliedBuy`/`ImpliedSell`.
+  4. The aggressor entry's quantity less its outright lots and its own-side leg lots: `ImpliedBuy`/`ImpliedSell` (corrected
+     2026-12-09, P76).
   5. A side-N entry whose listed orders rest on both sides: `Auction` (one side: a leg, step 3).
-  6. Publish one `Trade` per kind, outright then implied then leg, at the entry's exchange timestamp, in the packet of the
-     entry's last listed order.
+  6. Publish one `Trade` per kind, outright then implied then leg, at the entry's exchange timestamp, at the end of the
+     packet the entry is read in (P78).
   A listed order's side comes from the order table, seeded from the market-by-order snapshot. An order the table does not
   hold keeps its lots, takes its side from the best bid/ask before the event, and increments `GhostFills` (one counter per
   channel, beside the book counters; non-zero after a seeded start is a table bug). A side-N entry's lots that no listed
-  order covers stay a `None` print and increment `UnlistedTradeLots`. Outright lots above the entry's quantity, a listed
-  order with no open entry, or an overflow order at another TransactTime or price: the converter throws; live counts each
-  as a bug.
-- **Overflow.** Step 6's wait for an overflowing entry's last orders is the user's decision, not yet made. Build the
-  per-entry form; an entry that does not overflow is never delayed.
+  order covers stay a `None` print and increment `UnlistedTradeLots`. The lots listed after the aggressor's own order
+  (outright plus own-side legs; the aggressor's own LastQty is q less own-side lots, so it never counts) above the entry's
+  quantity, a listed order with no open entry, or an overflow order at another TransactTime: the converter throws;
+  live counts each as a bug.
+- **Overflow.** Decided by the user 2026-12-11 (P78, replacing the wait of P76): an overflowing entry goes out at once, its
+  unlisted lots outright, and is never corrected.
 - **Simulator (C# only, for reference).** The simulator fills its queues on outright and leg prints, never on implied ones;
   there is nothing to port beyond the book step above unless a C++ simulator exists.
-- **Acceptance.** ZL 2026-11-24, per entry (Databento): outright 151,617, implied 32,174, legs 64,272 + 18 same-side,
+- **Acceptance.** ZL 2026-11-24, per entry (Databento): outright 151,617, implied 32,156 (P76), legs 64,272 + 18 same-side,
   auction 23 entries of 661 lots. On a recorded MDP3 day, BookBuilder run offline must reproduce the Databento conversion's
   labels per instrument and exchange time.
 - **Verification (C#):** a scratch test feeds every value through `MarketByPrice64.OnTrade`. `Buy`/`LegBuy` take asks,
@@ -1978,21 +1982,22 @@ together (§10).
   - `PositionOrderType { Pegged = 0 }`;
   - `ReferencePriceType { Best = 0, Mid = 1 }`.
 - **Layout.** Both rows are `Pack = 1`, 64 bytes, padded at the tail. `OrderHeader` is the existing 28-byte one (`Seq` int32,
-  `OrderId` uint64, `ExchangeTimestamp`, `NicTimestamp`).
+  `OrderId` uint64, `ExchangeTimestamp`, `NicTimestamp`). `Header<OrderType>` is 4 bytes, the type in the first, like every
+  other row's header. Corrected 2026-12-09: these offsets were first written as if it were 1 byte, so each was 3 too low.
   - `PositionOrderTarget`:
     - @0 `Header<OrderType>`;
-    - @1 `OrderHeader`;
-    - @29 `PositionOrderType`;
-    - @30 `ReferencePriceType`;
-    - @31 `PositionOrderTargetStatus` (`OrderStateStatus`: Done 0, Active 1);
-    - @32 `TargetPositionQuantity` int32 (signed);
-    - @36 `QuantityPerLevel` int32;
-    - @40 `TicksFrom` int32;
-    - @44 `CreepInterval` (Duration, int64 ns).
+    - @4 `OrderHeader`;
+    - @32 `PositionOrderType`;
+    - @33 `ReferencePriceType`;
+    - @34 `PositionOrderTargetStatus` (`OrderStateStatus`: Done 0, Active 1);
+    - @35 `TargetPositionQuantity` int32 (signed);
+    - @39 `QuantityPerLevel` int32;
+    - @43 `TicksFrom` int32;
+    - @47 `CreepInterval` (Duration, int64 ns).
   - `PositionOrderState`:
     - @0 `Header<OrderType>`;
-    - @1 `OrderHeader`;
-    - @29 `PositionOrderStateStatus` (`OrderStateStatus`).
+    - @4 `OrderHeader`;
+    - @32 `PositionOrderStateStatus` (`OrderStateStatus`).
 - **Regions.** `<server>/PositionOrderTargets` and `<server>/PositionOrderStates`, `LocalPositionsCapacity` rows each, made as
   `LocalPositionHeaders` is (sparse). Row index `GetLocalPositionIndex(strategyId, instrumentId)` = strategyId ×
   `InstrumentIds.Length` + instrumentId. The server alone writes the targets. The strategy's algo writes the states, and the
@@ -2017,6 +2022,247 @@ together (§10).
     `Seq` or status changes.
 - **Lockstep.** See L16.
 - **Verification (C#):** the solution builds with no errors. Not yet run in a sim.
+
+### P73. MUST PORT: generic ticks (trading status and exchange statistics), the daily price band, implied matching and AuctionNoCancel (C# `Data/Tick.cs`, `Data/GenericTick.cs`, `Data/Instrument.cs`, `Provider/Server.cs`, `Provider/RiskLayer.cs`; 2026-12-08, records per type 2026-12-09)
+
+Rewritten on 2026-12-09: the shared `SettlementUpdate`/`QuantityUpdate`/`PriceUpdate` layouts of the 2026-12-08 version, and
+the `Statistic` record before them, are gone. Port this version only.
+- **TickType.**
+  - `TradingStatus` (20) is renamed `GenericTick`. The value does not change.
+  - `Settlement` (7) is retired. Never send a 7.
+- **TickHeader.** The reserved byte @2 is `GenericTickType` (uint8): what a GenericTick holds. Write 0 there on every
+  other tick type, as today.
+- **GenericTickType** (uint8, file and wire values; reserve all, even the ones you never send):
+  - `TradingStatus` 0.
+  - 1–26 are Databento's `StatType`: `OpeningPrice` 1, `IndicativeOpeningPrice` 2, `Settlement` 3, `ClearedVolume` 6,
+    `OpenInterest` 9, `FixingPrice` 10, `ClosePrice` 11, `UncrossingPrice` 16, `PriceLimit` 17 (both sides; 18 is never
+    written and never reused).
+  - Not kept (2026-12-11; never send, never reuse): 4, 5, 7, 8 (session low/high, highest bid/lowest offer: build them from
+    the book and trades if ever needed), 12, 13, 19, 21–23, 101, 102. MDP3's session high/low and high bid/low offer entries
+    are therefore not published. Also not kept (2026-12-12): 14, 15, 20, 24–26 (volatility, delta, indicative close, the
+    auction collars): no CME or stock data carries them.
+  - `ImpliedMatchingStatus` 200, `ShortSaleStatus` 201 (stocks only, never from CME), `TradingSessionChange` 202.
+- **Records.** Every one is `Pack = 1`, 64 bytes, `TickHeader` @0 with TickType 20 and its `GenericTickType`, and zeros in
+  every byte you do not set. Each type has its own record (C# `<GenericTickType>Update`); the C++ may use one struct per shape
+  as long as the bytes match:
+  - **A statistic** starts with a 48-byte `StatisticHeader`: `TickHeader` @0, `TradingDate` Timestamp @32 (the trading date
+    at its UTC midnight, MDP3 tag 5796; 0 when none), `StatisticFlags` uint8 @40 (tag 731 SettlPriceType as bits: `Final` 1,
+    `Actual` 2, `TradingTick` 4, `Intraday` 8), `IsDeleted` bool @41, zeros to 48. Its own fields start @48:
+    - `Price` double @48 and `Quantity` int64 @56: `OpeningPrice`, `IndicativeOpeningPrice`, `ClosePrice`,
+      `UncrossingPrice`.
+    - `Price` double @48: `Settlement` (it moves from @32, where your `Settlement` had it), `FixingPrice`.
+    - `Quantity` int64 @48: `ClearedVolume`, `OpenInterest`.
+    - `PriceLimit`: `Ticks` int32 @48, the limit in grid ticks (`price × InverseTickSize`, rounded, with the tick size now),
+      and `Side` int8 @52: `Buy` 1 for the upper limit, `Sell` -1 for the lower. One record per side.
+    - A price the source does not give is NaN; a quantity it does not give is `INT64_MIN`.
+  - **A status** has its own fields from @32:
+    - `TradingStatusUpdate` (type 0): `TradingStatus` @32 (the full list since 2026-12-12: P79), reserved @33–@37,
+      `TradingStatusReason` uint16 @38 (Databento's `StatusReason` numbers, in C# `Data/GenericTick.cs`). Leaving @38 zero
+      is correct (none). **Your status message must zero bytes 33–63**; check that it does. (The 2026-12-09 version had
+      `IsTrading`, `IsQuoting` and an action @33–@37: deleted on 2026-12-12, never send them.)
+    - `ImpliedMatchingStatusUpdate` (200): `IsImpliedMatching` bool @32.
+    - `ShortSaleStatusUpdate` (201): `ShortSaleStatus` uint8 @32 (P79). Stocks only.
+    - `TradingSessionChangeUpdate` (202): the header alone.
+- **TradingStatus.AuctionNoCancel = 5**: the window before an open when the exchange takes new orders but no change or
+  cancel. `RiskLayer.MaySend` allows a create only in it (C# `Provider/RiskLayer.cs`); mirror that wherever the C++ gates on
+  status (the rule is now a per-venue table: P79).
+- **Header layout.**
+  - `InstrumentHeader` (128 B): `IsImpliedMatching` bool @67 (was `_reserved0`); `UpperTicksBound` int32 @68 and
+    `LowerTicksBound` int32 @72, the daily price band in grid ticks. A new header starts with `INT32_MAX` and `INT32_MIN`,
+    meaning no bound, and `IsImpliedMatching` false.
+  - The six fields after the band move down 4 bytes: `TradingStatusTimestamp` 72→76, `TickSize` 80→84, `InverseTickSize`
+    88→92, `ExchangeMakerFee` 96→100, `ExchangeTakerFee` 105→109, `ClearingFee` 114→118.
+  - `StockHeader` (169 B): `ShortSaleStatus` uint8 @168 (P79; was `IsShortSaleAllowed` bool). Inside the 256-byte overlay,
+    so nothing else moves.
+- **Server.** On a generic tick (C# `Server.OnGenericTick`), look up the instrument's header once, then by type:
+  1. `TradingStatus`: as today. A closed one (Closed, PostClose or NotAvailableForTrading since P79) ends the session (message-efficiency day, fills count); C# now does that just
+     before publishing the status rather than just after. Mirror the order.
+  2. `PriceLimit`: write `Ticks` to the side `Side` names (Buy upper, Sell lower) with a volatile store, or `INT32_MAX` /
+     `INT32_MIN` when `IsDeleted`. A side CME sends with no price is no bound (decided 2026-12-13): send that side's record
+     with `INT32_MAX` (upper) or `INT32_MIN` (lower), never skip it. ES's upper side empties during regular hours, and ZN, GC
+     and 6E never have one.
+  3. `ImpliedMatchingStatus`: volatile-store `IsImpliedMatching` @67.
+  4. `ShortSaleStatus`: volatile-store the stock's `ShortSaleStatus` @168 (C# throws if the instrument is not a stock).
+  5. Then write the record to the instrument's data ring, as the settlement was written.
+- **Live sources (MDP3).**
+  - What you send today as `Settlement` becomes a `SettlementUpdate`, `Price` @48, with `TradingDate` from tag 5796 and the
+    flags from tag 731.
+  - Open interest and cleared volume become `OpenInterestUpdate` and `ClearedVolumeUpdate`. The opening price, the
+    indicative opening price and the fixing price become their records. Session high and low, highest bid, lowest offer and
+    VWAP are not kept (2026-12-11): send nothing for them.
+    The limits banding message becomes two `PriceLimitUpdate`s, one per side, with `Ticks` computed by the server. The
+    server may start sending any of them; C# handles all.
+  - The security status message's trading event (MDP3 `SecurityTradingEvent`, tag 1174): `NoCancel` becomes a
+    `TradingStatusUpdate` with `AuctionNoCancel`; `ResetStatistics` a `TradingSessionChangeUpdate`; `ImpliedMatchingON` and
+    `ImpliedMatchingOFF` an `ImpliedMatchingStatusUpdate`. Take the numbers from your MDP3 schema: CME's pages were
+    unreachable from here on 2026-12-08, so C# has the names from Databento's documentation of what it maps from CME, not
+    CME's numbers.
+- **Lockstep.** See L18. A C# client throws on a TickType it does not know, so the settlement change ships with the band.
+- **Verification (C#):** Data, Provider, Simulator, Widget, Mirror and Workspace build. A scratch harness checked every record
+  and offset above, `MaySend` for every status and action, and read a real ES status file as GenericTick/TradingStatus with
+  bytes 33–63 zero. Not yet run in a sim.
+
+### P74. PORT (not lockstep): AssetClass on futures and options (C# `Data/Instrument.cs`; 2026-12-08)
+
+- `FutureHeader` gains `AssetClass` uint8 @153 and `OptionHeader` gains it @155, each in a byte that was reserved. Nothing
+  else moves.
+- The value is MDP3 tag 462 `UnderlyingProduct` as CME sends it: `Agriculture` 2, `Forex` 4, `Equity` 5 (CME's crypto futures
+  too), `Other` 12, `InterestRate` 14, `Energy` 16, `Metal` 17. Write 0 (`Unknown`) for 255 or a missing tag.
+- For an option that comes with no class, C# takes its underlying future's class when the catalog is written. If the C++
+  server builds option headers itself, do the same from the underlying's header.
+- Not lockstep: an old reader ignores the byte, and an old writer leaves it 0, which reads as `Unknown`.
+- **Verification (C#):** both definitions stay 32 bytes, at the offsets above.
+
+### P75. MUST PORT: algo behaviours, the `AlgoState` region (C# `Execution/Order.cs`, `Provider/Context.cs`, `Strategy/Algo.cs`; 2026-12-09)
+
+- **Wire.** `OrderType` gains `AlgoState = 21`. New `uint8` enums, needed only to read the row:
+  - `AlgoBehaviour`: Pull 0, PullBids 1, PullAsks 2, PullExits 3, Widen 4, WidenBids 5, WidenAsks 6, WidenEntries 7,
+    WidenExits 8, ReduceOnly 9, HedgeOnly 10, Wait 11, Creep 12;
+  - `AlgoBehaviourReason` (**renumbered 2026-12-13**; use these values, not the 2026-12-09 ones): Initializing 0,
+    InvalidQuote 1, LiquidityGone 2, VolatilitySpike 3, BidAskForecast 4, DailyPriceBands 5, SessionOpen 6, SessionClose 7
+    (was EndOfSession), WeekClose 8 (was EndOfWeek), Holiday 9, FlatBy 10, EconomicEvent 11, ReportEvent 12,
+    EarningsEvent 13, WeatherEvent 14, DailyStopLoss 15. A reader of a row written by the other numbering names the
+    reasons wrongly: deploy the C# and the C++ together.
+- **Layout.** `Pack = 1`, 192 bytes:
+  - @0 `Header<OrderType>` (4 bytes, the type in the first);
+  - @4..@7 reserved;
+  - @8 `Timestamp` (int64 ns): when a reason last changed;
+  - @16 `ReasonsByBehaviour`: 16 × uint64, indexed by `AlgoBehaviour`, bit n set while `AlgoBehaviourReason` n holds that
+    behaviour on;
+  - @144..@191 reserved.
+- **Region.** `<server>/AlgoStates`, `LocalPositionsCapacity` rows, made as `LocalPositionHeaders` is (sparse). The row index
+  is `GetLocalPositionIndex(strategyId, instrumentId)`. The strategy's algo writes it; the server writes it only to reset it.
+  In C# it is created right after `PositionOrderStates`, which moves the later array ids; that matters only to the C# Mirror's
+  layout hash.
+- **Allocation.** `AllocatePosition`, right after the `PositionOrderState` reset, writes a fresh `AlgoState`: the type set,
+  everything else 0.
+- **No message.** The row never travels on a channel, so `ReadExecution` and the clients gain no case.
+- **Algo (only if C++ has a port of `Strategy/Algo.cs`).** `SetBehaviour(behaviour, reason, isActive)`:
+  - returns at once when the bit already equals `isActive`;
+  - otherwise sets or clears it, stamps `Timestamp` with `Clock::Now`, and writes the row (seqlock);
+  - it returns `isActive`.
+- **Lockstep.** See L19.
+- **Verification (C#):** the offsets above were measured on the real type in a scratch harness, and a shared row driven
+  through `SetBehaviour`'s body is written only on a change. Not yet run in a sim.
+
+### P76. MUST PORT: corrections to the P71 trade rule: implied lots exclude own-side legs, one order queue per event, the wait decided (superseded by P78) (Spec.md "Implied trades"; 2026-12-09)
+
+- **Step 4.** Implied = the aggressor entry's quantity less its outright lots **and its own-side leg lots**. The entry's
+  quantity counts everyone on the aggressor's side at the price, so own-side orders filled through the spreads are inside it;
+  the old step printed them twice. Example, ZL 2026-11-24 (security 42013109, TransactTime 1795502927717015287): a `Buy`
+  entry of 5 lists three resting 1-lot bids and no seller traded in that book: `ImpliedBuy` 2 + `LegSell` 3 = 5 (the old
+  step: 5 + 3 = 8). Every entry now prints exactly its quantity; the lots listed after the aggressor's own order (outright
+  plus own-side legs, never the aggressor's own, whose LastQty is q less own-side lots) above it count as a bug. Confirmed on the wire by the ILink3 session:
+  19 such entries in 40 hours of channel 340, outright 0 in each and the aggressor's LastQty exactly the remainder; none in
+  5,806,331 aggressor entries on 318 over the same hours.
+- **The order list is one queue per event.** `NoOrderIDEntries` is message-level, after all the entries. Per TransactTime,
+  each template-48 message's entries join the end of one queue and its orders are dealt from the front, each entry taking
+  the orders it is owed. A continuation can arrive in a message that carries new entries of its own (in 40 hours: 7 times on
+  340 against 291 continuations with no entries, once on 318 against 504), so every channel needs the queue. Example:
+  TransactTime 1796653830140115287 (ZSF7, 2026-12-07 08:30:30 CT): message 1 has 43 entries and 0 orders; message 2 has 28
+  entries and 29 orders, all owed to message 1; message 3 has 0 entries and 85 orders. An overflow order is no longer refused for being at another price than the last entry. Only the
+  live parser needs the queue: Databento's rows already pair each entry with its own orders, and on this event its split
+  matches the ILink3 session's offline read of the raw recording at the two levels Databento quoted (4@1253.5: 4 outright,
+  0 implied; 87@1253.75: 33 outright, 54 implied). No live parser exists yet.
+- **Publication.** Superseded on 2026-12-11 by P78: the wait decided on 2026-12-07 is gone.
+- **Step 1 verified.** The MDP3 schema (`~/cpp/CME/Schema/templates_FixBinary.xml`) has no aggressor-order field in the
+  entry, so the aggressor's order is known only by position: the first order dealt to its entry. On the ILink3 session's
+  recordings (40 hours, 340 and 318, 6,150,966 aggressor entries) that order is never a resting order on the opposite side;
+  6,088,546 were never seen resting in the recording (no snapshot read, so a few may have rested before it) and 62,420 had
+  rested on the aggressor's own side; its LastQty is q less own-side lots in every one. A check at the first production
+  restart can confirm nothing changed.
+- **The bug counters read 0.** On the same recordings, read as a queue: no entry whose lots after the aggressor's own order
+  exceed q, no aggressor order with LastQty above q, no order left over once every entry was dealt, no entry still owed
+  orders when the next TransactTime began. Live, any non-zero count is a parser bug.
+- **Acceptance.** ZL 2026-11-24 (Databento, per entry): implied 32,156 (was 32,174); outright, legs and auctions unchanged.
+- **Nothing built is affected:** no C++ reads the trade message's order list yet.
+
+### P77. MUST PORT: the order-built book's default width is 131,072 ticks (Spec.md "Market by price from orders", Width; 2026-12-10)
+
+- **The change.** `PriceLevelsByTicks::s_defaultWidth` = `1 << 17` (was `1 << 16`); the occupancy bitmap is 2,048 words.
+  Nothing else in the class changes: same offsets, outlier list of 64, same failure on a 65th far level.
+- **One source of truth.** CME already passes its own width of `1 << 17`: drop that constant and use the library default,
+  so live and backtest run on the same number. Keep re-centring each side on CME's best after a reset.
+- **Why.** NQ keeps resting asks from about 140,000 ticks up. At 65,536 (±32,768) they all fall outside when NQ trades
+  near 101,000 to 105,700: live on 2026-12-07 (more than 64 rungs, the book went invalid and reloaded), and in backtests on
+  5 of 29 Databento NQ sessions (2026-11-22 to 11-27, 91 to 111 far asks, invalid from the opening snapshot). At 131,072:
+  0 invalid, at most 5 far asks and 9 far bids (MNQ on the same days: 10). The 64-tick book published is the same at any
+  width while it stays valid.
+- **Cost.** About 1 MB per instrument instead of 0.5 MB. Live measured about +4 ns a packet against 65,536 (ILink3
+  session); the C# class measured the same at both widths (NKD 18.1, EMD 18.2 ns an event).
+- **Acceptance.** CME's 2026-12-07 17:00-19:00 CT and 2026-12-08 08:00 replays on 318: 0 disagreements, 0 invalid books,
+  with the library default and no width passed.
+
+### P78. DONE IN C++ (record): an overflowing trade entry is published at once, its unlisted lots outright (Spec.md "Implied trades", step 6; 2026-12-11)
+
+- **The decision** (the user's, made in the ILink3 session, replacing P76's wait). Every trade entry goes out at the end of
+  the packet it is read in. Lots whose orders are not listed yet are `Buy`/`Sell` and come off the book. No relabel or
+  correction follows: the continuation's orders are dealt from the event's queue (so later entries still get their own)
+  and dropped. A side-N entry's unlisted lots stay `None` (`UnlistedTradeLots`).
+- **Why.** On a sweep CME's book messages follow the trade by a median 0.42 to 0.58 ms (310, 318, 326; 0.9 ms on 340, 1.2 ms
+  on 314); the continuation comes about 10 µs after the first packet, and waiting spent those 10 µs on the biggest sweeps.
+- **Effect.** A wrong early label only removes lots: the book can be thinner for that half millisecond, never crossed. The
+  event's close restates every traded price (the order-built book from its orders, the 10-level book by its message).
+  Wrong early labels: 310 0 of 776 late entries, 318 3 of 6,095 (15 lots), 326 0 of 39 in 52 hours; 314 28 of 51 in 12 hours;
+  340 258 of 271 in 40 hours.
+- **Backtests (C#'s answer, the user's decision 2026-12-11).** They keep the full list's label: the Databento converter
+  needs no packet boundaries and does not change. The simulator fills queues on outright and leg lots only, so copying
+  live would fill simulated orders with implied lots that never rested in the book. Live and backtest labels differ only
+  on late entries; this is recorded as a known difference.
+
+### P79. MUST PORT: the full trading status, its per-venue rules, and the short-sale status enum (C# `Data/GenericTick.cs`, `Data/Instrument.cs`, `Provider/RiskLayer.cs`, `Provider/Server.cs`; Spec.md "Trading status"; 2026-12-12)
+
+- **`TradingStatus`** (uint8, file and wire value) is every state the exchanges send: `Unknown` 0, `Open` 1, `Closed` 2,
+  `PreOpen` 3 (was `Auction`), `Halted` 4, `AuctionNoCancel` 5, `Quoting` 6, `Paused` 7, `Suspended` 8, `PreCross` 9,
+  `Cross` 10, `Rotation` 11, `NewPriceIndication` 12, `PreClose` 13, `PostClose` 14, `NotAvailableForTrading` 15. 0–5 keep
+  their numbers.
+- **CME mapping** (MDP3 `SecurityTradingStatus`, tag 326), which changes for five values:
+
+| CME | was | now |
+|---|---|---|
+| 2 TradingHalt | Halted 4 | Halted 4 |
+| 4 Close | Closed 2 | Closed 2 |
+| 15 NewPriceIndication | Auction 3 | **NewPriceIndication 12** |
+| 17 ReadyToTrade | Open 1 | Open 1 |
+| 18 NotAvailableForTrading | Closed 2 | **NotAvailableForTrading 15** |
+| 20 UnknownorInvalid, 255 | Unknown 0 | Unknown 0 |
+| 21 PreOpen | Auction 3 | PreOpen 3 |
+| 24 PreCross | Auction 3 | **PreCross 9** |
+| 25 Cross | Auction 3 | **Cross 10** |
+| 26 PostClose | Closed 2 | **PostClose 14** |
+| event 1174 = 1 NoCancel | AuctionNoCancel 5 | AuctionNoCancel 5 |
+
+  103 NoChange keeps the state. C# has no state for 201/202 (workup): report what the C++ sends for them today.
+- **The gate** (C# `RiskLayer.MaySend(tradingStatus, venue, orderTargetAction)`) reads the order's venue's row of a rules
+  table: per venue, a uint64 mask per question (send, modify = Replace or Reduce, cancel), bit n = state n. CME's row
+  (`Venue.Own` = 0) is the old rule exactly: send and modify in Open, PreOpen, PreCross, Cross and NewPriceIndication;
+  send only in AuctionNoCancel; cancel in those five and in Halted; nothing in any other state. Every stock venue's row is
+  empty. Mirror it wherever the C++ gates on status; for CME only the Own row matters.
+- **The session's end** runs on any closed state: Closed, PostClose or NotAvailableForTrading (C# `IsClosed`), where it ran
+  on the one `Closed` before. CME's PostClose after a Close therefore runs it again, as two Closed records did before.
+- **`TradingStatusUpdate`**: state @32, @33–@37 reserved zeros, reason uint16 @38. Never send the 2026-12-09 version's
+  `IsTrading`, `IsQuoting` or action.
+- **`ShortSaleStatus`** (uint8): `Unknown` 0, `Allowed` 1, `AboveBestBidOnly` 2, on `ShortSaleStatusUpdate` @32 and
+  `StockHeader` @168, replacing the bool `IsShortSaleAllowed`. Stocks only, so nothing from CME.
+- **Lockstep.** A C# client that reads 9–15 from an old C++ server never sees them (the old server sends only 0–5), and an
+  old C# client reading a new server's 9–15 gates them as "nothing allowed" in its old switch, refusing CME orders in PreCross,
+  Cross and NewPriceIndication. Deploy the C# and the C++ together.
+- **Verification (C#):** Data, Provider, Simulator, Strategy, Testing, Widget, Mirror, Workspace, Calendar and Logging build.
+  Not run in a sim.
+
+### P80. RESERVE: generic tick type 203 `TickSize` (C# `Data/GenericTick.cs`, `Provider/Server.cs`; Spec.md "No schedule"; 2026-12-13)
+
+- **`GenericTickType.TickSize` = 203**, record `TickSizeUpdate` (64 bytes): `TickHeader` @0, `TickSize` double @32, the rest
+  zero. It is the instrument's grid from now on. A file and wire value: never reuse 203.
+- **Live sends none.** The C++ server reads definitions once at start and CME never changes a grid intraday (STIR halvings
+  land in the Sunday gap). Nothing to write unless that changes. If the C++ ever does send one, the C# server's rule is:
+  move `TickSize` and `InverseTickSize` together only when the value differs, publish the tick either way, and treat a
+  change on an instrument with tick bands as a fault (its bands are counted in the old grid).
+- **Catalog-only, nothing to port:** the catalog record's `Schedule` is deleted; `MatchRule` is a packed catalog field and
+  `TickBands` a catalog array copied into the header at build. Neither reaches C++.
+- **Front month:** unchanged live (CME's lead-month list, P47). A backtest now derives it from last-trade dates in
+  `ServerSimulator.SetFrontMonths`; it can differ from CME's list in a contract's last days (accepted).
+- Must deploy after P73 (generic ticks), like P79.
 
 ---
 
@@ -2222,20 +2468,26 @@ listed.
   server there, the C++ server's among them (its `<server>.alert` link is unchanged). `S:\Telegram.json` is no longer
   read. Deploy: create the file in the server's folder on the CME box before starting the new Logging: a Realtime Logging
   throws at startup without it (done 2026-12-02 for `CME_NewRelease` and `CME_Production`).
-- **C38. 2026-12-07, the calendar** (C# only; nothing to port, but there is a layout change to deploy with, and two enum
-  numbers to reserve). See Spec.md "Calendar".
-  - **The array.** A new shared array, `<server>/CalendarEvents`, of 1,024 rows × 128 bytes (`CalendarEvent128`), sits
-    right after `InstrumentHeaderIdByInstrumentId`.
-    - Every array id after it shifts by one, and the Mirror's layout hash changes.
-    - Both Mirror ends and the phone redeploy with this build.
-    - The C++ server neither creates nor writes this array.
-  - **Who writes it.** The C# LoggingServer beside the C++ server writes it: it opens the region for writing, creates it if
-    it is missing, and fills it every hour.
-    - It reads the allocated futures' `FutureHeader`s read-only, for their dates.
-    - It files events under `<server>/CalendarEvents/<type>/`.
-  - **The currency enum.** `Currency` gains `CNY = 18` and `All = 255`. They are used only by the economic calendar, and
-    no instrument or rate uses them. Reserve both numbers in the C++ enum, so that a later C++ currency does not reuse
-    them.
+- **C38. 2026-12-07, revised 2026-12-08: the calendar** (C# only; no C++ code to port. There is a layout change to deploy
+  with, a new C# process to run beside the live server, and two enum numbers to reserve). See Spec.md "Calendar".
+  - **The 2026-12-07 array is gone.** `<server>/CalendarEvents` (1,024 rows × 128 bytes, right after
+    `InstrumentHeaderIdByInstrumentId`) was replaced the next day. The array ids after it are back where they were before
+    2026-12-07. If anything on the C++ side was changed for that array, undo it.
+  - **Five rings instead:** `<server>/EconomicEvents`, `ReportEvents`, `HolidayEvents`, `ContractEvents` and
+    `WeatherEvents`.
+    - The server allocates none of them. Whichever C# process opens one first creates it by name.
+    - The C++ server neither creates, reads nor writes them.
+    - Both Mirror ends open them right after the server's arrays, so the layout hash covers them (L17).
+  - **Who writes them.** Live, `Calendar.exe` (`Calendar <ServerName>`), a new C# process beside the server.
+    - It attaches read-only to the posted `ServerHeader` and the instrument headers the C++ server writes. From those
+      headers it reads `ProductGroupRoot` and the futures' dates.
+    - It downloads Forex Factory, NASS and CME's trading schedules (the Reference Data API credentials file under
+      `S:\CME\Config`, already on the box).
+    - It files events under `<server>/CalendarEvents/<type>/`, publishes them into the rings, and exits when the server's
+      process exits.
+    - The C# LoggingServer no longer has a calendar thread.
+  - **The currency enum.** `Currency` keeps `CNY = 18` and `All = 255`. Only the economic calendar uses them; no
+    instrument or rate does. Reserve both numbers in the C++ enum, so that a later C++ currency does not reuse them.
 
 ---
 
@@ -2335,6 +2587,28 @@ listed.
   - Every C# context maps the two new regions, which an old C++ server never creates.
   - A C# GUI's type-19 target reaches an old server's `ReadExecution` as an unknown type.
   - The Mirror's layout hash changes, so old and new ends refuse each other.
+- **L17. The calendar (C38), C#-only: both Mirror ends and every desk package (the phone too) together, and
+  `Calendar <ServerName>` started after the live server.**
+  - The removed array and the five rings change the Mirror's layout hash, so old and new ends refuse each other.
+  - `Calendar.exe` refuses to start before the server's process is alive, and exits with it. So it must be started again
+    after every server start. Nothing on the box starts it yet: whatever starts the server and its C# Logging must start it
+    next.
+  - Without it the rings stay empty: the strategies and the widget show no calendar, and nothing else is affected.
+- **L18. The price band in the header (P73): the C++ server, every C# process on the box and every desk package together,
+  with fresh shared memory (remove the old `InstrumentHeaders` region under `/dev/shm`).**
+  - Six header fields move 4 bytes, so an old reader of a new row, or the reverse, misreads the tick size, the fees and the
+    status time.
+  - **The Mirror's layout hash does NOT change.** It covers array element sizes and capacities, and the header is still 128
+    bytes. So an old and a new end connect and silently misread each other: deploy them together.
+  - The settlement moves with it: a new C# client throws on the old TickType 7, so the C++ server must send
+    GenericTick/Settlement (P73) from the same deploy. Trading status messages keep their layout, but C# now reads their
+    bytes 33–39, which must be zero.
+  - `IsImpliedMatching` @67 was a reserved byte, so an old server leaves it false; nothing reads it yet.
+  - C#-only, for completeness: the Databento migration rewrites every status file as `.GenericTick.Tick.zstd`. Until it lands,
+    no backtest runs from the new C# code (decided 2026-12-09).
+- **L19. Algo behaviours (P75): the C++ server, every C# process on the box and every desk package together.**
+  - Every C# context maps the new `AlgoStates` region, which an old C++ server never creates or resets at allocation.
+  - The Mirror's layout hash changes (one more array), so old and new ends refuse each other.
 
 ---
 

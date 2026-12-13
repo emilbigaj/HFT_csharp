@@ -1,3 +1,4 @@
+using Calendar;
 using Data;
 using Provider;
 using Socket;
@@ -26,10 +27,11 @@ public class InstrumentSimulator
 
     public InstrumentDetails InstrumentDetails { get; }
 
-    // The one status every fill and every target is judged by. The exchange's recorded status once the contract's .TradingStatus
+    // The one status every fill and every target is judged by. The exchange's recorded status once the contract's .GenericTick
     // history has spoken; for a contract with none (a data source without status), the exchange's SessionManager in ServerSimulator,
     // refined by the book (Auction while crossed in session). Unknown until the first.
-    public TradingStatus TradingStatus { get; private set; } = TradingStatus.Unknown;
+    public TradingStatus TradingStatus => _tradingStatusUpdate.TradingStatus;
+    private TradingStatusUpdate _tradingStatusUpdate;   // the exchange's last status, all its fields; TradingStatus Unknown until the first
     private TradingStatus _sessionTradingStatus = TradingStatus.Unknown;   // Open or Closed from the exchange's session hours; Unknown until the first
     private bool _hasRecordedTradingStatus;   // true from the first recorded status tick: the schedule and the crossed-book guess stop setting the status
 
@@ -81,10 +83,11 @@ public class InstrumentSimulator
     }
 
     // The exchange's own state changes at once; the server hears it after the exchange-to-NIC latency.
-    public void OnTradingStatus(Timestamp timestamp, TradingStatus tradingStatus)
+    private void OnTradingStatus(ref TradingStatusUpdate tradingStatusUpdate)
     {
-        TradingStatus = tradingStatus;
-        if (tradingStatus == TradingStatus.Closed)
+        bool isClosing = tradingStatusUpdate.TradingStatus.IsClosed() && !TradingStatus.IsClosed();
+        _tradingStatusUpdate = tradingStatusUpdate;
+        if (isClosing)
         {
             CancelAllOrders();
             Buys.Clear();
@@ -94,17 +97,16 @@ public class InstrumentSimulator
             _minMaskBid = int.MaxValue;
             _maxMaskAsk = int.MinValue;
         }
-        TradingStatusUpdate tradingStatusUpdate = new TradingStatusUpdate(InstrumentId, timestamp, tradingStatus);
         ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Tick(ref Unsafe.As<TradingStatusUpdate, Tick>(ref tradingStatusUpdate));
     }
 
-    // The exchange's own announced status, replayed from a .TradingStatus tick history: from its first tick it alone sets the status (see spec.txt).
-    public void OnRecordedTradingStatus(in TradingStatusUpdate tradingStatusUpdate)
+    // The exchange's own announced status, replayed from a .GenericTick tick history: from its first tick it alone sets the status (see spec.txt).
+    public void OnRecordedTradingStatus(ref TradingStatusUpdate tradingStatusUpdate)
     {
         _hasRecordedTradingStatus = true;
         // Why the check: each day restates the status in effect at 00:00 UTC, which is usually no change
-        if (tradingStatusUpdate.TradingStatus != TradingStatus)
-            OnTradingStatus(tradingStatusUpdate.TickHeader.ExchangeTimestamp, tradingStatusUpdate.TradingStatus);
+        if (!tradingStatusUpdate.IsSameStatus(in _tradingStatusUpdate))
+            OnTradingStatus(ref tradingStatusUpdate);
     }
 
     // For a contract with no recorded status (a data source without one): the session's hours set the status, and in session a
@@ -120,9 +122,11 @@ public class InstrumentSimulator
     {
         if (_hasRecordedTradingStatus)
             return;
-        TradingStatus tradingStatus = _sessionTradingStatus == TradingStatus.Open && _marketByPrice64.IsCrossed ? TradingStatus.Auction : _sessionTradingStatus;
-        if (tradingStatus != TradingStatus)
-            OnTradingStatus(timestamp, tradingStatus);
+        TradingStatus tradingStatus = _sessionTradingStatus == TradingStatus.Open && _marketByPrice64.IsCrossed ? TradingStatus.PreOpen : _sessionTradingStatus;
+        if (tradingStatus == TradingStatus)
+            return;
+        TradingStatusUpdate tradingStatusUpdate = new() { TickHeader = TickHeader.NewGenericTick(GenericTickType.TradingStatus, InstrumentId, timestamp, timestamp, timestamp), TradingStatus = tradingStatus };
+        OnTradingStatus(ref tradingStatusUpdate);
     }
 
     // Collects the levels one recorded message writes, last total per price: a struct so the converter calls it without a delegate
@@ -244,7 +248,7 @@ public class InstrumentSimulator
     private void ThrowIfRecordedFeedNotValid(in TickHeader header)
     {
         if (!_marketByPriceFromOrders.IsValid)
-            throw new InvalidOperationException($"InstrumentSimulator.OnMarketByOrder: instrument {InstrumentId}, MBO message at {header.ExchangeTimestamp} cannot be applied (a level went negative, an unknown action or too many far prices); the tick file is corrupt, rebuild it from the raw download");
+            throw new InvalidOperationException($"InstrumentSimulator.OnMarketByOrder: instrument {InstrumentId}, MBO message at {header.ExchangeTimestamp} cannot be applied (a level went negative, an unknown action or more far prices than the list holds); if the far prices are real, widen PriceLevelsByTicks.s_defaultWidth, otherwise the tick file is corrupt, rebuild it from the raw download");
     }
 
     // Pass 1 of an MBO update: one kind of print, in stream order within the array, then the trade the client is told of. A print that
@@ -1052,7 +1056,7 @@ public class InstrumentSimulator
             }
 
 
-            if (!RiskLayer.MaySend(TradingStatus, orderTarget.OrderTargetAction))
+            if (!RiskLayer.MaySend(TradingStatus, orderTarget.Venue, orderTarget.OrderTargetAction))
             {
                 if (orderState.OrderHeader.OrderId == Debug.OrderId)
                 {
@@ -1162,7 +1166,7 @@ public class InstrumentSimulator
                 Console.WriteLine($"ExecutionSimulator.Target.Missed");
             }
 
-            if (!RiskLayer.MaySend(TradingStatus, orderTarget.OrderTargetAction))
+            if (!RiskLayer.MaySend(TradingStatus, orderTarget.Venue, orderTarget.OrderTargetAction))
             {
                 if (orderState.OrderHeader.OrderId == Debug.OrderId)
                 {
@@ -1294,17 +1298,17 @@ public class ExchangeSimulator
 
     public void OnTick(ref Tick tick)
     {
-        if (tick.TickHeader.TickType == TickType.Settlement)
+        if (tick.TickHeader.TickType != TickType.GenericTick)
         {
-            ServerSimulator.FromExchangeToNicToClient_Tick(ref tick);
+            throw new NotSupportedException($"ExchangeSimulator.OnTick does not support TickType {tick.TickHeader.TickType}");
         }
-        else if (tick.TickHeader.TickType == TickType.TradingStatus)
+        else if (tick.TickHeader.GenericTickType == GenericTickType.TradingStatus)
         {
-            _instrumentSimulators[tick.TickHeader.InstrumentId].OnRecordedTradingStatus(in tick.AsTradingStatusUpdate());
+            _instrumentSimulators[tick.TickHeader.InstrumentId].OnRecordedTradingStatus(ref Unsafe.As<Tick, TradingStatusUpdate>(ref tick));
         }
         else
         {
-            throw new NotSupportedException($"ExchangeSimulator.OnTick does not support TickType {tick.TickHeader.TickType}");
+            ServerSimulator.FromExchangeToNicToClient_Tick(ref tick);
         }
     }
 
@@ -1498,9 +1502,14 @@ public class ServerSimulator
 
         Init();
 
-        // After Init: the clock's start runs its handlers in order, and Init's waits until the clients have allocated their instruments
-        _onCalendarDay = OnCalendarDay;
-        Clock.Started += OnClockStartedLoadCalendar;
+        // After Init: the clock's start runs its handlers in order, and Init's waits until the clients have allocated their instruments.
+        // Why only a backtest: live, Calendar.exe publishes; the rings are cleared since an earlier run's may still be mapped (see Spec.md "Calendar")
+        if (Clock.Mode == ClockMode.Simulation)
+        {
+            CalendarRings calendarRings = new(ServerContext, Access.Write);
+            calendarRings.Clear();
+            new CalendarPublisher(ServerContext, calendarRings);
+        }
     }
     public bool OpenConsoleForLogger { get; set; } = false;
     private void StartLoggingServer(string loggingName)
@@ -1750,80 +1759,63 @@ public class ServerSimulator
         }
     }
 
-    // Applies each loaded record's schedule (see spec.txt): a change at or before the run's start is the header's value now, written
-    // at once; a later one before the run's end is a reminder. Why bounded: a pending reminder past End would drag the last tick past End.
-    private void ApplySchedules(Timestamp begin)
+    // Sets each loaded future's front month (see spec.txt): front from its product's previous future's last trade until its own,
+    // by last-trade dates alone. The value at the run's start is written at once; a flip inside the run is a reminder.
+    private void SetFrontMonths(Timestamp begin)
     {
+        // Step 1: each product's futures, in last-trade order (a product folder is loaded whole)
+        Dictionary<string, List<int>> futureInstrumentHeaderIdsByProduct = new Dictionary<string, List<int>>();
         for (int instrumentHeaderId = 0; instrumentHeaderId < _instrumentDetailsByInstrumentHeaderId.Count; instrumentHeaderId++)
         {
-            // Step 1: what has already happened, in one write
             InstrumentDetails instrumentDetails = _instrumentDetailsByInstrumentHeaderId[instrumentHeaderId];
-            ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
-            InstrumentHeader256 changedHeader256 = header256Entry.Read();
-            foreach (InstrumentDetail instrumentDetail in instrumentDetails.Schedule)
-                if (instrumentDetail.Timestamp <= begin)
-                    InstrumentDetails.ApplyScheduled(instrumentDetail, ref changedHeader256);
-            header256Entry.Write(changedHeader256);
+            if (instrumentDetails.Future == null)
+                continue;
+            string product = $"{instrumentDetails.Definition.Exchange} {instrumentDetails.Definition.Root}";
+            if (!futureInstrumentHeaderIdsByProduct.TryGetValue(product, out List<int>? futureInstrumentHeaderIds))
+                futureInstrumentHeaderIdsByProduct[product] = futureInstrumentHeaderIds = new List<int>();
+            futureInstrumentHeaderIds.Add(instrumentHeaderId);
+        }
 
-            // Step 2: what happens during the run
-            foreach (InstrumentDetail instrumentDetail in instrumentDetails.Schedule)
+        // Step 2: each future's window, from the previous future's last trade to its own
+        foreach (List<int> futureInstrumentHeaderIds in futureInstrumentHeaderIdsByProduct.Values)
+        {
+            futureInstrumentHeaderIds.Sort(CompareByLastTrade);
+            Timestamp _previousLastTradeTimestamp = Timestamp.MinValue;
+            foreach (int instrumentHeaderId in futureInstrumentHeaderIds)
             {
-                if (instrumentDetail.Timestamp <= begin || instrumentDetail.Timestamp >= Clock.End)
-                    continue;
-                int scheduledInstrumentHeaderId = instrumentHeaderId;   // Why: a for counter is one variable for every iteration, so a lambda over it would see only the last
-                Clock.AddReminder(new Reminder(instrumentDetail.Timestamp, timestamp => ApplyScheduled(scheduledInstrumentHeaderId, instrumentDetail)));
+                Timestamp lastTradeTimestamp = GetLastTradeTimestamp(instrumentHeaderId);
+                SetFrontMonth(instrumentHeaderId, isFrontMonth: _previousLastTradeTimestamp <= begin && begin < lastTradeTimestamp);
+                AddFrontMonthReminder(instrumentHeaderId, _previousLastTradeTimestamp, begin, isFrontMonth: true);
+                AddFrontMonthReminder(instrumentHeaderId, lastTradeTimestamp, begin, isFrontMonth: false);
+                _previousLastTradeTimestamp = lastTradeTimestamp;
             }
         }
     }
 
-    // Publishes one scheduled change, as every header change is written: read the row, change the copy, write it back.
-    private void ApplyScheduled(int instrumentHeaderId, InstrumentDetail instrumentDetail)
+    private Timestamp GetLastTradeTimestamp(int instrumentHeaderId) => _instrumentDetailsByInstrumentHeaderId[instrumentHeaderId].Future!.Value.LastTradeTimestamp;
+
+    // Last trade first; a tie keeps load order (the catalog's file order), as the catalog's own timeline did
+    private int CompareByLastTrade(int leftInstrumentHeaderId, int rightInstrumentHeaderId)
+    {
+        int lastTradeComparison = GetLastTradeTimestamp(leftInstrumentHeaderId).CompareTo(GetLastTradeTimestamp(rightInstrumentHeaderId));
+        return lastTradeComparison != 0 ? lastTradeComparison : leftInstrumentHeaderId.CompareTo(rightInstrumentHeaderId);
+    }
+
+    // A flip inside the run. Why bounded: a pending reminder past End would drag the last tick past End.
+    private void AddFrontMonthReminder(int instrumentHeaderId, Timestamp timestamp, Timestamp begin, bool isFrontMonth)
+    {
+        if (timestamp <= begin || timestamp >= Clock.End)
+            return;
+        Clock.AddReminder(new Reminder(timestamp, reminderTimestamp => SetFrontMonth(instrumentHeaderId, isFrontMonth)));
+    }
+
+    // Publishes one future's front month, as every header change is written: read the row, change the copy, write it back.
+    private void SetFrontMonth(int instrumentHeaderId, bool isFrontMonth)
     {
         ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
         InstrumentHeader256 changedHeader256 = header256Entry.Read();
-        InstrumentDetails.ApplyScheduled(instrumentDetail, ref changedHeader256);
+        changedHeader256.AsFuture().IsFrontMonth = isFrontMonth;
         header256Entry.Write(changedHeader256);
-    }
-
-    private CalendarEvent128[] _calendarEvent128s = [];   // every filed event the run's windows can show, in time order; loaded at the clock's start (clock thread)
-    private readonly Action<Timestamp> _onCalendarDay;    // OnCalendarDay, made once so each midnight's reminder allocates no delegate
-
-    // The calendar in a backtest, at the clock's start (warm-up): the allocated futures' dates from the catalog, with its schedule,
-    // filed; then every filed event the run's windows can show, loaded once (see Spec.md "Calendar").
-    private void OnClockStartedLoadCalendar(Timestamp begin)
-    {
-        // Why only a backtest: live the LoggingServer writes the calendar
-        if (Clock.Mode != ClockMode.Simulation)
-            return;
-
-        // Step 1: the allocated futures' dates, filed
-        List<CalendarEvent128> _contractEvent128s = new();
-        foreach (int instrumentId in ServerContext.InstrumentIds)
-        {
-            int instrumentHeaderId = ServerContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-            InstrumentHeader256 header256 = ServerContext.GetInstrumentHeader(instrumentHeaderId).Read();
-            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Future)
-                continue;
-            List<InstrumentDetail>? schedule = _instrumentDetailsByInstrumentHeaderId.TryGetValue(instrumentHeaderId, out InstrumentDetails? instrumentDetails) ? instrumentDetails.Schedule : null;
-            ContractEvent.AddContractEvents(in header256.AsFuture(), schedule, _contractEvent128s);
-        }
-        CalendarEventFiles.AppendCalendarEvents(ServerContext.DirectoryPath, _contractEvent128s);
-
-        // Step 2: every filed event the run's windows can show; an open-ended run reads every day from its start
-        Timestamp endDay = Clock.End == Timestamp.MaxValue ? Timestamp.MaxValue : CalendarEvents.GetWindowEnd(Clock.End);
-        _calendarEvent128s = CalendarEventFiles.ReadCalendarEvents(ServerContext.DirectoryPath, CalendarEvents.GetWindowStart(begin), endDay).ToArray();
-
-        // Step 3: the first window, then one at each midnight
-        OnCalendarDay(begin);
-    }
-
-    // Moves the window to now and sets the next midnight's reminder, within the run. No allocation: the events were loaded at the start.
-    private void OnCalendarDay(Timestamp now)
-    {
-        ServerContext.CalendarEvents.WriteWindow(_calendarEvent128s, now);
-        Timestamp nextDay = now.Date.AddDays(1);
-        if (nextDay < Clock.End)
-            Clock.AddReminder(new Reminder(nextDay, _onCalendarDay));
     }
 
     public void Init()
@@ -1864,7 +1856,7 @@ public class ServerSimulator
     {
         // Why here and not the constructor: the scenario loads every product after this call but before the clock starts,
         // and Init's own Started handler is registered first, so by ours the admin drain is done and every header is published.
-        Clock.Started += ApplySchedules;
+        Clock.Started += SetFrontMonths;
         _server.Connect();
     }
 
@@ -1934,17 +1926,13 @@ public class ServerSimulator
                     ref readonly MarketByPrice update = ref MemoryMarshal.AsRef<MarketByPrice>(src);
                     _server.OnMarketByPrice(in update, src);
                     break;
-                case (byte)TickType.TradingStatus:
-                    ref readonly TradingStatusUpdate tradingStatusUpdate = ref MemoryMarshal.AsRef<TradingStatusUpdate>(src);
-                    _server.OnTradingStatusUpdate(in tradingStatusUpdate);
+                case (byte)TickType.GenericTick:
+                    ref readonly Tick tick = ref MemoryMarshal.AsRef<Tick>(src);
+                    _server.OnGenericTick(in tick);
                     break;
                 case (byte)TickType.Trade:
                     ref readonly Trade trade = ref MemoryMarshal.AsRef<Trade>(src);
                     _server.OnTrade(in trade, src);
-                    break;
-                case (byte)TickType.Settlement:
-                    ref readonly Tick tick = ref MemoryMarshal.AsRef<Tick>(src);
-                    _server.WriteToInstrumentData(in tick);
                     break;
                 case (byte)OrderType.AheadOfOrder:
                     ref readonly AheadOfOrder aheadOfOrder = ref MemoryMarshal.AsRef<AheadOfOrder>(src);

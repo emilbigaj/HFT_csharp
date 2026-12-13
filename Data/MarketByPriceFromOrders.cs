@@ -23,7 +23,7 @@ public struct NoPriceLevelChanged : IPriceLevelChanged
 /// window (see Spec.md "Market by price from orders"). Feed thread only; hot path: no allocation after construction, no exceptions.
 public sealed class PriceLevelsByTicks
 {
-    public const int s_defaultWidth = 1 << 16;   // 65,536 ticks: a day's resting prices of every CME future measured fit
+    public const int s_defaultWidth = 1 << 17;   // 131,072 ticks: at 65,536, NQ's asks near 35,000 overflowed the far-price list (see Spec.md "Market by price from orders")
     public const int s_defaultOutlierCapacity = 64;
 
     public readonly Side Side;

@@ -904,32 +904,80 @@ public class Server : IDisposable
         _instrumentData[instrumentId]!.Recover();
     }
 
-    // Broadcast a trade/settlement tick verbatim to the instrument's ring.
+    // Broadcast a trade or a generic tick verbatim to the instrument's ring.
     public void WriteToInstrumentData<T>(in T tick) where T : unmanaged
     {
         ref readonly TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in tick, 1)));
         _instrumentData[tickHeader.InstrumentId]?.Write(in tick);
     }
 
-    public void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
+    // Moves the instrument's status; the exchange closing it ends its session: its product group's message-efficiency day and its fills count (see Spec.md)
+    private void OnTradingStatusUpdate(ref InstrumentHeader instrumentHeader, in TradingStatusUpdate tradingStatusUpdate)
     {
-        int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tradingStatusUpdate.TickHeader.InstrumentId).GetReadonlyRef();
-        ref InstrumentHeader256 instrumentHeader = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
-        ref InstrumentHeader header = ref instrumentHeader.AsInstrumentHeader();
-        if (header.TradingStatus != tradingStatusUpdate.TradingStatus)
+        if (instrumentHeader.TradingStatus != tradingStatusUpdate.TradingStatus)
         {
             // Why: the time before the status, so a reader that sees the new status sees its time (see Spec.md)
-            header.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
-            Volatile.Write(ref Unsafe.As<TradingStatus, byte>(ref header.TradingStatus), (byte)tradingStatusUpdate.TradingStatus);
+            instrumentHeader.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
+            Volatile.Write(ref Unsafe.As<TradingStatus, byte>(ref instrumentHeader.TradingStatus), (byte)tradingStatusUpdate.TradingStatus);
         }
-        WriteToInstrumentData(in tradingStatusUpdate);
-
-        // The exchange closing the instrument ends its session: its product group's message-efficiency day and its fills count (see Spec.md)
-        if (tradingStatusUpdate.TradingStatus == TradingStatus.Closed)
+        if (tradingStatusUpdate.TradingStatus.IsClosed())
         {
-            EndMessageEfficiencyDay(in instrumentHeader.AsInstrumentHeader(), in tradingStatusUpdate);
+            EndMessageEfficiencyDay(in instrumentHeader, in tradingStatusUpdate);
             _riskLayer.OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
         }
+    }
+
+    // Moves one side of the price band; a deleted limit leaves that side unbounded
+    private static void OnPriceLimitUpdate(ref InstrumentHeader instrumentHeader, in PriceLimitUpdate priceLimitUpdate)
+    {
+        bool isUpperPriceLimit = priceLimitUpdate.Side == Side.Buy;
+        ref int ticksBound = ref isUpperPriceLimit ? ref instrumentHeader.UpperTicksBound : ref instrumentHeader.LowerTicksBound;
+        int unboundedTicks = isUpperPriceLimit ? int.MaxValue : int.MinValue;
+        Volatile.Write(ref ticksBound, priceLimitUpdate.StatisticHeader.IsDeleted ? unboundedTicks : priceLimitUpdate.Ticks);
+    }
+
+    // Moves the price grid when the tick says a new one; a day's restatement of the same grid changes nothing
+    private static void OnTickSizeUpdate(ref InstrumentHeader256 instrumentHeader256, in TickSizeUpdate tickSizeUpdate)
+    {
+        if (instrumentHeader256.AsInstrumentHeader().TickSize == tickSizeUpdate.TickSize)
+            return;
+        // Why refused: a variable-tick instrument's grid is its rule's finest step and its bands are counted in it (see Spec.md "Tick bands")
+        if (!instrumentHeader256.TickBands.IsEmpty)
+            throw new InvalidDataException($"Server.OnTickSizeUpdate: tick size {tickSizeUpdate.TickSize} for instrument {tickSizeUpdate.TickHeader.InstrumentId}, which has tick bands, must not happen; the converter must not write one");
+        instrumentHeader256.AsInstrumentHeader().SetTickSize(tickSizeUpdate.TickSize);
+    }
+
+    /// Publishes a generic tick; one that changes the instrument's header changes it first, so a reader that sees the tick sees
+    /// its header (see Spec.md "Generic ticks").
+    public void OnGenericTick(in Tick tick)
+    {
+        // Step 1: the instrument's header
+        int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tick.TickHeader.InstrumentId).GetReadonlyRef();
+        ref InstrumentHeader256 instrumentHeader256 = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        ref InstrumentHeader instrumentHeader = ref instrumentHeader256.AsInstrumentHeader();
+
+        // Step 2: what the tick changes in it
+        switch (tick.TickHeader.GenericTickType)
+        {
+            case GenericTickType.TradingStatus:
+                OnTradingStatusUpdate(ref instrumentHeader, in tick.As<TradingStatusUpdate>());
+                break;
+            case GenericTickType.PriceLimit:
+                OnPriceLimitUpdate(ref instrumentHeader, in tick.As<PriceLimitUpdate>());
+                break;
+            case GenericTickType.ImpliedMatchingStatus:
+                Volatile.Write(ref instrumentHeader.IsImpliedMatching, tick.As<ImpliedMatchingStatusUpdate>().IsImpliedMatching);
+                break;
+            case GenericTickType.ShortSaleStatus:
+                Volatile.Write(ref Unsafe.As<ShortSaleStatus, byte>(ref instrumentHeader256.AsStock().ShortSaleStatus), (byte)tick.As<ShortSaleStatusUpdate>().ShortSaleStatus);
+                break;
+            case GenericTickType.TickSize:
+                OnTickSizeUpdate(ref instrumentHeader256, in tick.As<TickSizeUpdate>());
+                break;
+        }
+
+        // Step 3: to the instrument's subscribers
+        WriteToInstrumentData(in tick);
     }
 
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the

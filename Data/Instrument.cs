@@ -12,7 +12,6 @@ using Tools;
 namespace Data;
 
 [StructLayout(LayoutKind.Sequential, Size = 4)]
-[RegisterJson]
 public struct Header<T> where T : Enum
 {
     // NOT readonly, deliberately. Json.Options sets IncludeFields, and System.Text.Json will happily
@@ -48,6 +47,22 @@ public enum SettlementType : byte
     Unknown = 0,
     Cash = 1,
     Physical = 2,
+}
+
+// What a contract trades in: CME's product complex (MDP3 tag 462 UnderlyingProduct, Databento's underlying_product), whose
+// numbers these are, so a CME definition's value is cast. CME files its crypto futures under Equity. A wire value: never
+// renumber (see Spec.md "Asset class").
+[RegisterJson]
+public enum AssetClass : byte
+{
+    Unknown = 0,          // not stamped: a catalog record from before 2026-12-08, or CME's 255 with no underlying to take it from
+    Agriculture = 2,      // grains, oilseeds, livestock, dairy, lumber
+    Forex = 4,            // currencies
+    Equity = 5,           // equity indices, and CME's crypto futures
+    Other = 12,           // freight, fertiliser, what CME has no complex for
+    InterestRate = 14,
+    Energy = 16,
+    Metal = 17,
 }
 
 // When an option can be exercised; CME's tag 1194 numbers. A wire value: never renumber.
@@ -102,9 +117,9 @@ public struct InstrumentDefinition()
 }
 
 /// What every published header starts with: the catalog's definition, then the run time: what the server stamps (ids, CoreGroup,
-/// trading status, fees) and the price grid now. A value that changes over a contract's life (TickSize, IsFrontMonth) has its
-/// listing value and timeline in the catalog and its current value here, applied by whoever runs the clock: the server live,
-/// the simulator in a backtest (see Spec.md "Instrument definitions").
+/// trading status, fees) and the price grid now. A value that changes over a contract's life holds its current value here: the
+/// tick size from a TickSize generic tick (the catalog has the listing value), a future's front month from last-trade dates in a
+/// backtest; live, the C++ server sets both from CME (see Spec.md "Instrument definitions").
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]
 [RegisterJson]
 public struct InstrumentHeader()
@@ -116,17 +131,15 @@ public struct InstrumentHeader()
     public byte CoreGroupId;                     // @64
     public TradingStatus TradingStatus;          // @65
     public sbyte ProductGroupId;                 // @66: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-    private byte _reserved0;                     // @67
-    private byte _reserved1;
-    private byte _reserved2;
-    private byte _reserved3;
-    private byte _reserved4;                     // @71
-    public Timestamp TradingStatusTimestamp;     // @72: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
-    public double TickSize;                      // @80: the price grid now: the catalog's listing value, moved by its schedule (see Spec.md "Prices and ticks")
-    public double InverseTickSize;               // @88: 1 / TickSize, written with it by SetTickSize only
-    public Fee ExchangeMakerFee;                 // @96: the exchange's fee when our order was the passive one. The server's Fees file
-    public Fee ExchangeTakerFee;                 // @105: the exchange's fee when our order took liquidity
-    public Fee ClearingFee;                      // @114: the clearing fee
+    public bool IsImpliedMatching;               // @67: the exchange makes implied prices in this book now; false until the feed says. Server only
+    public int UpperTicksBound = int.MaxValue;   // @68: the exchange's daily price band now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
+    public int LowerTicksBound = int.MinValue;   // @72: nothing trades below it; MinValue none. Server only
+    public Timestamp TradingStatusTimestamp;     // @76: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
+    public double TickSize;                      // @84: the price grid now: the catalog's listing value, moved by its schedule (see Spec.md "Prices and ticks")
+    public double InverseTickSize;               // @92: 1 / TickSize, written with it by SetTickSize only
+    public Fee ExchangeMakerFee;                 // @100: the exchange's fee when our order was the passive one. The server's Fees file
+    public Fee ExchangeTakerFee;                 // @109: the exchange's fee when our order took liquidity
+    public Fee ClearingFee;                      // @118: the clearing fee; ends @127
 
     /// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
     public void SetTickSize(double tickSize)
@@ -134,6 +147,10 @@ public struct InstrumentHeader()
         TickSize = tickSize;
         InverseTickSize = (double)(1.0m / (decimal)tickSize);
     }
+
+    /// The grid tick nearest this price.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly int RoundToTicks(double price) => (price * InverseTickSize).RoundToInt();
 
     [JsonIgnore]   // derived: PointValue and TickSize are the facts
     public readonly double TickValue => Definition.PointValue * TickSize;   // what one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50)
@@ -148,8 +165,8 @@ public struct FutureDefinition()
     public Timestamp FirstPositionTimestamp;     // @8: the open of its first position (intention) day; MinValue when there is none (cash-settled)
     public ContractPeriod Contract;              // @16: its own period (CME tag 200): a month, or the day of a daily or weekly; the name's contract part; 8 bytes
     public SettlementType SettlementType;        // @24
-    private byte _reserved0;                     // @25
-    private byte _reserved1;
+    public AssetClass AssetClass;                // @25: what it trades in (CME tag 462)
+    private byte _reserved1;                     // @26
     private byte _reserved2;
     private byte _reserved3;
     private byte _reserved4;
@@ -174,8 +191,8 @@ public struct OptionDefinition()
     public OptionType OptionType;                // @24
     public ExerciseType ExerciseType;            // @25
     public SettlementType SettlementType;        // @26
-    private byte _reserved0;                     // @27
-    private byte _reserved1;
+    public AssetClass AssetClass;                // @27: CME tag 462, or its underlying's where CME gives none
+    private byte _reserved1;                     // @28
     private byte _reserved2;
     private byte _reserved3;
     private byte _reserved4;                     // @31
@@ -231,8 +248,8 @@ public struct TickBand
 }
 
 /// The current bands of an instrument's variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can
-/// mirror around zero (CME rules 17 and 18 have four levels a side from 2026-06-28). They change over time, so they are run time:
-/// dated TickBands entries in the catalog's schedule, applied by whoever runs the clock. Empty for a fixed grid. The last 64
+/// mirror around zero (CME rules 17 and 18 have four levels a side from 2026-06-28). Only options have a rule, and options are not
+/// replayed, so the catalog's TickBands are copied in when the header is built (see Spec.md "Tick bands"). Empty for a fixed grid. The last 64
 /// bytes of every type's 256-byte row, after the longest type header (LeggedHeader, 184). Read on the hot path.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 public struct TickBands
@@ -368,7 +385,7 @@ public struct FutureHeader
 {
     public InstrumentHeader InstrumentHeader;    // @0
     public FutureDefinition Future;              // @128: the catalog's
-    public bool IsFrontMonth;                    // @160: the current value of the catalog's front-month timeline, applied by whoever runs the clock
+    public bool IsFrontMonth;                    // @160: live from CME's lead-month list; in a backtest from last-trade dates (ServerSimulator.SetFrontMonths)
 
     public readonly FutureSymbology Symbology => Future.NewSymbology(in InstrumentHeader.Definition);
 }
@@ -385,13 +402,14 @@ public struct OptionHeader
     public readonly OptionSymbology Symbology => Option.NewSymbology(in InstrumentHeader.Definition);
 }
 
-/// A stock's row: 168 bytes.
+/// A stock's row: 169 bytes.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct StockHeader
 {
     public InstrumentHeader InstrumentHeader;    // @0
     public StockDefinition Stock;                // @128: the catalog's
+    public ShortSaleStatus ShortSaleStatus;      // @168: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
 
     public readonly StockSymbology Symbology => Stock.NewSymbology(in InstrumentHeader.Definition);
 }
@@ -469,7 +487,7 @@ public struct LeggedHeader
 public delegate void MarketByPriceDeltaEvent(in MarketByPrice delta, ReadOnlySpan<byte> bytes);
 
 public delegate void TradeEvent(in Trade trade, ReadOnlySpan<byte> bytes);
-public delegate void SettlementEvent(in Settlement settlement);
+public delegate void GenericTickEvent(in Tick tick);
 public delegate void TradingStatusUpdateEvent(in TradingStatusUpdate tradingStatusUpdate);
 
 public abstract class Instrument
@@ -539,16 +557,19 @@ public abstract class Instrument
         TradeChanged?.Invoke(in trade, bytes);
     }
 
-    public event SettlementEvent? SettlementChanged;
+    public event GenericTickEvent? GenericTickChanged;
 
-    public void OnSettlement(in Settlement settlement)
+    /// A generic tick from the feed: a trading status first moves this instrument's own; every one then goes to GenericTickChanged.
+    public void OnGenericTick(in Tick tick)
     {
-        SettlementChanged?.Invoke(in settlement);
+        if (tick.TickHeader.GenericTickType == GenericTickType.TradingStatus)
+            OnTradingStatusUpdate(in tick.As<TradingStatusUpdate>());
+        GenericTickChanged?.Invoke(in tick);
     }
 
     public event TradingStatusUpdateEvent? TradingStatusUpdateEvent;
     private TradingStatus _tradingStatus = TradingStatus.Unknown;
-    public void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
+    private void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
     {
         if (_tradingStatus != tradingStatusUpdate.TradingStatus)
         {

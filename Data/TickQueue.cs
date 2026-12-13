@@ -468,7 +468,7 @@ namespace Data
                     dst = new Span<byte>(writePtr + sizeof(int), bytesNeeded);
                     ref TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(_header.AsSpan());
 
-                    if (tickHeader.TickType.IsTick())
+                    if (tickHeader.TickType == TickType.GenericTick)
                     {
                         _header.AsSpan().Slice(0, Unsafe.SizeOf<Tick>()).CopyTo(dst);
                         ReadTick(dst);

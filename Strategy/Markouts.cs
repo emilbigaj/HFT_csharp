@@ -183,7 +183,7 @@ public sealed class Markouts
     /// At the close, drops every observation still pending: the next quote belongs to another session.
     private void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
     {
-        if (tradingStatusUpdate.TradingStatus == TradingStatus.Closed)
+        if (tradingStatusUpdate.TradingStatus.IsClosed())
             DropPendingBefore(_filledCount);
     }
 

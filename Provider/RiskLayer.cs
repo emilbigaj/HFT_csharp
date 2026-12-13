@@ -74,7 +74,7 @@ public class RiskLayer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Bitset64 ValidateInstrument(int strategyId, int instrumentId)
+    public Bitset64 ValidateInstrument(int strategyId, int instrumentId, Venue venue)
     {
         Bitset64 orderRejectedReasons = new Bitset64();
         ref readonly ServerHeader serverHeader = ref _context.ServerHeader.GetReadonlyRef();
@@ -94,7 +94,7 @@ public class RiskLayer
 
         Instrument instrument = _context.GetInstrument(instrumentId);
 
-        if (!MaySend(instrument.Header.TradingStatus, OrderTargetAction.Create))
+        if (!MaySend(instrument.Header.TradingStatus, venue, OrderTargetAction.Create))
         {
             orderRejectedReasons.Set((int)GetNotInSessionReason(in instrument.Header));
         }
@@ -102,14 +102,18 @@ public class RiskLayer
         return orderRejectedReasons;
     }
 
-    // Whether an exchange in this status takes this action: Open and Auction anything, Halted a cancel only, Closed and Unknown nothing (see Spec.md).
+    // Whether this venue in this status takes this action: its row of TradingRules (see Spec.md "Trading status").
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool MaySend(TradingStatus tradingStatus, OrderTargetAction orderTargetAction) => tradingStatus switch
+    public static bool MaySend(TradingStatus tradingStatus, Venue venue, OrderTargetAction orderTargetAction)
     {
-        TradingStatus.Open or TradingStatus.Auction => true,
-        TradingStatus.Halted => orderTargetAction == OrderTargetAction.Cancel,
-        _ => false,
-    };
+        ref readonly TradingRules tradingRules = ref TradingRules.s_tradingRulesByVenue[(int)venue];
+        return orderTargetAction switch
+        {
+            OrderTargetAction.Create => tradingRules.CanSendOrder(tradingStatus),
+            OrderTargetAction.Cancel => tradingRules.CanCancelOrder(tradingStatus),
+            _ => tradingRules.CanModifyOrder(tradingStatus),   // Replace and Reduce
+        };
+    }
 
     // How long after an instrument's status changes a session refusal counts as an order sent before the change was known (see Spec.md).
     public static Duration NotInSessionInFlightWindow { get; set; } = Duration.FromSeconds(1);
@@ -339,7 +343,7 @@ public class RiskLayer
     // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
     public void OnTradingStatusUpdate(in TradingStatusUpdate tradingStatusUpdate)
     {
-        if (tradingStatusUpdate.TradingStatus == TradingStatus.Closed)
+        if (tradingStatusUpdate.TradingStatus.IsClosed())
             OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
     }
 
@@ -398,7 +402,7 @@ public class RiskLayer
             // 3. Validate Creation Logic
             if (orderTarget.OrderTargetAction == OrderTargetAction.Create) // check slot is vacant
             {
-                if (!(orderRejectedReasons = ValidateInstrument(strategyId, instrumentId)).IsEmpty)
+                if (!(orderRejectedReasons = ValidateInstrument(strategyId, instrumentId, orderTarget.Venue)).IsEmpty)
                 {
                     return false;
                 }

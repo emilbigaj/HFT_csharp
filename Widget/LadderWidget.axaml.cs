@@ -69,7 +69,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     };
     private int _writeCacheIndex = 0;
 
-    private readonly HashMap<int, ArrayList<OrderQuantity>> _myOrderQuantitiesByTicks = new();
+    private readonly Dictionary<int, List<OrderQuantity>> _myOrderQuantitiesByTicks = new();
 
     // One price's orders by side, fewest ahead first
     private readonly List<OrderQuantity> _buyOrderQuantities = new();
@@ -217,17 +217,13 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         List<RenderedLadderRow> writeCache = _renderedLadderRowCaches[_writeCacheIndex];
 
         // Step 2: my active orders on this instrument, by price
-        using (ArrayList<ArrayList<OrderQuantity>> myOrderQuantityLists = _myOrderQuantitiesByTicks.CopyValues())
-        {
-            foreach (ArrayList<OrderQuantity> myOrderQuantities in myOrderQuantityLists)
-                myOrderQuantities.Dispose();
-        }
         _myOrderQuantitiesByTicks.Clear();
         foreach ((OrderState orderState, OrderTarget orderTarget) in _context.EnumerateOrders(Instrument.InstrumentId))
         {
             if (orderState.OrderStateStatus != OrderStateStatus.Active)
                 continue;
-            ArrayList<OrderQuantity> myOrderQuantities = _myOrderQuantitiesByTicks.GetOrAdd(orderState.OrderProfile.Ticks, _ => new ArrayList<OrderQuantity>());
+            if (!_myOrderQuantitiesByTicks.TryGetValue(orderState.OrderProfile.Ticks, out List<OrderQuantity>? myOrderQuantities))
+                _myOrderQuantitiesByTicks[orderState.OrderProfile.Ticks] = myOrderQuantities = new List<OrderQuantity>();
             myOrderQuantities.Add(new OrderQuantity(orderState.OrderHeader.OrderId, orderState.WorkingQuantity, Math.Abs(orderState.QuantityAhead)));
         }
 
@@ -267,12 +263,12 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         });
     }
 
-    /// The brush a trading status shows in: green open, amber in an auction, red halted, gray closed or never stamped.
+    /// The brush a trading status shows in: green open, red halted, paused or suspended, amber in an auction, gray closed or never stamped.
     private static IBrush GetTradingStatusBrush(TradingStatus tradingStatus) => tradingStatus switch
     {
         TradingStatus.Open => s_tradingStatusOpenBrush,
-        TradingStatus.Auction => s_tradingStatusAuctionBrush,
-        TradingStatus.Halted => s_tradingStatusHaltedBrush,
+        TradingStatus.Halted or TradingStatus.Paused or TradingStatus.Suspended => s_tradingStatusHaltedBrush,
+        _ when tradingStatus.IsAuction() => s_tradingStatusAuctionBrush,
         _ => s_tradingStatusClosedBrush,
     };
 
@@ -296,7 +292,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         // Step 1: my orders at this price by side, fewest ahead first
         _buyOrderQuantities.Clear();
         _sellOrderQuantities.Clear();
-        if (_isShowingMyOrders && _myOrderQuantitiesByTicks.TryGetValue(ticks, out ArrayList<OrderQuantity> myOrderQuantities))
+        if (_isShowingMyOrders && _myOrderQuantitiesByTicks.TryGetValue(ticks, out List<OrderQuantity>? myOrderQuantities))
         {
             foreach (OrderQuantity orderQuantity in myOrderQuantities)
             {

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\HFT.targets" />
+
+	<!-- Calendar.exe live; Simulator, Strategy, Widget and Mirror reference it for the event types, the rings and the publisher -->
+	<ItemGroup>
+		<ProjectReference Include="..\Data\Data.csproj" />
+		<ProjectReference Include="..\Provider\Provider.csproj" />
+		<ProjectReference Include="..\Socket\Socket.csproj" />
+		<ProjectReference Include="..\Tools\Tools.csproj" />
+	</ItemGroup>
+
+</Project>

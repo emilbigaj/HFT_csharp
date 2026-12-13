@@ -542,6 +542,17 @@ public sealed class Regression
         SolveBetas();
     }
 
+    /// The target the betas give for these inputs, without adding them: the regression's theoretical point. NaN until the betas
+    /// solve. Hot path: no allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double GetPoint(ReadOnlySpan<double> inputs)
+    {
+        double _point = 0.0;
+        for (int inputIndex = 0; inputIndex < InputCount; inputIndex++)
+            _point += _betas[inputIndex] * inputs[inputIndex];
+        return _point;
+    }
+
     /// Lays the pairs' covariances out as (the inputs' covariance matrix) · betas = (each input's covariance with
     /// the target) and solves it. Leaves NaN betas while it cannot be solved.
     private void SolveBetas()

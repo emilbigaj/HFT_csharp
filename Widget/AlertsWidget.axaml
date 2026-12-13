@@ -1,0 +1,36 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Widget"
+             x:Class="Widget.AlertsWidget"
+             x:DataType="local:WidgetAlert">
+
+	<UserControl.Styles>
+		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
+	</UserControl.Styles>
+
+	<Grid>
+		<!-- No RowHeight, unlike the other grids: an exception's message is its stack trace, so its row grows to show every line -->
+		<DataGrid x:Name="AlertsGrid"
+                  ScrollViewer.VerticalScrollBarVisibility="Visible"
+                  ScrollViewer.HorizontalScrollBarVisibility="Visible"
+                  ScrollViewer.AllowAutoHide="False"
+                  AutoGenerateColumns="False"
+                  CanUserSortColumns="True"
+                  CanUserResizeColumns="True"
+                  CanUserReorderColumns="True"
+                  IsReadOnly="True"
+                  GridLinesVisibility="All"
+                  HeadersVisibility="Column">
+
+			<DataGrid.Columns>
+				<DataGridTextColumn Header="Time (UTC)" Binding="{Binding Timestamp}" SortMemberPath="Timestamp" Width="Auto"/>
+				<DataGridTextColumn Header="Type" Binding="{Binding Type}" SortMemberPath="Type" Width="Auto"/>
+				<DataGridTextColumn Header="Symbol" Binding="{Binding Symbol}" SortMemberPath="Symbol" Width="Auto"/>
+				<DataGridTextColumn Header="Action" Binding="{Binding OrderTargetAction}" SortMemberPath="OrderTargetAction" Width="Auto"/>
+				<DataGridTextColumn Header="Source" Binding="{Binding OrderRejectedSource}" SortMemberPath="OrderRejectedSource" Width="Auto"/>
+				<DataGridTextColumn Header="Reasons" Binding="{Binding OrderRejectedReasons}" SortMemberPath="OrderRejectedReasons" Width="Auto"/>
+				<DataGridTextColumn Header="Message" Binding="{Binding Message}" SortMemberPath="Message" Width="Auto"/>
+			</DataGrid.Columns>
+		</DataGrid>
+	</Grid>
+</UserControl>

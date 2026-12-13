@@ -4,6 +4,7 @@
 
 
 	<ItemGroup>
+    <ProjectReference Include="..\Calendar\Calendar.csproj" />
     <ProjectReference Include="..\Chart\Chart.csproj" />
     <ProjectReference Include="..\Data\Data.csproj" />
     <ProjectReference Include="..\Execution\Execution.csproj" />

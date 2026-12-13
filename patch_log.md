@@ -4,6 +4,646 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-13 — Algo behaviour reasons: SessionClose, WeekClose, SessionOpen, DailyStopLoss
+
+- `Execution/Order.cs`: `AlgoBehaviourReason.EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; new
+  `SessionOpen` and `DailyStopLoss`; and every reason is renumbered into groups, in this order: the strategy (Initializing 0),
+  the market (1-5), the calendar (SessionOpen 6 … FlatBy 10), scheduled events (11-14), risk (DailyStopLoss 15).
+- Why: the user's names and the user's "logical order". The widget's `BehavioursString` lists reasons by bit, so it now
+  reads in that order. Nothing used a number: the one cast turns a bit index into its name.
+- Breaks: a row's bits mean other reasons than before, so a reader and a writer on different builds name them wrongly
+  (rows are reset at `AllocatePosition`, so nothing persisted is affected). A JSON record or log that wrote the old names no
+  longer reads back. C++ reads the row only (handoff P75 updated with the new numbers): deploy together.
+
+---
+
+## 2026-12-13 — Catalog schedule removed: tick size is a generic tick, the front month comes from last trades
+
+- `Data/InstrumentDetails.cs`: `Schedule`, `Replayed`, `ApplyScheduled` and the `InstrumentDetail` entry family (the base,
+  `InstrumentDetail<T>` and the Double, String, MatchRule, Bool and TickBands leaves) are deleted. `MatchRule` is a fixed
+  catalog field, a 20-byte struct that fits a generic tick's payload (`MatchType`, new `IsOnSheet`, `IsLevelingEnabled`,
+  three byte percents, two reserved bytes, then three ints: two minimums and the top maximum); `ProRataPercent` is kept
+  because two sheet rows have FIFO 20 and a blank pro-rata.
+  `TickBands` is a fixed catalog array that `NewInstrumentHeader256` copies into the header.
+- `Data/GenericTick.cs`: `GenericTickType.TickSize` (203) and `TickSizeUpdate` (`TickSize` @32, double, 64 bytes).
+  `Provider/Server.cs`: `OnTickSizeUpdate` moves the grid only when the value differs, and throws on an instrument with tick
+  bands; the tick is published every time, like the other generic ticks.
+- `Simulator/ServerSimulator.cs`: `ApplySchedules` is replaced by `SetFrontMonths` (Databento's rule: per exchange and root,
+  each future is front from the previous one's last trade until its own; flags at the run's start written at once, a Clock
+  reminder per flip inside the run).
+- Comments on `TickBands`, `InstrumentHeader` and `FutureHeader.IsFrontMonth` say where each value now comes from. The wrong
+  claim that front months were derived "where daily volume crosses" went with `Replayed`.
+- Why: the user's call, less code. A schedule carried three things. Tick size changes about 100 times a year, and only
+  between sessions, so a daily-restated generic tick is enough because backtests always start at a day's start. The front
+  month is a rule over dates already in the catalog. Nothing replays a match rule or tick-band change: the match rule is one
+  sheet's snapshot that nothing reads, and tick bands are options-only, which are not replayed.
+- Verified (scratch, 2026-12-13): an old staged catalog file (SR3 Nov-23) loads, with `Schedule` ignored; its match rule
+  fills the struct (20 bytes) and round-trips; the rewrite has no `Schedule`. `SetFrontMonths`' rule matched the old
+  `IsFrontMonth` entries on 322 of 322 futures (ZC, ES, SR3, CL, ZN). Data, Provider, Simulator, Strategy, Testing, Widget,
+  Mirror, Workspace, Calendar and Logging build.
+- Breaks:
+  - Until the Databento converter writes `TickSize` generic ticks, a contract whose grid changed (STIR halvings) replays on
+    its listing grid.
+  - Old catalog records read `IsOnSheet` false, so the catalog wants a rewrite in the new shape (no `Schedule`, top-level
+    `TickBands` for options).
+  - The Databento codebase's front-month and schedule code (`DeriveFrontMonths`, `InstrumentDetailBool` and the like) no
+    longer builds against this tree.
+  - Live C++ must reserve type 203 (handoff P80). Not run in a backtest.
+
+---
+
+## 2026-12-12 — Trading status: one full list of exchange states, what each allows per venue in code; short-sale status an enum
+
+- `Data/GenericTick.cs`: `TradingStatus` grows from six coarse states to every state CME, the stock exchanges and options
+  venues send (Unknown 0, Open 1, Closed 2, PreOpen 3, Halted 4, AuctionNoCancel 5, Quoting 6, Paused 7, Suspended 8,
+  PreCross 9, Cross 10, Rotation 11, NewPriceIndication 12, PreClose 13, PostClose 14, NotAvailableForTrading 15). 0-5 keep
+  their numbers; 3 `Auction` is renamed `PreOpen`. `TradingStatusAction`, `TriState` and the record's `IsTrading`,
+  `IsQuoting` and action fields are deleted; `TradingStatusUpdate` is the state @32 and the reason @38, @33-@37 reserved.
+- New `TradingRules`: per venue, a 64-bit mask per question (send, modify, cancel), bit n = state n, in
+  `TradingRules.s_tradingRulesByVenue` (256 rows). CME's row (`Own`) is exactly the old rule; the stock exchanges' rows are
+  empty (allow nothing) until checked. New `TradingStatuses.IsAuction` and `IsClosed` for what does not depend on the venue.
+- `RiskLayer.MaySend(tradingStatus, venue, orderTargetAction)` reads the venue's row; `ValidateInstrument` takes the order's
+  venue; `Algo.Send` and the simulated exchange pass `OrderTarget.Venue`. The four `== TradingStatus.Closed` sites (server,
+  risk layer, markouts, simulator) are `IsClosed()`; the simulator's crossed-book guess publishes PreOpen; the ladder colours
+  every auction state amber and Paused and Suspended red.
+- `ShortSaleStatus` enum (Unknown 0, Allowed 1, AboveBestBidOnly 2) replaces the bool `IsShortSaleAllowed` on
+  `ShortSaleStatusUpdate` @32 and `StockHeader` @168.
+- Generic ticks: 14 Volatility, 15 Delta, 20 IndicativeClosePrice and 24-26 the auction collars are not kept, with their
+  records: none of the CME data or the five listing stock exchanges' two years carries a row. 11, 16 and 201 are kept. The
+  consolidated EQUS.SUMMARY feed is not used (the user).
+- Why: the user's design. A state the coarse list could not hold (a stock's quoting-only window, Nasdaq's limit-up/limit-down
+  pause, a suspension) now has a place, and the gate asks "can I send" instead of "is it open". The rules are in code, not in
+  the records, so a rule found wrong is fixed once and every recorded day replays with the fix, and the backtest converter and
+  the live feed handler do not each write CME's rules.
+- Breaks: a JSON record that wrote `"Auction"` by name no longer reads back. No file holds the deleted flags or action (the
+  Databento session: only old `.TradingStatus` files exist, bytes 33-63 zero). The Databento codebase's `StatusHistory.cs`
+  uses the deleted types, so its daily status converter does not build against this tree until its GenericTick rewrite
+  (awaiting the user's go in that session). Live C++ must map CME's NewPriceIndication, PreCross,
+  Cross, PostClose and NotAvailableForTrading to their own values (handoff P79). Data, Provider, Simulator, Strategy, Testing,
+  Widget, Mirror, Workspace, Calendar and Logging build. Not run in a backtest; not benchmarked (`MaySend` is one array load
+  and a shift where it was a switch).
+
+---
+
+## 2026-12-11 — Generic ticks: twelve exchange statistics not kept
+
+- `Data/GenericTick.cs`: removed `TradingSessionLowPrice` 4, `TradingSessionHighPrice` 5, `LowestOffer` 7, `HighestBid` 8,
+  `NetChange` 12, `Vwap` 13, `BlockVolume` 19, `MarketWideCircuitBreakerLevel1`-`3` 21-23, `VenueSpecificVolume` 101 and
+  `VenueSpecificPrice` 102, with their records (512 → 391 lines). Their numbers are never reused.
+- Why: the user's decision after the Databento session's census of every CME statistic, 2024-09-01 to 2026-12-07 (11.3
+  billion rows). 4/5/7/8 are computable from our own book and trades and are 8.8 billion of those rows; 12, 13, 19 and 21-23
+  are computable, covered by `TradingStatus`, or never sent; 101/102 have no defined meaning. `FixingPrice` and
+  `TradingSessionChange` are kept at the user's call. The stock and option candidates (11, 14-16, 20, 24-26, 201) wait for
+  tomorrow's downloads, kept only if those carry rows.
+- `Spec.md` "Generic ticks" and the C++ handoff P73 list the kept types; the C++ server must not send the cut ones.
+- Breaks nothing on disk: no `.GenericTick` file has been written yet. Simulator and Strategy build.
+
+---
+
+## 2026-12-11 — The catalog's match rule holds CME's allocation settings; Sessions, DerivedFields and IsDerived removed
+
+- `Data/InstrumentDetails.cs`: `MatchType` is now `MatchRule` (`MatchType` plus `TopPercent`, `TopMinimumLots`,
+  `TopMaximumLots`, `FifoPercent`, `ProRataPercent`, `ProRataMinimumLots`, `IsLevelingEnabled`: one per column of CME's
+  Globex Product Reference Sheet, percents whole), scheduled as one `InstrumentDetailMatchRule` entry (`ValueType`
+  "MatchRule"). Null when the sheet does not list the product, 0 or false for a blank cell. Asked for by the user through
+  the Databento session, which fills every missing catalog field in one pass. The sheet's rows settled the shape: the top
+  minimum and maximum are lots, the top percent is its own column (so no `IsTopOrderEnabled`), and there is no lead market
+  maker column (so no `LmmPercent`).
+- `ApplyScheduled` takes a `MatchRule` entry and changes no header field. Before, a scheduled `MatchType` had no case and
+  would have thrown in the simulator's schedule walk.
+- Removed: `Sessions` (read by nothing; trading hours come as `TradingStatusUpdate`), `DerivedFields` and
+  `InstrumentDetail.IsDerived` (read by nothing; the user decided rule-filled values need no flag).
+- Breaks: in a catalog file written before, the old top-level `"MatchType"`, `"Sessions"` and `"DerivedFields"` and an
+  entry's `"IsDerived"` are ignored on read (the match rule then reads Unknown), but a schedule entry with `ValueType`
+  "MatchType" no longer loads. The staged catalog is rewritten by the Databento session in the same pass. Verified in scratch: a record and a schedule entry round-trip
+  through JSON, an unread setting stays absent, and `ApplyScheduled` accepts the entry. Simulator builds, 0 warnings.
+- No C++ change: catalog only.
+
+---
+
+## 2026-12-11 — Implied trades: live publishes an overflowing trade at once; backtests keep the full list's label
+
+- Docs only: `Spec.md` "Implied trades" step 6, `Simulator/spec.txt` "Prints by Kind", the C++ handoff (P71 step 6 and
+  Overflow, P76 Publication marked superseded, new P78).
+- The user's decision in the ILink3 session replaces the 2026-12-07 wait: live, a trade entry whose order list continues in a
+  later packet goes out at once, its unlisted lots `Buy`/`Sell`, with no correction afterwards. The trade then moves the
+  book before CME's book messages (0.42 to 1.2 ms later on a sweep) instead of waiting about 10 µs for the list.
+- The user's decision here: backtests keep the full list's label. Copying live would make the simulator fill queues with
+  implied lots that never rested in the book; the converter would also need packet boundaries. Live and backtest labels
+  differ only on late entries (grains 340: 258 of 271 late entries in 40 hours had implied lots; 318: 3 of 6,095).
+- Breaks nothing: no code changes; the C++ side is ILink3's.
+
+---
+
+## 2026-12-10 — The order-built book spans 131,072 ticks: NQ backtests no longer stop on a good file
+
+- `Data/MarketByPriceFromOrders.cs`: `PriceLevelsByTicks.s_defaultWidth` is `1 << 17` (was `1 << 16`); its comment, which
+  said every CME future fit, now cites NQ. NQ keeps resting asks from about 140,000 ticks (NQ 35,000.00) up. When NQ
+  opened near 101,000 to 105,000, more than 64 of them lay past the array's edge and the book went not valid at the opening
+  snapshot: on 5 of 29 Databento NQ sessions (2026-11-22, 23, 25, 26, 27; 91 to 111 far asks), where the simulator threw
+  "the tick file is corrupt". At 131,072: 0 failed, at most 5 far asks and 9 far bids (MNQ never failed; 41 at most at
+  65,536). Live CME hit the same on 2026-12-07 and already passes 1 << 17; P77 makes it the one default. The book a
+  strategy reads is unchanged while valid; speed unchanged (NKD 18.1, EMD 18.2 ns an event at both widths); memory about
+  1 MB per instrument instead of 0.5 MB. Spec.md "Market by price from orders" (Width), Simulator/spec.txt, P66, P77.
+
+---
+
+## 2026-12-09 — The solution builds again: strategies build their own clients everywhere
+
+- `Strategy/Scenario.cs`: `Start` built the `AlertManager` from `Clients[0]` before `BuildStrategies`, but no scenario adds a
+  client in its Build methods any more (the strategies' constructors do, through `NewClient`), so every scenario would have
+  thrown at start. The `AlertManager` is now built right after `BuildStrategies`, still on `Clients[0]` (the first strategy's
+  client), so its workspace's Alerts widget shows the alerts as before. The extra `Clients[0].OrderRejected` subscription is
+  gone: `NewClient` already subscribes every client, so the first client's rejects alerted twice. The `Clients` and
+  `NewClient` comments no longer mention a scenario's own client; nor does `Strategy`'s constructor summary.
+- `Strategy/CMECoreGroupScenario.cs`: `SeedServerSettings("CME_Default")` deleted; the method never existed (not in git, not
+  in any repo under C:\Home\csharp\HFT) and no `CME_Default` server folder exists.
+- `Strategy/Program.cs`: starts `TemplateScenario`. Its `TestScenario` read Refinitiv ticks and the old `Z:\InstrumentDetails`
+  catalog (no definition sections, so it no longer loads) and its client named a server that was not its own; it is in git.
+- `Testing/Scenario.cs`, `Testing/Strategy.cs`: the removed `ClientName` override becomes a private `_clientDirectoryPath`
+  handed to `TestingStrategy`, whose constructor passes it on; the two `Clients.Add` lines are gone.
+- `Data/Instrument.cs` (`Header<T>`), `Calendar/CalendarEvent.cs` (`Bitset64<TEnum>`): `[RegisterJson]` removed. On an open
+  generic it generated nothing (SYSLIB1030); the closed types still get metadata through the structs that hold them.
+- The three "Reference to type 'Target' claims it is defined in 'Provider'" errors needed no fix: Testing compiled against the
+  last `Strategy.dll` that built (2026-12-07 09:45 UTC), from before `Target` moved to Execution.
+- The whole solution builds: 0 errors. Left as they were: `Testing/Make.cs` and `Testing/Test.cs` unused locals, the nullable
+  warning at `Widget/ChartWidget.axaml.cs:571`, the obsolete `Bitmap.Save` at `Workspace/WorkspaceRunner.cs:292`.
+- Breaks: a scenario outside HFT that still adds a client in a Build method no longer gets that client's rejects alerted
+  (it already fails to build on `Strategy`'s constructor). Not run: no scenario was started (the Z: catalog is still in the old
+  format and does not load).
+
+---
+
+## 2026-12-09 — Implied trades: implied lots exclude own-side legs; one order queue per event; the overflow wait decided
+
+- `Spec.md` "Implied trades", docs only (the rule runs in the Databento converter and the C++ server):
+  - Step 4: implied = the aggressor entry's size less its outright lots **and its own-side leg lots**. The size counts everyone
+    on the aggressor's side at the price, so own-side orders filled through the spreads were counted twice. ZL 2026-11-24: a
+    `Buy` of 5 listing three resting 1-lot bids is `ImpliedBuy` 2 + `LegSell` 3, not 5 + 3. Every entry prints exactly its
+    size. Found by the Databento session (98 ZL days), confirmed on the wire by the ILink3 session (19 entries in 40 hours on
+    340, none in 5.8 million on 318). ZL figures: implied 32,174 → 32,156; staging 32,111 → 32,093.
+  - Step 1: an event's orders are one queue (entries join its end, orders are dealt from its front), so a list can continue
+    in a message that carries new entries of its own (ZSF7 example). Template 48 has no aggressor-order field (checked in the
+    box's MDP3 schema); Databento lists the aggressor's own fill, first, only when it rested before.
+  - Step 5: the auction lot balance measured on the wire (2q both-sided, q one-sided, nothing between).
+  - Step 6 and Open: the user decided the wait on 2026-12-07 ("lets wait so the labels are correct"), relayed by ILink3.
+    Step 1's "first order is the aggressor's own" verified on ILink3's recordings: 6,150,966 aggressor entries on 340 and
+    318, never a resting order on the opposite side. Only the live parser deals the queue; Databento's rows already pair
+    each entry with its orders, so the converter needs nothing.
+- `cpp_alignment_report_2026-10-12.md`: P71 steps 1, 4 and 6, its bug check (the lots listed after the aggressor's own order
+  above the entry's quantity; an overflow order at another price is no longer refused) and its acceptance figure; new P76
+  with the three corrections and the bug counters at 0 on ILink3's recordings. Reviewed against the wire by ILink3, whose
+  three fixes are in (no live parser exists yet; Databento confirmed two ZSF7 levels, not nine; the example's price dropped,
+  as it was not in MDP3 units). No C++ reads the order list yet, so nothing built is affected.
+
+- `Strategy/Strategy.cs`: `GetFuture` and `GetFutureChain` take a `ContractPeriod contract` instead of `Timestamp maturity` and
+  `PeriodType` (the period comes from the contract). The rule is the root's futures of that period whose contract is that one or
+  later, nearest first; there is no last-trade check, so a contract that has stopped trading is still chosen. `GetFutureHeaderIds`
+  sorts by contract (a `SortedDictionary`) instead of trusting row order, and calls `AddProductSearch` itself (it was in both
+  callers). `GetNextMonth` is the first other row from the future's contract on, not `GetFuture` a nanosecond after its last trade.
+  Why: matching a month across products by last trade date fails where their rules differ (CL for HO Jan-27 gave CL Feb-27).
+- `Data/Symbology.cs`: `ContractPeriod.FromTimestamp`, the monthly period a moment falls in, UTC.
+- Callers: `Testing/Scenario.cs` (one `thisMonth` for all 13; MET/MBT's own `Timestamp thisMonth` deleted),
+  `Strategy/TemplateScenario.cs`, `Strategy/TemplateCoreGroupScenario.cs` pass `FromTimestamp(Clock.Now)`;
+  `Strategy/TemplateStrategy0.cs` takes meal and oil at `soybean.Contract`; `Strategy/Program.cs` at `FromTimestamp(SimulationEnd)`
+  (6E/6A/6J Jan-24, as before).
+- Behaviour: a front-month caller passing this month gets this month's contract even after it stops trading (CL in December
+  gets CL Dec-26, stopped 2026-11-20). Spec.md "Periods and names" updated. Breaks every caller outside HFT that passes a
+  `Timestamp`. Strategy builds but for the two existing errors (CMECoreGroupScenario.cs:59, Program.cs:25); Testing compiled in a
+  scratch copy with those and its own `ClientName` errors stubbed, no error on the changed lines. Not run. No C++ change.
+
+---
+
+## 2026-12-09 — TemplateStrategy0: reduce only and a creep toward flat before each month's flat-by
+
+- `Strategy/TemplateStrategy0.cs`: each month subscribes the contract calendar's FlatBy for its soybeans, and a `Clock`
+  reminder at three days before it sets `ReduceOnly` and `Creep` for `FlatBy` (at once if passed). An hourly `TickTocker`
+  counts a tick each hour while Creep is on (Clock thread, handed across with `Volatile`), and the fair value moves that
+  many ticks toward flat: down for a long, up for a short, none when flat. The creep is in the fair value, so the chart and
+  the markouts carry it. An example: the count is not saved across a restart and never goes back down.
+
+---
+
+## 2026-12-09 — TemplateStrategy0 pulls around reports and weather runs by reminders, as TemplateStrategy1 does
+
+- `Strategy/TemplateStrategy0.cs`: `AddSoybeanCrush` subscribes each month to the soy reports and the GFS and ECMWF HRES
+  runs, as `TemplateStrategy1.AddSecondMonth` does its calendars. Each event adds two `Clock` reminders (`AddPullReminders`):
+  `Pull` for `ReportEvent` or `WeatherEvent` on a minute before, off a minute after (at once if passed). Same windows and
+  labels as before. Deleted: `UpcomingEvents<TEvent>`, the once-a-second timer, `IsReportNear` / `IsWeatherRunNear` and
+  their flags (238 lines to 157). Like TemplateStrategy1's, an example: a cancelled or moved event, and two events of one reason
+  within two minutes of each other, are not handled; the reminders run on the Clock thread live (Spec.md "Open (2026-10-16)").
+- `Strategy/TemplateStrategy1.cs`: the summaries reflowed and a stray blank line removed (no code change).
+
+---
+
+## 2026-12-09 — TemplateStrategy1 is reduce only around corn reports
+
+- `Strategy/TemplateStrategy1.cs`: subscribes the report calendar for `Commodity.Corn`. Each report adds two `Clock`
+  reminders: `ReduceOnly` for `ReportEvent` on a minute before the release, off five minutes after (at once if passed). The
+  ladder already rests only its exits under ReduceOnly. ReduceOnly, not a new PullEntries: Spec.md "Algo behaviours" says
+  there is none, because that is ReduceOnly. It is an example: a cancelled or moved report, and two corn reports within six
+  minutes of each other (the first one's off clears the second's window), are not handled.
+
+---
+
+## 2026-12-09 — The template strategies set their markouts' fair value, not the ladder algo
+
+- `Strategy/TemplateLadderAlgo.cs`: no `Markouts`; `Requote` takes the fair value and half spread only.
+- `Strategy/TemplateStrategy0.cs`, `TemplateStrategy1.cs`: each month holds its position's `Markouts` and sets
+  `FairValuePrice` after pricing, at each book change, as Spec.md "The fair value is the strategy's" says. Same values as
+  before. Why: the fair value is the strategy's calculation; the algo only works the orders.
+
+---
+
+## 2026-12-09 — TemplateStrategy1 widens its ladder while the second month is volatile
+
+- `Strategy/TemplateLadderAlgo.cs`: `TicksBetweenLevels` (default 1), the strategy's: the levels are that many ticks apart.
+- `Strategy/TemplateStrategy1.cs`: a `StdDev` of the second month's one-second mid move in ticks, half-life 60 samples
+  ("<symbol> Volatility 1s Ticks", saved like the others, part of the model's readiness). At each book change, while it is
+  above 6 ticks, it sets `Widen` for `VolatilitySpike` and `TicksBetweenLevels` 2; otherwise it clears the label and sets 1.
+
+---
+
+## 2026-12-09 — TemplateLadderAlgo pauses only through Pull; TemplateStrategy0 labels its event pulls
+
+- `Strategy/TemplateLadderAlgo.cs`: `Requote` loses `isPaused` and the algo its `IsPaused`; it rests nothing while Pull is
+  on (`IsBehaviourActive`), so every stop shows its reason in the AlgoWidget.
+- `Strategy/TemplateStrategy0.cs`: the timer publishes `IsReportNear` and `IsWeatherRunNear` (was one `IsEventPaused`), and
+  each month sets `Pull` for `ReportEvent` and for `WeatherEvent` from them at each book change, on the strategy thread.
+- `Strategy/TemplateStrategy1.cs`: drops `isPaused: false`. Spec.md "Algo behaviours" says so.
+
+---
+
+## 2026-12-09 — TemplateStrategy1 is reduce only from three days before the front month's flat-by
+
+- `Execution/Order.cs`: `AlgoBehaviourReason.FlatBy = 12`. C++ handoff (cpp_alignment_report_2026-10-12.md) lists it.
+- `Strategy/TemplateStrategy1.cs`: subscribes the contract calendar's FlatBy for the front month and adds a `Clock`
+  reminder at three days before that flat-by which sets `ReduceOnly` for `FlatBy` on its algo, which then rests only its
+  exits; the reminder fires at once if that time has passed. It is an example: a moved or cancelled flat-by is not handled.
+- Live, the reminder runs on the Clock thread, so the algo's AlgoState row has two writers (Spec.md "Open (2026-10-16)").
+
+---
+
+## 2026-12-09 — Template strategies label their pulls: Pull for InvalidQuote, Wait for Initializing
+
+- `Execution/Order.cs`: `AlgoBehaviourReason.Initializing = 11`, the strategy's statistics not yet initialized. C++ handoff
+  (cpp_alignment_report_2026-10-12.md) lists it.
+- `Strategy/TemplateStrategy0.cs`, `TemplateStrategy1.cs`: where they priced nothing and returned silently, they now set
+  `Pull` for `InvalidQuote` (any book they price from unquoted) and `Wait` for `Initializing` (a statistic not yet
+  initialized) on their algo, and still return a NaN price.
+- `Strategy/TemplateLadderAlgo.cs`: no longer writes `InvalidQuote` itself; it checks its own book without a label, so the
+  reason has one writer (see Spec.md "Algo behaviours", "One writer per reason").
+- Still unlabelled: TemplateStrategy0's pause around reports and weather runs (`Requote`'s `isPaused`); labelled in the
+  entry above.
+- `Strategy/TemplateScenario.cs`: backtests TemplateStrategy1 on corn's front month instead of TemplateStrategy0 on four
+  soybean months (client `Template_TemplateStrategy1`); the risk limit is set on the second month, which
+  `TemplateStrategy1.AddSecondMonth` now returns.
+
+---
+
+## 2026-12-09 — TemplateLadderAlgo: entries and exits; ReduceOnly rests only the exits
+
+- `Strategy/Algo.cs`: `IsBehaviourActive(AlgoBehaviour)`, true while any reason holds the behaviour on; it reads the algo's own
+  copy of its row (one compare, no allocation).
+- `Strategy/TemplateLadderAlgo.cs`: each side's levels split into exits (the first levels of the side that takes the position
+  toward flat, a level a lot of it) and entries (the rest, a turnover past flat included); while ReduceOnly is on, the
+  entries are skipped. Same levels and prices as before when it is off. Nothing turns ReduceOnly on yet: a strategy does
+  it with `SetBehaviour(AlgoBehaviour.ReduceOnly, reason, isActive)` on its algo.
+- `Execution/Order.cs`, Spec.md "Algo behaviours": an algo may now act on a behaviour (comments and docs only).
+
+---
+
+## 2026-12-09 — `Strategy.GetNextMonth`; TemplateStrategy1 rewritten: the second month off its mid and the front month's lead
+
+- `Strategy/Strategy.cs`: `GetNextMonth(future)`, the next listed contract of the future's root and period, as
+  `GetFuture` a nanosecond after the future's last trade.
+- `Strategy/TemplateStrategy1.cs`: rewritten from scratch. `AddSecondMonth(front, maximumPosition)` finds the second month
+  with `GetNextMonth`. Once a second (a `TickTocker` asks, the next book change samples, so the statistics stay on the
+  strategy thread): the front month's mid move less the second month's goes into a `Mean` (half-life 300 s), and a
+  `Regression` (half-life 300 s) takes the second month's move over the second on that mean at its start, and a `StdDev`
+  ("<second> Error", half-life 300 s) its error before each sample moves the betas. Fair value =
+  second mid + beta × the mean's `GetPoint` with the moves so far; half spread = the error's standard deviation. Charts:
+  Fair Value, Half Spread. A trading-status change skips the moves across it. The calendar spread, the volatility
+  statistic and the pause before the front month's flat-by are gone.
+- `Data/Factor.cs`: `Regression.GetPoint(inputs)`, the target the betas give for these inputs, without adding them.
+  `TemplateStrategy0` uses it for its regression price in place of the betas written out by hand (same value).
+- `Strategy/TemplateCoreGroupScenario.cs`: gives TemplateStrategy1 corn's front month (`GetFuture`) instead of a chain and
+  a calendar spread.
+
+---
+
+## 2026-12-09 — Off the hot path, `List<T>` replaces `ArrayList<T>`
+
+- `InstrumentDetailsSearch.Search` and `TickHistorySearch.Search` return `List<T>`. Each thread's matches join the results with
+  `AddRange` under the lock. Their callers no longer dispose the result: `Data/Program.cs`, `Simulator/DataSimulator.cs`,
+  `Strategy/Program.cs` and `Strategy/Scenario.cs`.
+- `Data/Program.cs` `Verify`: the per-day counts are a `Dictionary`, whose keys sort as a `List`.
+- `Widget/LadderWidget.axaml.cs`: my orders by price are a `Dictionary<int, List<OrderQuantity>>`. The old lists no longer
+  need disposing each pass.
+- Small refactor, both `Search` methods: `ex`, `a`/`b` and `local` renamed; a function summary added; the "hot loop"
+  comment replaced (both are startup code); the Ticker filter's comment said Exchange.
+- Kept on `ArrayList<T>` as hot path: `Algo`, the simulator's matching (`ServerSimulator`, `OrderManager`) and the replay
+  pump (`TickQueue`). `MarketByOrderBook`'s snapshot copies still take `HashMap.CopyKeys`, an `ArrayList`: they run per
+  snapshot in a book that the per-message path updates.
+- Why: the user, 2026-12-09: off the hot path, a plain `List`.
+- Tested: Data, Simulator, Widget and Workspace build. Strategy fails only on its two in-progress errors
+  (`CMECoreGroupScenario.cs:59`, `Program.cs:25`).
+- No behaviour change. Net about −7 lines.
+
+---
+
+## 2026-12-09 — Algos widget: each algo's behaviours, reasons, risk switch and position order
+
+- `Widget/AlgoWidget.axaml(.cs)` (new): `AlgoWidget`, one row per position of the workspace's strategy, every 250 ms. Columns:
+  ShortSymbol, AlgoStatus, Behaviours (`AlgoState.BehavioursString`), Timestamp (last change, ms), PositionOrder; Symbol and
+  InstrumentId hidden. `WidgetAlgo` is one row. A row being written (`TryCopy` false) keeps its last value. Empty in a
+  server workspace (strategy 0 has no algo). Every column sizes to its content; opens 1280 px wide.
+- `Provider/Context.cs`: `NewPositionOrderStatusText(instrumentId)`, moved unchanged from `SendOrderWidget`, which now calls it.
+  Why: the Algos widget shows the same line; one copy instead of two.
+- Registered in `Widget/Widgets.cs`, the Workspace "Widgets" menu ("Algos", after Orders) and the phone's widget list.
+- Why: the trader sees a side pull on the ladder and opens this to see which behaviour and reason the strategy's code set.
+- Tested:
+  - Workspace builds with no warnings from these files.
+  - A headless render (scratch `AlgoShot`) of real `Future` rows over a scratch region, with `AlgoState` rows as
+    `SetBehaviour` leaves them: every behaviour and reason shows, and nothing is clipped at the default width.
+  - Not run against a live context: `Refresh` (the `PositionIds` walk and the row copies) is not exercised.
+- Lines: `AlgoWidget.axaml(.cs)` +189 (new); `Context.cs` +25; `SendOrderWidget.axaml.cs` −27; `Widgets.cs` +1;
+  `Workspace.axaml` +1; `PhoneView.axaml.cs` ±0; `Spec.md` +10.
+- C++: nothing (GUI only).
+
+---
+
+## 2026-12-09 — Algo behaviours: a strategy labels what its algo does and why (`AlgoState`)
+
+- `Execution/Order.cs`:
+  - `AlgoBehaviour` (13 values, at most 16) and `AlgoBehaviourReason` (11, at most 64).
+  - The `AlgoState` row (`OrderType.AlgoState = 21`, 192 bytes). For each behaviour it holds a `Bitset64` of the reasons
+    holding it on, plus the time of the last change. `BehavioursString` gives `Pull(InvalidQuote) | WidenExits(VolatilitySpike)`.
+- `Provider/Context.cs`:
+  - `<server>/AlgoStates`, one row per position, created right after `PositionOrderStates`.
+  - `GetAlgoState(strategyId, instrumentId)`.
+  - `AllocatePosition` resets the row.
+- `Strategy/Algo.cs`: `SetBehaviour(behaviour, reason, isActive)` replaces the draft's two shared bitsets, which did not
+  compile (CS1612, a struct property changed through its copy) and lost which reason held which behaviour. It writes the row
+  only when a reason changes.
+- `Strategy/AlgoBehvaiour.cs` (the user's untracked draft) deleted. A copy is in the session scratchpad.
+- `Strategy/TemplateLadderAlgo.cs`: `Pull(InvalidQuote)` now goes on to an empty `TryTarget`, which cancels the working orders.
+  The draft's `return` left them working while the label said Pull.
+- `Tools/Array.cs`: `InlineArrayConverterFactory.Register<Bitset64>()`, so the row serialises.
+- **Fixed, comments only.** The offsets on `PositionOrderTarget` and `PositionOrderState`, and in the C++ handoff's P72, were
+  written as if `Header<OrderType>` were 1 byte. It is 4 bytes (`Size = 4`), so every field after it sits 3 bytes later:
+  `OrderHeader` @4, and the target's own fields @32..@47. The code is unchanged.
+- Why: a trader watching the ladder sees a side pull but not why.
+- Tested:
+  - A scratch harness on the real types: 192 bytes, `Timestamp` @8, `ReasonsByBehaviour` @16, type 21.
+  - A shared row driven through `SetBehaviour`'s body: written only on a change. Clearing one reason leaves the behaviour on
+    for its others: `Pull(InvalidQuote, EndOfSession)`, then `Pull(EndOfSession)`.
+  - The JSON serialises.
+  - The solution builds. Strategy fails only on `CMECoreGroupScenario.cs:59` and `Program.cs:24` (in-progress files).
+  - Not run in a sim. The AlgoWidget came in the next entry.
+- Hot path (BenchmarkDotNet, scratch, 8 rules a pass, desktop):
+  - 5.7 ns when nothing changes;
+  - 7.5 ns for the draft;
+  - about +8.5 ns for a rule that flips;
+  - 0 bytes allocated.
+- Lines:
+  - `Order.cs` +86 −12;
+  - `Context.cs` +7;
+  - `Algo.cs` +8 over the draft (+21 over HEAD);
+  - `Array.cs` +1;
+  - `TemplateLadderAlgo.cs` −3;
+  - `AlgoBehvaiour.cs` −50;
+  - `Spec.md` +43.
+- C++: P75 and L19; P72's offsets corrected.
+
+---
+
+## 2026-12-09 — Alerts widget: today's alerts from the principal's and the GUI's Alerts folders
+
+- `Widget/AlertsWidget.axaml(.cs)` (new) holds:
+  - `AlertsWidget`. It lists today's alerts (by UTC date), newest first, from `Alerts/<yyyy-MM-dd>.alert` in the
+    principal's folder and in this GUI's own `<principal>_GUI<n>` folder. Every second it adds what each file gained, at
+    most 64 MB a pass. Columns: Time (UTC), Type, Symbol, Action, Source, Reasons, Message. Rows have no fixed height, so
+    an exception shows its whole stack trace.
+  - `WidgetAlert`, one row. Each field is the text Logging wrote, so a renamed enum value still shows.
+    `AddWidgetAlerts` reads the whole alerts in a span of a file. An alert still being written waits for the next pass.
+    After a torn alert, it goes on from the next alert (see Spec.md "Alerts widget").
+- Registered in `Widgets.NewWidget` and the Workspace's Widgets menu ("Alerts"). It is not on the phone, which hosts only
+  the row-fed widgets.
+- Why: no widget showed the alerts. They reached only their files and, for a server with a Telegram config, its Alert
+  chat.
+- Found on S: and left as it is:
+  - 16 files, up to 2026-09-07, are an older plain-text format.
+  - Alerts written before 2026-09-24 have no `Timestamp`.
+  - 7 alerts in `SandP500/2026-09-22` name the action `Amend`.
+  - Two files of 2026-10-01 each hold an alert torn by a Logging restart.
+- Tested in a scratch harness on the widget's own `AddWidgetAlerts` and `ReadBytesFrom`:
+  - All 76 JSON files on S: (11.8 GB, 11,542,900 alerts), read pass by pass. Each count equals an independent count of
+    the lines that open an alert, and nothing but the last line end is left.
+  - A file growing in appends of 1 to 4,096 bytes gives the rows it gives read whole.
+  - An alert torn at each of its bytes (2,864 cases, CRLF and LF), then the next run's alerts appended straight after
+    it, gives every alert but the torn one.
+  - The widget has not been opened in a GUI.
+- Cost: a 1.27 GB alert day reads in 5.4 s and its rows keep 2.4 GB (2,136 bytes an alert, mostly stack traces).
+- Hot path: none. Cold path, GUI process.
+- Lines: `AlertsWidget.axaml.cs` +162, `AlertsWidget.axaml` +36, `Widgets.cs` +1, `Workspace.axaml` +1, `Spec.md` +10.
+  GUI only: no C++ change.
+
+---
+
+## 2026-12-08/09 — Generic ticks replace the Statistic record, one record per type; AssetClass; AuctionNoCancel; implied matching and short-sale status
+
+Why: one `Statistic` layout for every statistic was too rigid and cut data to fit. Every exchange fact now has its own
+64-byte record holding everything its source gives, the trading status joins them under one `TickType`, and the status
+carries Databento's whole status record.
+- `Data/GenericTick.cs` (new) holds:
+  - `GenericTickType`: 0 TradingStatus, 1–26 Databento's `StatType` (its 17 and 18 are one `PriceLimit` 17 with a `Side`),
+    101 and 102 its venue-specific 10001 and 10002, and HFT's own 200 ImpliedMatchingStatus, 201 ShortSaleStatus, 202
+    TradingSessionChange.
+  - `TradingStatus` (moved from `Tick.cs`) with the new `AuctionNoCancel` = 5; `TriState`; `TradingStatusAction` and
+    `TradingStatusReason` (Databento's numbers); `StatisticFlags`.
+  - The 64-byte container `Tick` with `As<TRecord>()`.
+  - `StatisticHeader` (48 bytes: `TickHeader`, `TradingDate`, `StatisticFlags`, `IsDeleted`), which every statistic's record
+    contains, then its own fields from @48: 27 records, `OpeningPriceUpdate` to `VenueSpecificPriceUpdate`, with
+    `PriceLimitUpdate { Ticks, Side }`.
+  - The status records, a `TickHeader` then their own fields: `TradingStatusUpdate` (TradingStatus, IsTrading, IsQuoting,
+    action, reason, and `IsSameStatus`), `ImpliedMatchingStatusUpdate`, `ShortSaleStatusUpdate`, `TradingSessionChangeUpdate`.
+  - `Statistic`, `Tick.SizeOf` (unused) and `Tick.AsTradingStatusUpdate` are deleted.
+- `Data/Tick.cs`:
+  - `TickType.TradingStatus` (20) is renamed `GenericTick`, and `Settlement` (7) is retired.
+  - `Statistics` (21) and 101–128 are gone, and so are `IsTick` and `IsStatistic`.
+  - `TickHeader`'s reserved byte @2 is `GenericTickType`, and `TickHeader.NewGenericTick` builds a generic tick's header with
+    its three times and venue.
+  - A status record written before reads as GenericTick/TradingStatus, its new fields Unknown and None, so no file is
+    rewritten.
+- `Data/Instrument.cs`:
+  - `AssetClass` is new (CME tag 462 numbers): `FutureDefinition.AssetClass` @25 and `OptionDefinition.AssetClass` @27, in
+    reserved bytes.
+  - `InstrumentHeader.IsImpliedMatching` @67, in the reserved byte; `StockHeader.IsShortSaleAllowed` @168 (169 bytes).
+  - `StatisticEvent`, `StatisticChanged` and `OnStatistic` became `GenericTickEvent`, `GenericTickChanged` and
+    `OnGenericTick`. `Instrument.OnTradingStatusUpdate` is now private and called from it.
+- `Data/TickHistory.cs`, `TickQueue.cs`, `OwnOrderFilter.cs` and `Simulator/DataSimulator.cs`: `IsTick()` became
+  `== TickType.GenericTick`.
+- `Provider/InstrumentFeed.cs` and the simulator's `ReleaseToServer`: one constant case each, no guard case.
+- `Provider/Server.cs`: `OnStatistic` became `OnGenericTick`: one header lookup, then a switch. A status moves the status and
+  a close ends the session (now just before the tick is published, was just after); a `PriceLimitUpdate` moves its side of
+  the band (`OnPriceLimitUpdate`, new); implied matching and the short-sale status move their header field.
+- `Provider/RiskLayer.cs` `MaySend`: `AuctionNoCancel` allows a create only. `Widget/LadderWidget.axaml.cs`: it shows amber.
+- `Simulator/ServerSimulator.cs`:
+  - `OnTick`: a recorded status drives the session, and every other generic tick goes to the clients.
+  - `InstrumentSimulator` keeps the last status record whole (`TradingStatus` reads it), forwards a recorded one as recorded
+    (its three times) when `IsSameStatus` says it is new, and clears the book only when the status becomes Closed.
+- `Testing/Strategy.cs`: subscribes to `GenericTickChanged` and prints settlements.
+- Behaviour changes:
+  - A replayed status reaches the server at its recorded NIC time plus the latency; it used to skip the recorded
+    exchange-to-NIC delay.
+  - A replayed status whose action or reason changes under the same `TradingStatus` is now published.
+  - On a close, the session's end (message-efficiency day, fills count) runs before the status is published.
+- Breaks:
+  - The Databento codebase: `StatusHistory.cs:54` names `TickType.TradingStatus`, which must become `GenericTick`.
+  - Every backtest of a CME product folder: the file search throws on the old `.TradingStatus.Tick.zstd` names (75,449 on
+    Z:). They come back as `.GenericTick` from the Databento migration, with no live rename. No backtests are run until then
+    (the user, 2026-12-09).
+  - The C++ server's Settlement (TickType 7) must become a `SettlementUpdate` in the same deploy as L18, with the header's
+    @67 and the band (handoff P73). Its status messages read unchanged if bytes 33–63 are zero. AssetClass from tag 462 is
+    P74 and is not lockstep.
+- Docs: Spec.md "Generic ticks" (was "Exchange statistics"), "Asset class", the header layout and the `MaySend` table;
+  Simulator/spec.txt; handoff P73, P74, L18.
+- Lines: net +396 in code, counted per edit (git cannot separate this change from the earlier uncommitted statistics
+  work in the same files): `GenericTick.cs` +512 (about 60 of them moved from `Tick.cs`), `Tick.cs` −141, `Instrument.cs`
+  +19, `Server.cs` +12, `ServerSimulator.cs` −1, `InstrumentFeed.cs` −7, `RiskLayer.cs` +2. The increase is the user's
+  decision of one record per type: 31 records of about 10 lines each, their shared part in `StatisticHeader`.
+- Verified: Data, Provider, Simulator, Widget, Mirror, Workspace, Logging, Chart, Calendar and Debug build; Strategy and
+  Testing fail only on unrelated unfinished Strategy edits. In a scratch harness every `GenericTickType` has its 64-byte
+  record at the designed offsets, each reads back through `Tick.As` and prints as JSON, `IsSameStatus` and `MaySend` give the
+  designed answers, and ES Dec-26's real status file, renamed, read as 2,565 GenericTick/TradingStatus records with bytes
+  33–63 zero. Not run in a backtest.
+
+---
+
+## 2026-12-08 — Instrument lookups belong to the strategy: `Strategy.GetFuture`, `GetFutureChain`, `GetSpread`
+
+- `Strategy/Strategy.cs`: the three lookups and `GetFutureHeaderIds` move here from `Scenario`. They are public, get the
+  instrument on the strategy's own `Client`, and no longer take a `client` (nor fall back to `Clients[0]`).
+  `AddProductSearch` stays on `Scenario`.
+- Callers: `Testing/Scenario.cs` (12 calls), `Strategy/Program.cs` (3) and the templates call them on their strategy.
+- Fixed with it: `Scenario.AddProductSearch` returns in realtime instead of throwing (live, the server already holds the
+  catalog), so `GetFutureChain` and `GetSpread` work live; before, only `GetFuture` checked the mode. `GetSpread` no longer
+  prints every header's instrument type.
+- Breaks every repo outside HFT that calls `Scenario.GetFuture`, `GetFutureChain` or `GetSpread`: each call moves to its
+  strategy and drops `client:`.
+
+---
+
+## 2026-12-08 — Exchange statistics: one Statistic record for every statistic; the daily price band on the header
+
+Superseded the same day by "Generic ticks replace the Statistic record" (above): the `Statistic` record, the `TickType`
+numbers 21 and 101–128 and `<contract>.Statistics.Tick.zstd` below never shipped. The price band stands as written.
+
+- `Data/Tick.cs`:
+  - `Settlement` became `Statistic` (64 B): `Price` @32 as before, `Quantity` @40, `TradingDate` @48, `StatisticFlags` @56,
+    `IsDeleted` @57, and a constructor like `TradingStatusUpdate`'s for the Databento converter.
+  - `TickType` gains `Statistics` (21, a file kind) and the statistics `OpeningPrice` 101 to `VenueSpecificPrice` 128
+    (100 + Databento's `StatType`; Settlement stays 7).
+  - `IsStatistic` is new, and `IsTick` is TradingStatus or a statistic.
+  - `StatisticFlags` is new. The unused `Tick.AsSettlement` is deleted.
+- `Data/Instrument.cs`:
+  - `InstrumentHeader` gains `UpperTicksBound` @68 and `LowerTicksBound` @72, which start unbounded (`int.MaxValue` and
+    `int.MinValue`).
+  - `TradingStatusTimestamp`, `TickSize`, `InverseTickSize` and the three fees move down 4 bytes. The header stays 128 B.
+  - `InstrumentHeader.RoundToTicks` is new.
+  - `SettlementEvent`, `SettlementChanged` and `OnSettlement` became `StatisticEvent`, `StatisticChanged` and `OnStatistic`.
+- `Data/TickHistory.cs`: `WriteTick` and `ReadTick` accept any `IsTick` record.
+- `Provider/InstrumentFeed.cs`: one case for every statistic, after the constant cases.
+- `Provider/Server.cs`: `OnStatistic` moves a side of the band on a price limit (a deleted limit unbounds it), then forwards.
+- `Simulator/ServerSimulator.cs`: replays every statistic as the settlement was, into `Server.OnStatistic`.
+- `Testing/Strategy.cs`: subscribes to `StatisticChanged` and still prints settlements only.
+- Why: the user wants the settlement price and the other statistics downloaded. Databento downloads options and stocks next.
+  Status and statistics go in one file per contract, and the user asked for the daily price band on the header. See Spec.md
+  "Exchange statistics".
+- Breaks:
+  - The header layout. Every C# process, the C++ server and every desk deploy together, on fresh shared memory (handoff
+    P73 and L18). The Mirror's layout hash does not catch it, since no size changed.
+  - The Databento side has to write `Statistic` records into `.Statistics.Tick.zstd` and rename the existing
+    `.TradingStatus.Tick.zstd` files.
+- Hot path: `InstrumentFeed.OnInstrumentData` keeps its book and trade cases as a jump table. A statistic costs one range
+  compare and allocates nothing. `Server.OnStatistic` is one header write and the ring write.
+- Lines: +122 −52 in code. Most of the increase is the 28 new `TickType` values and `StatisticFlags`.
+- Verified:
+  - Data, Provider, Simulator, Mirror, Widget and Workspace build.
+  - Strategy (so Testing and Logging too) stops on the user's unfinished edits: `Algo.cs` 24-25, `CMECoreGroupScenario.cs`
+    59 and `Program.cs` 24.
+  - Not run in a backtest.
+
+## 2026-12-08 — Calendar v4: five typed rings published by Calendar.exe, read by strategies on the clock thread
+
+- `Calendar/` (new project, in `HFT.slnx`):
+  - `CalendarEvent.cs`: the 88-byte `CalendarEventHeader` (`IsCancelled`, `Timestamp`, `NicTimestamp`, `Name`),
+    `ICalendarEvent<TEvent>`, `IsSameVersion`, `Bitset64<TEnum>`, `ICalendarEventFilter<TEvent>` and the handler delegate.
+  - The event types and their sources:
+    - `Economic.cs`: `EconomicEvent` (108 B, with `Previous` and `Forecast`) and `ForexFactory`.
+    - `Agriculture.cs`: `ReportEvent` (104 B, 18 NASS reports with their commodities) and `Nass`.
+    - `Holiday.cs`: `HolidayEvent` (104 B, per product group) and `CmeTradingSchedules`, with names from Nager.Date.
+    - `Contract.cs`: `ContractEvent` (96 B, by `InstrumentId`) and `ContractEventSource`.
+    - `Weather.cs`: `WeatherEvent` (112 B) and `WeatherEventSource`, a fixed timetable.
+  - `CalendarEventFiles.cs`: per-type day files under `<server>/CalendarEvents/<type>/`, appended only. A torn last line is
+    skipped, then cut.
+  - `CalendarSource.cs`: downloads when due, stamps `NicTimestamp`, cancels what a download's span no longer lists, files
+    the changes, and alerts once per streak of failures.
+  - `CalendarRings.cs`: the five rings, opened by name.
+  - `CalendarPublisher.cs`: `CalendarEventWriter<TEvent>` and the publisher, the same live and in a backtest. Each version
+    goes out a week ahead or when first seen; downloads run only on a realtime clock.
+  - `CalendarFeed.cs`: `CalendarEventReader<TEvent>` (in order, counts laps) and the per-type feeds with `Subscribe`.
+  - `Program.cs`: `Calendar <ServerName>`.
+- `Provider/Context.cs`: the `<server>/CalendarEvents` array and its writer and path helpers are removed. `NewSharedArray`
+  is public, so the rings register for the Mirror.
+- Deleted:
+  - `Data/CalendarEvent.cs`, `Provider/CalendarEventFiles.cs` and `Logging/ForexFactoryCalendar.cs`;
+  - the LoggingServer's calendar thread (`Start` is `Listen` again).
+- `Simulator/ServerSimulator.cs`: in Simulation mode, after Init, it clears the rings and runs a `CalendarPublisher`. The
+  midnight window rewrite is removed.
+- `Strategy/Scenario.cs`: `CalendarFeed`, built before the strategies so they can subscribe in their constructors.
+- `Mirror/Program.cs` (RunLocal) and `Mirror/MirrorRunner.cs` (RunRemote): both open the rings right after the server's
+  context.
+- `Widget/CalendarWidget`: it reads the five rings by scanning slots, and keeps each event's latest version. New Details
+  and Updated (UTC) columns.
+- Calendar references added in Simulator, Strategy, Widget, Mirror and Phone (`GlobalPropertiesToRemove`).
+- Why: the 2026-12-07 version filed and windowed a single 128-byte row, wrote it from the LoggingServer (Logging is for
+  logging only), had no USDA, CME holiday or weather source, and hid forecasts and when a version became known. The user
+  asked for typed events with bitsets (a report covers several commodities), Speech covering press conferences, weather
+  without commodities (the strategy decides by month), and the calendar across the Mirror. See Spec.md "Calendar".
+- Holiday rule, changed from the agreed "a break shape seen fewer than 10 times; span = all schedules' intersection" after
+  testing on the 187 real schedules:
+  - Like breaks are counted within 6 weeks each side, and a break is unusual below a third of the weeks. A fixed count
+    missed ES's Monday holidays (11 in 2.4 years) and flagged the crypto, Bloomberg and Black Sea wheat regular breaks after
+    their hours changed.
+  - Lengths within an hour are alike, so daylight-saving weekends are not flagged.
+  - The span is taken only from schedules running now. Ended schedules had emptied it.
+  - Nationwide names come before state ones: Presidents Day showed as Lincoln's Birthday.
+- Breaks:
+  - The Mirror layout hash changes (the array removed, five rings added). Both Mirror ends and the phone deploy together.
+  - Array ids after `InstrumentHeaderIdByInstrumentId` go back to before 2026-12-07.
+  - Live needs `Calendar <ServerName>` started after the server, and nothing on the box starts it yet (handoff C38, L17).
+  - A widget layout saved with Corporate or Index falls back to its defaults.
+- Hot path: none. Strategies read the rings once a minute on the clock thread, through a TickTocker. Nothing allocates
+  after the subscriptions, and nothing runs on a strategy thread.
+- Lines: −842 in existing files, +172 in existing files, +1,652 in `Calendar/`. The increase is three new sources
+  (NASS, CME holidays, weather), five typed rings and a standalone process.
+- Verified:
+  - A scratch harness on the real NASS calendar, the 187 CME schedules and one live Forex Factory download passed 26 of 26
+    checks (Spec.md "Calendar", Verified). ES and ZC list exactly CME's US holidays, 2025-12 to 2028-04.
+  - Calendar, Provider, Simulator, Mirror, Widget and Workspace build.
+  - Strategy does not build, because of a concurrent, unfinished edit:
+    - the untracked `Strategy/CoreGroupScenario.cs` and `Testing/Scenario.cs` override the removed `Scenario.ClientName`;
+    - `Strategy/Program.cs` lacks the new `clientDirectoryPath` argument of `Strategy`'s constructor.
+  - So Logging, Testing and Build were not compiled. Logging's part of this change only deletes code, and no reference to
+    anything removed is left.
+  - Not run:
+    - Calendar.exe against a live server.
+    - The Mirror end to end.
+    - The widget in a GUI.
+    - The Phone build (NETSDK1147: the wasm-tools-net10 workload is missing under SDK 11.0.100).
+
 ## 2026-12-07 — Calendar: economic, holiday, corporate, index and contract events, filed per server and windowed for strategies
 
 - `Data/CalendarEvent.cs` (new) — `CalendarEvent` (80 B) heading `EconomicEvent`, `HolidayEvent`, `CorporateEvent`,

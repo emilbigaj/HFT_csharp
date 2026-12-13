@@ -8,14 +8,18 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using Avalonia.Threading;
-using Data;
+using Calendar;
 using Provider;
+using Socket;
 using Tools;
 
 namespace Widget;
 
-/// One calendar window row: when, how long until, what kind, its name and what it touches. Refreshed on the widget's refresh
-/// timer thread; cold path.
+/// What a row shows beyond its event's header, by type: its kind, its impact (economic only), what it touches and its details.
+public readonly record struct CalendarEventColumns(string SubType, ImpactType? ImpactType, string Subject, string Details);
+
+/// One event's latest version as the calendar shows it: when, how long until, what kind, its name, what it touches and when it
+/// was last amended. Set on the widget's refresh timer thread; cold path.
 public sealed class WidgetCalendarEvent : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -24,50 +28,40 @@ public sealed class WidgetCalendarEvent : INotifyPropertyChanged
     private static readonly IBrush s_pastBrush = new ImmutableSolidColorBrush(Colors.Gray);
     private static readonly IBrush s_upcomingBrush = new ImmutableSolidColorBrush(Colors.Black);
 
-    private CalendarEvent128 _calendarEvent128;
+    private CalendarEventHeader _calendarEventHeader;
+    private CalendarEventColumns _calendarEventColumns = new("", null, "", "");
     private Duration _countdown;   // the event's time less now; below zero once it has passed
     private bool _isNext;          // the first event at or after now (with any at the same time)
 
-    public CalendarEventType CalendarEventType => _calendarEvent128.CalendarEvent.CalendarEventType;
-    public bool IsEconomic => CalendarEventType == CalendarEventType.Economic;
-    public ImpactType ImpactType => IsEconomic ? _calendarEvent128.AsEconomic().ImpactType : ImpactType.Low;
+    public CalendarEventType CalendarEventType => _calendarEventHeader.Header.Type;
+    public Timestamp Timestamp => _calendarEventHeader.Timestamp;
+    public ImpactType? ImpactType => _calendarEventColumns.ImpactType;
 
-    public string Time => _calendarEvent128.CalendarEvent.Timestamp.ToString("yyyy-MM-dd HH:mm");
+    public string Time => Timestamp.ToString("yyyy-MM-dd HH:mm");
     public string Countdown => (_countdown < Duration.Zero ? "-" : "") + FormatDuration(_countdown < Duration.Zero ? -_countdown : _countdown);
     public double CountdownSeconds => _countdown.TotalSeconds;   // the Countdown column's sort key: its text would sort "10d" before "2d"
     public string Type => CalendarEventType.ToString();
-    public string Impact => IsEconomic ? ImpactType.ToString() : "";
-    public string Name => _calendarEvent128.CalendarEvent.Name.ToString();
-
-    public string SubType => CalendarEventType switch
-    {
-        CalendarEventType.Economic => _calendarEvent128.AsEconomic().EconomicEventType.ToString(),
-        CalendarEventType.Holiday => _calendarEvent128.AsHoliday().HolidayType.ToString(),
-        CalendarEventType.Corporate => $"{_calendarEvent128.AsCorporate().CorporateEventType} {_calendarEvent128.AsCorporate().TimeOfDay}",
-        CalendarEventType.Index => _calendarEvent128.AsIndex().IndexEventType.ToString(),
-        CalendarEventType.Contract => _calendarEvent128.AsContract().ContractEventType.ToString(),
-        _ => "",
-    };
-
-    // What it touches: a currency and its central bank, an exchange, a stock, an index, a contract
-    public string Subject => CalendarEventType switch
-    {
-        CalendarEventType.Economic => $"{_calendarEvent128.AsEconomic().Currency} {_calendarEvent128.AsEconomic().Institution}".TrimEnd(),
-        CalendarEventType.Holiday => $"{_calendarEvent128.AsHoliday().Exchange} until {_calendarEvent128.AsHoliday().EndTimestamp.ToString("yyyy-MM-dd HH:mm")}",
-        CalendarEventType.Corporate => $"{_calendarEvent128.AsCorporate().Exchange} {_calendarEvent128.AsCorporate().Root}",
-        CalendarEventType.Index => $"{_calendarEvent128.AsIndex().IndexName} {_calendarEvent128.AsIndex().Root}".TrimEnd(),
-        CalendarEventType.Contract => $"{_calendarEvent128.AsContract().Exchange} {_calendarEvent128.AsContract().Root} {_calendarEvent128.AsContract().Contract}",
-        _ => "",
-    };
+    public string SubType => _calendarEventColumns.SubType;
+    public string Impact => ImpactType?.ToString() ?? "";
+    public string Name => _calendarEventHeader.Name.ToString();
+    public string Subject => _calendarEventColumns.Subject;
+    public string Details => _calendarEventColumns.Details;
+    public string Updated => _calendarEventHeader.NicTimestamp == Timestamp.MinValue ? "" : _calendarEventHeader.NicTimestamp.ToString("yyyy-MM-dd HH:mm");
 
     public IBrush RowBackground => _isNext ? s_nextBrush : Palette.Flat;
     public IBrush RowForeground => _countdown < Duration.Zero ? s_pastBrush : s_upcomingBrush;
 
-    /// Takes the row's event as the window holds it now and re-evaluates every binding.
-    public void Refresh(in CalendarEvent128 calendarEvent128, Timestamp now, bool isNext)
+    /// Takes the event's latest version; Refresh shows it.
+    public void Set(in CalendarEventHeader calendarEventHeader, CalendarEventColumns calendarEventColumns)
     {
-        _calendarEvent128 = calendarEvent128;
-        _countdown = calendarEvent128.CalendarEvent.Timestamp - now;
+        _calendarEventHeader = calendarEventHeader;
+        _calendarEventColumns = calendarEventColumns;
+    }
+
+    /// Re-evaluates every binding against now.
+    public void Refresh(Timestamp now, bool isNext)
+    {
+        _countdown = Timestamp - now;
         _isNext = isNext;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));   // null: every property
     }
@@ -75,6 +69,76 @@ public sealed class WidgetCalendarEvent : INotifyPropertyChanged
     // "2d 03:15:00", or "03:15:00" under a day
     private static string FormatDuration(Duration duration) =>
         duration.Days > 0 ? $"{duration.Days}d {duration.ToTimeSpanLossy():hh\\:mm\\:ss}" : $"{duration.ToTimeSpanLossy():hh\\:mm\\:ss}";
+}
+
+/// One ring as the calendar shows it: each event's latest version (the one first seen last), a row per slot that holds one. Scans
+/// every slot rather than reading in order, since a remote desk's copy carries the Mirror's sequences (see Spec.md "Calendar").
+/// Refresh timer thread only; cold path.
+public sealed class CalendarRingRows<TEvent> where TEvent : unmanaged, ICalendarEvent<TEvent>
+{
+    private readonly SharedArray<TEvent> _calendarEvents;
+    private readonly Func<TEvent, CalendarEventColumns> _newCalendarEventColumns;
+    private readonly TEvent[] _calendarEventsBySlot;           // each slot as last copied, kept while it is being written; default = unwritten
+    private readonly WidgetCalendarEvent?[] _rowsBySlot;
+    private readonly List<int> _latestSlots = new();           // the slot of each event's latest version; reused by AddRows
+
+    public CalendarRingRows(SharedArray<TEvent> calendarEvents, Func<TEvent, CalendarEventColumns> newCalendarEventColumns)
+    {
+        _calendarEvents = calendarEvents;
+        _newCalendarEventColumns = newCalendarEventColumns;
+        _calendarEventsBySlot = new TEvent[calendarEvents.Capacity];
+        _rowsBySlot = new WidgetCalendarEvent?[calendarEvents.Capacity];
+    }
+
+    /// Adds a row for each event whose latest version is not cancelled and happens from windowStart on.
+    public void AddRows(Timestamp windowStart, List<WidgetCalendarEvent> windowRows)
+    {
+        // Step 1: each slot's copy; one being written keeps the last, one cleared (a new backtest) is unwritten again
+        for (int slot = 0; slot < _calendarEvents.Capacity; slot++)
+        {
+            ref SharedArrayEntry<TEvent> entry = ref _calendarEvents.GetEntry(slot);
+            if (entry.TryCopy(out TEvent calendarEvent))
+                _calendarEventsBySlot[slot] = calendarEvent;
+            else if (entry.GetSeq() == 0)
+                _calendarEventsBySlot[slot] = default;
+        }
+
+        // Step 2: each event's latest version
+        _latestSlots.Clear();
+        for (int slot = 0; slot < _calendarEvents.Capacity; slot++)
+        {
+            ref readonly CalendarEventHeader calendarEventHeader = ref CalendarEvents.GetReadonlyHeader(in _calendarEventsBySlot[slot]);
+            if (calendarEventHeader.Header.Type == CalendarEventType.None)
+                continue;
+            int latestIndex = GetLatestIndex(in _calendarEventsBySlot[slot]);
+            if (latestIndex < 0)
+                _latestSlots.Add(slot);
+            else if (calendarEventHeader.NicTimestamp > CalendarEvents.GetReadonlyHeader(in _calendarEventsBySlot[_latestSlots[latestIndex]]).NicTimestamp)
+                _latestSlots[latestIndex] = slot;
+        }
+
+        // Step 3: a row for each one to show
+        foreach (int slot in _latestSlots)
+        {
+            ref readonly CalendarEventHeader calendarEventHeader = ref CalendarEvents.GetReadonlyHeader(in _calendarEventsBySlot[slot]);
+            if (calendarEventHeader.IsCancelled || calendarEventHeader.Timestamp < windowStart)
+                continue;
+            WidgetCalendarEvent widgetCalendarEvent = _rowsBySlot[slot] ??= new WidgetCalendarEvent();
+            widgetCalendarEvent.Set(in calendarEventHeader, _newCalendarEventColumns(_calendarEventsBySlot[slot]));
+            windowRows.Add(widgetCalendarEvent);
+        }
+    }
+
+    // The index in _latestSlots of another version of the event; -1 when none
+    private int GetLatestIndex(in TEvent calendarEvent)
+    {
+        for (int latestIndex = 0; latestIndex < _latestSlots.Count; latestIndex++)
+        {
+            if (_calendarEventsBySlot[_latestSlots[latestIndex]].IsSameEvent(in calendarEvent))
+                return latestIndex;
+        }
+        return -1;
+    }
 }
 
 /// The Calendar widget's saved state: its columns' layout, its column filters, and the types and impacts toggled off. Cold path:
@@ -88,19 +152,19 @@ public sealed class CalendarWidgetState
     public List<ImpactType> HiddenImpactTypes { get; set; } = new();
 }
 
-/// Lists the server's calendar window (<server>/CalendarEvents): every event from yesterday to 14 days ahead, refreshed every second
-/// with its countdown, past events dimmed and the next one highlighted. A row's right-click menu toggles event types and economic
-/// impacts; a header's filters its column by regex and toggles columns. Works on a remote desk, whose Mirror copies the window
-/// like any array. UI thread and the refresh timer's thread; cold path.
+/// Lists the server's calendar (its five rings, <server>/EconomicEvents and the rest): each event's latest version from yesterday on,
+/// refreshed every second with its countdown, past events dimmed and the next one highlighted; cancelled events drop out. A row's
+/// right-click menu toggles event types and economic impacts; a header's filters its column by regex and toggles columns. Works on
+/// a remote desk, whose Mirror copies the rings like any array. UI thread and the refresh timer's thread; cold path.
 public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
 {
-    private static readonly CalendarEventType[] s_calendarEventTypes = [CalendarEventType.Economic, CalendarEventType.Holiday, CalendarEventType.Corporate, CalendarEventType.Index, CalendarEventType.Contract];
+    private static readonly CalendarEventType[] s_calendarEventTypes = [CalendarEventType.Economic, CalendarEventType.Report, CalendarEventType.Holiday, CalendarEventType.Contract, CalendarEventType.Weather];
 
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
+    private readonly List<Action<Timestamp, List<WidgetCalendarEvent>>> _addRingRowsByType = new();   // each ring's AddRows; refresh timer thread only
 
-    private readonly WidgetCalendarEvent?[] _rowsByIndex = new WidgetCalendarEvent?[CalendarEvents.s_capacity];   // refresh timer thread only
-    private List<WidgetCalendarEvent> _windowRows = new();   // the window's rows at the last refresh, which the filters pick from; UI thread only
+    private List<WidgetCalendarEvent> _windowRows = new();   // the rows at the last refresh, which the filters pick from; UI thread only
     public ObservableCollection<WidgetCalendarEvent> Rows { get; } = new();
 
     private readonly HashSet<CalendarEventType> _visibleCalendarEventTypes = new(s_calendarEventTypes);   // UI thread only
@@ -119,10 +183,12 @@ public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
         ["Impact"] = row => row.Impact,
         ["Name"] = row => row.Name,
         ["Subject"] = row => row.Subject,
+        ["Details"] = row => row.Details,
+        ["Updated (UTC)"] = row => row.Updated,
     };
 
     public string Title { get; private set; } = "Calendar";
-    public double DefaultWidth => 900;
+    public double DefaultWidth => 1100;
     public double DefaultHeight => 400;
 
     private Avalonia.Point _lastPointerPosition;
@@ -147,37 +213,49 @@ public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
 
         CalendarGrid.PointerMoved += (_, pointerEventArgs) => _lastPointerPosition = pointerEventArgs.GetPosition(CalendarGrid);
 
+        CalendarRings calendarRings = new(context.Primary, Access.Read);
+        _addRingRowsByType.Add(new CalendarRingRows<EconomicEvent>(calendarRings.EconomicEvents, NewEconomicColumns).AddRows);
+        _addRingRowsByType.Add(new CalendarRingRows<ReportEvent>(calendarRings.ReportEvents, NewReportColumns).AddRows);
+        _addRingRowsByType.Add(new CalendarRingRows<HolidayEvent>(calendarRings.HolidayEvents, NewHolidayColumns).AddRows);
+        _addRingRowsByType.Add(new CalendarRingRows<ContractEvent>(calendarRings.ContractEvents, NewContractColumns).AddRows);
+        _addRingRowsByType.Add(new CalendarRingRows<WeatherEvent>(calendarRings.WeatherEvents, NewWeatherColumns).AddRows);
+
         _refreshTimer = new WidgetRefreshTimer(nameof(CalendarWidget), 1000, Refresh);
     }
 
-    /// Refreshes each window row in place against now and posts them to the grid through the filters.
+    private static CalendarEventColumns NewEconomicColumns(EconomicEvent economicEvent) =>
+        new(economicEvent.EconomicEventType.ToString(), economicEvent.ImpactType, economicEvent.Currency.ToString(), $"Forecast {economicEvent.Forecast}, previous {economicEvent.Previous}");
+
+    private static CalendarEventColumns NewReportColumns(ReportEvent reportEvent) =>
+        new(reportEvent.ReportType.ToString(), null, reportEvent.Commodities.ToString(), "");
+
+    private static CalendarEventColumns NewHolidayColumns(HolidayEvent holidayEvent) =>
+        new("", null, holidayEvent.ProductGroupRoot.ToString(), $"until {holidayEvent.EndTimestamp.ToString("yyyy-MM-dd HH:mm")}");
+
+    private static CalendarEventColumns NewContractColumns(ContractEvent contractEvent) =>
+        new(contractEvent.ContractEventType.ToString(), null, "", "");
+
+    private static CalendarEventColumns NewWeatherColumns(WeatherEvent weatherEvent) =>
+        new(weatherEvent.WeatherModel.ToString(), null, $"{weatherEvent.RunTimestamp.Hour:00}z run", $"last data {weatherEvent.EndTimestamp.ToString("HH:mm")}");
+
+    /// Refreshes each ring's rows against now and posts them, in time order, to the grid through the filters.
     private void Refresh()
     {
         // Step 1: now as the desk shows it: the wall clock live, the replayed books' newest time in a simulation
         Timestamp now = Clock.Mode == ClockMode.Realtime ? Clock.Now : _context.Primary.GetLatestMarketDataTimestamp();
 
-        // Step 2: each window row, in time order, until the first unused one; a row being written keeps what it showed
-        List<WidgetCalendarEvent> windowRows = new();
-        Timestamp _nextTimestamp = Timestamp.MaxValue;
-        for (int index = 0; index < CalendarEvents.s_capacity; index++)
-        {
-            if (!_context.Primary.CalendarEvents.TryCopy(index, out CalendarEvent128 calendarEvent128))
-            {
-                if (_rowsByIndex[index] is WidgetCalendarEvent writtenRow)
-                    windowRows.Add(writtenRow);
-                continue;
-            }
-            if (calendarEvent128.CalendarEvent.CalendarEventType == CalendarEventType.None)
-                break;
-            Timestamp eventTimestamp = calendarEvent128.CalendarEvent.Timestamp;
-            if (_nextTimestamp == Timestamp.MaxValue && eventTimestamp >= now)
-                _nextTimestamp = eventTimestamp;
-            WidgetCalendarEvent widgetCalendarEvent = _rowsByIndex[index] ??= new WidgetCalendarEvent();
-            widgetCalendarEvent.Refresh(in calendarEvent128, now, isNext: eventTimestamp == _nextTimestamp);
-            windowRows.Add(widgetCalendarEvent);
-        }
+        // Step 2: each ring's rows from yesterday on, in time order. Why OrderBy: it is stable, so rows at one time keep their places
+        List<WidgetCalendarEvent> _windowRowsInRings = new();
+        foreach (Action<Timestamp, List<WidgetCalendarEvent>> addRingRows in _addRingRowsByType)
+            addRingRows(now.Date.AddDays(-1), _windowRowsInRings);
+        List<WidgetCalendarEvent> windowRows = _windowRowsInRings.OrderBy(widgetCalendarEvent => widgetCalendarEvent.Timestamp).ToList();
 
-        // Step 3: the grid shows the rows the filters pass
+        // Step 3: each against now, the first at or after now highlighted with any at the same time
+        Timestamp nextTimestamp = windowRows.FirstOrDefault(widgetCalendarEvent => widgetCalendarEvent.Timestamp >= now)?.Timestamp ?? Timestamp.MaxValue;
+        foreach (WidgetCalendarEvent widgetCalendarEvent in windowRows)
+            widgetCalendarEvent.Refresh(now, isNext: widgetCalendarEvent.Timestamp == nextTimestamp);
+
+        // Step 4: the grid shows the rows the filters pass
         Dispatcher.UIThread.Post(() =>
         {
             if (_refreshTimer.IsDisposed)
@@ -192,7 +270,7 @@ public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
     {
         if (!_visibleCalendarEventTypes.Contains(widgetCalendarEvent.CalendarEventType))
             return false;
-        if (widgetCalendarEvent.IsEconomic && !_visibleImpactTypes.Contains(widgetCalendarEvent.ImpactType))
+        if (widgetCalendarEvent.ImpactType is ImpactType impactType && !_visibleImpactTypes.Contains(impactType))
             return false;
         return _columnRegexFilters.Matches(widgetCalendarEvent);
     }

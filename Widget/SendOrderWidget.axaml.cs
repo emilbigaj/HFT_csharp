@@ -632,7 +632,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
             AddLadderRows(activeLadderInstrument, in marketByPrice64);
 
         // Step 2: the Position tab's status line; null keeps the last one while a row is being written
-        string? positionOrderStatusText = _viewModel.IsPositionMode && activeLadderInstrument != null ? NewPositionOrderStatusText(activeLadderInstrument.InstrumentId) : null;
+        string? positionOrderStatusText = _viewModel.IsPositionMode && activeLadderInstrument != null ? _context.Primary.NewPositionOrderStatusText(activeLadderInstrument.InstrumentId) : null;
 
         // Step 3: the Amend list, the status line and the ladder, on the UI thread
         Dispatcher.UIThread.Post(() =>
@@ -645,33 +645,6 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
                 _viewModel.PositionOrderStatusText = positionOrderStatusText;
             LadderControl.UpdateRows(_renderedLadderRows);
         });
-    }
-
-    /// What the strategy's algo is doing about its position's target, from the target and state rows; null while either is being
-    /// written (or was never written). Timer thread.
-    private string? NewPositionOrderStatusText(int instrumentId)
-    {
-        // Step 1: both rows, copied without waiting
-        int strategyId = _context.Primary.StrategyId;
-        bool isCopied = _context.Primary.GetPositionOrderTarget(strategyId, instrumentId).TryCopy(out PositionOrderTarget positionOrderTarget)
-            & _context.Primary.GetPositionOrderState(strategyId, instrumentId).TryCopy(out PositionOrderState positionOrderState);
-        if (!isCopied)
-            return null;
-
-        // Step 2: none yet, or a revision the algo has not picked up (it waits while the strategy is not running)
-        int seq = positionOrderTarget.OrderHeader.Seq;
-        if (seq == 0)
-            return "No target: the strategy trades";
-        bool isActive = positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active;
-        if (!positionOrderTarget.IsConfirmedBy(in positionOrderState))
-            return isActive ? $"#{seq}: sent, waiting for the algo" : $"#{seq}: cancel sent, waiting for the algo";
-
-        // Step 3: what the algo does about it
-        if (!isActive)
-            return $"#{seq}: cancelled, the strategy trades";
-        return positionOrderState.PositionOrderStateStatus == OrderStateStatus.Active
-            ? $"#{seq}: working, position {GetPositionQuantity(instrumentId)} to {positionOrderTarget.TargetPositionQuantity}"
-            : $"#{seq}: at {positionOrderTarget.TargetPositionQuantity}, holding until cancelled";
     }
 
     /// Adds one row per tick the ladder's height shows, around the book's centre moved by the scroll offset. Timer thread.

@@ -15,6 +15,30 @@ namespace Strategy;
 [SkipLocalsInit]
 public unsafe abstract class Algo
 {
+    private readonly SharedArrayEntry<AlgoState> _algoStateEntry;   // only this algo writes it (the server resets it at allocation)
+    private AlgoState _algoState = new();                            // this algo's copy of its row
+
+    // Turns one behaviour on or off for one reason, and publishes the row when that changed it; returns isActive, so a rule reads as
+    // one if (see Spec.md "Algo behaviours"). Hot path: a bit compare; on a change a Clock.Now and a row write. No allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool SetBehaviour(AlgoBehaviour algoBehaviour, AlgoBehaviourReason algoBehaviourReason, bool isActive)
+    {
+        // Step 1: nothing to do when the reason already reads so
+        ref Bitset64 reasons = ref _algoState.ReasonsByBehaviour[(int)algoBehaviour];
+        if (reasons[(int)algoBehaviourReason] == isActive)
+            return isActive;
+
+        // Step 2: record the change and publish it for the AlgoWidget
+        reasons[(int)algoBehaviourReason] = isActive;
+        _algoState.Timestamp = Clock.Now;
+        _algoStateEntry.Write(in _algoState);
+        return isActive;
+    }
+
+    // True while any reason holds this behaviour on, for an algo that acts on a behaviour its strategy set. Hot path: one compare.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsBehaviourActive(AlgoBehaviour algoBehaviour) => !_algoState.ReasonsByBehaviour[(int)algoBehaviour].IsEmpty;
+
     public Instrument Instrument { get; }
     public Client Client { get; }
     public Position Position { get; }
@@ -44,6 +68,7 @@ public unsafe abstract class Algo
         Client = client;
         _positionOrderTargetEntry = client.Context.GetPositionOrderTarget(client.Context.ClientId, Instrument.InstrumentId);
         _positionOrderStateEntry = client.Context.GetPositionOrderState(client.Context.ClientId, Instrument.InstrumentId);
+        _algoStateEntry = client.Context.GetAlgoState(client.Context.ClientId, Instrument.InstrumentId);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -633,7 +658,7 @@ public unsafe abstract class Algo
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Send(ref OrderTarget orderTarget)
     {
-        if (!RiskLayer.MaySend(Instrument.Header.TradingStatus, orderTarget.OrderTargetAction))
+        if (!RiskLayer.MaySend(Instrument.Header.TradingStatus, orderTarget.Venue, orderTarget.OrderTargetAction))
         {
             _isTargetAchieved = false;
             return;

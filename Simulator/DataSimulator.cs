@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
@@ -65,7 +66,7 @@ public class DataSimulator
         // Build buffers for all searches that match active subscriptions
         foreach (TickHistorySearch search in Searches)
         {
-            using ArrayList<TickHistory> found = TickHistorySearch.Search(search);
+            List<TickHistory> found = TickHistorySearch.Search(search);
             foreach(TickHistory history in found)
             {
                 if (Subscriptions.ContainsKey(history.Symbology.Symbol))
@@ -223,7 +224,7 @@ public class DataSimulator
 
             try
             {
-                if (tickHeader.TickType.IsTick())
+                if (tickHeader.TickType == TickType.GenericTick)
                 {
                     Tick tick = MemoryMarshal.AsRef<Tick>(src);
                     _exchangeSimulator.OnTick(ref tick);

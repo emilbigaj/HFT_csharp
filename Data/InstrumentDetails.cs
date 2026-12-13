@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
@@ -30,60 +31,25 @@ public enum MatchType : byte
     InstitutionalPrioritization,   // 'V' — Institutional Prioritization Match Algorithm; none in use on 2026-11-24
 }
 
-// "ValueType" discriminator makes Schedule entries round-trip as their leaf types under AOT source-gen.
+// How a venue allocates fills among resting orders at one price: the algorithm and its settings, which change together, so one
+// record carries both. One setting per column of CME's Globex Product Reference Sheet, whole percents; 0 or false for a blank cell
+// or when the sheet does not list the product (see Spec.md "Match rule"). 20 bytes, so it fits a generic tick's 32-byte payload
+// (@32-@63). Cold path: catalog only.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "ValueType")]
-[JsonDerivedType(typeof(InstrumentDetailDouble), "double")]
-[JsonDerivedType(typeof(InstrumentDetailString), "string")]
-[JsonDerivedType(typeof(InstrumentDetailMatchType), "MatchType")]
-[JsonDerivedType(typeof(InstrumentDetailBool), "bool")]
-[JsonDerivedType(typeof(InstrumentDetailTickBands), "TickBands")]
-
-public abstract class InstrumentDetail
+public struct MatchRule
 {
-    public Timestamp Timestamp { get; init; }
-    public string Field { get; set; } = string.Empty;
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IsDerived { get; init; }   // true when a rule derived this entry rather than the exchange stating it; a field's entries can be mixed
-    [JsonIgnore]
-    public object Value { get; set; } = null!;   // boxed view; the typed leaf property is the JSON one
-
-    public override string ToString()
-    {
-        return Json.Serialize(this);
-    }
-}
-
-// Deliberately unregistered: open generics can't be source-gen registered; only the closed leaves are.
-public abstract class InstrumentDetail<T> : InstrumentDetail
-{
-    public new T Value { get => (T)base.Value!; set => base.Value = value!; }
-}
-
-[RegisterJson]
-public sealed class InstrumentDetailDouble : InstrumentDetail<double>
-{
-}
-
-[RegisterJson]
-public sealed class InstrumentDetailString : InstrumentDetail<string>
-{
-}
-
-[RegisterJson]
-public sealed class InstrumentDetailMatchType : InstrumentDetail<MatchType>
-{
-}
-
-[RegisterJson]
-public sealed class InstrumentDetailBool : InstrumentDetail<bool>
-{
-}
-
-// A variable tick rule's bands from this moment on, in grid ticks (see TickBands)
-[RegisterJson]
-public sealed class InstrumentDetailTickBands : InstrumentDetail<TickBand[]>
-{
+    public MatchType MatchType;            // @0: the sheet's "Algorithm*", CME tag 1142; known from the definition even off the sheet
+    public bool IsOnSheet;                 // @1: false when the sheet does not list the product, so every setting below is 0
+    public bool IsLevelingEnabled;         // @2: "Residual Allocation - Pro Rata Leveling/FIFO": Leveling true, FIFO false (or an unreadable cell)
+    public byte TopPercent;                // @3: "Top Order Percent Allocation" (0.4 on the sheet is 40); 0 = no top order step
+    public byte FifoPercent;               // @4: "FIFO Percent Allocation"
+    public byte ProRataPercent;            // @5: "Pro-rata Percent Allocation"; kept, not 100 - FifoPercent: 6E-6E SD and IQB-IQB RT publish FIFO 20 and a blank pro-rata
+    private byte _reserved0;               // @6: aligns the ints
+    private byte _reserved1;               // @7
+    public int TopMinimumLots;             // @8: "Top Order Allocation Minimum"
+    public int ProRataMinimumLots;         // @12: "Pro-rata Minimum Allocation"
+    public int TopMaximumLots;             // @16: "Top Order Allocation Maximum" (50,000 for SR3)
 }
 
 [RegisterJson]
@@ -96,17 +62,19 @@ public class InstrumentDetailsSearch
     public FileSystemPath DirectoryPath { get; set; } = @"Z:\InstrumentDetails";
 
 
-    public static ArrayList<InstrumentDetails> Search(InstrumentDetailsSearch search)
+    /// Every instrument definition file in the search's folder that matches its filters, by file path; none when the folder is
+    /// missing. Throws on a file that does not parse. Cold path: startup only.
+    public static List<InstrumentDetails> Search(InstrumentDetailsSearch search)
     {
         if (search is null)
             throw new ArgumentNullException(nameof(search));
 
         Console.WriteLine($"InstrumentDetailsSearch::Search({Json.SerializeToLine(search)})");
 
-        ArrayList<InstrumentDetails> results = new ArrayList<InstrumentDetails>(16);
+        List<InstrumentDetails> _results = new List<InstrumentDetails>(16);
 
         if (string.IsNullOrWhiteSpace(search.DirectoryPath) || !Directory.Exists(search.DirectoryPath))
-            return results;
+            return _results;
 
         string[] files = Directory.GetFiles(search.DirectoryPath, "*.json");
 
@@ -116,55 +84,51 @@ public class InstrumentDetailsSearch
             MaxDegreeOfParallelism = Math.Min(16, LowLatency.HouseKeepingCores.Length)
         };
 
-        object gate = new object();
+        object resultsLock = new object();
 
-        // Thread-local aggregation → no shared writes inside the hot loop
-        Parallel.ForEach<string, ArrayList<InstrumentDetails>>(files, parallelOptions, () => new ArrayList<InstrumentDetails>(64), (string filePath, ParallelLoopState loopState, ArrayList<InstrumentDetails> local) =>
+        // Each thread gathers its own matches and takes the lock once, at its end
+        Parallel.ForEach<string, List<InstrumentDetails>>(files, parallelOptions, () => new List<InstrumentDetails>(64), (string filePath, ParallelLoopState loopState, List<InstrumentDetails> threadResults) =>
         {
             InstrumentDetails instrumentDetails;
             try
             {
                 instrumentDetails = InstrumentDetails.FromFile(filePath);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
                 Console.WriteLine($"InstrumentDetailsSearch.Search() Failed to parse: {filePath}");
-                Console.WriteLine(ex.ToString());
+                Console.WriteLine(exception.ToString());
                 throw; // preserve existing behavior: fail hard on a bad file
             }
 
             // --- Apply filters (only when specified) ---
             if (search.InstrumentType.HasValue &&
                 instrumentDetails.Definition.InstrumentType != search.InstrumentType.Value)
-                return local;
+                return threadResults;
 
             if (!string.IsNullOrWhiteSpace(search.Exchange) &&
                 !instrumentDetails.Definition.Exchange.ToString().Equals(search.Exchange, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
             if (!string.IsNullOrWhiteSpace(search.Ticker) &&
                 !instrumentDetails.Symbology.Ticker.Equals(search.Ticker, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
             if (!string.IsNullOrWhiteSpace(search.Root) &&
                 !instrumentDetails.Definition.Root.ToString().Equals(search.Root, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
-            local.Add(instrumentDetails);
-            return local;
+            threadResults.Add(instrumentDetails);
+            return threadResults;
         },
-        (ArrayList<InstrumentDetails> local) =>
+        (List<InstrumentDetails> threadResults) =>
         {
-            if (local.Count == 0) return;
-            lock (gate)
-            {
-                foreach(InstrumentDetails details in local)
-                    results.Add(details);
-            }
+            lock (resultsLock)
+                _results.AddRange(threadResults);
         });
 
-        results.Sort((InstrumentDetails a, InstrumentDetails b) => string.CompareOrdinal(a.FilePath, b.FilePath));
-        return results;
+        _results.Sort((InstrumentDetails left, InstrumentDetails right) => string.CompareOrdinal(left.FilePath, right.FilePath));
+        return _results;
     }
 
 }
@@ -185,7 +149,9 @@ public sealed class Leg
 // ======================= The InstrumentDetails model =======================
 /// One instrument's catalog record, <catalog>/<exchange> <root>/<symbol>.json: the facts its header is built from, held as the
 /// header's own definition structs so each fact is written once, and what only the catalog needs (dates nobody trades on,
-/// descriptions, the schedule). Only the type's own section is present. Cold path: read at startup and by tools.
+/// descriptions). Only the type's own section is present. What changes over a contract's life reaches a backtest another way:
+/// the tick size as a generic tick, the front month from last-trade dates (see Spec.md "Instrument definitions"). Cold path: read
+/// at startup and by tools.
 [RegisterJson]
 public sealed class InstrumentDetails
 {
@@ -194,7 +160,8 @@ public sealed class InstrumentDetails
 
     // --------- The header's facts ---------
     [JsonPropertyOrder(-2)] public InstrumentDefinition Definition;   // every type's
-    [JsonPropertyOrder(-2)] public double TickSize { get; set; }       // the price grid at listing; Schedule holds every later change
+    [JsonPropertyOrder(-2)] public double TickSize { get; set; }       // the price grid at listing; a later change is a TickSize generic tick
+    [JsonPropertyOrder(-2)] public TickBand[] TickBands { get; set; } = [];   // a variable tick rule's bands, in grid ticks; empty for a fixed grid (only options have one)
     [JsonPropertyOrder(-1)] public FutureDefinition? Future;          // a future's own; null for every other type
     [JsonPropertyOrder(-1)] public OptionDefinition? Option;
     [JsonPropertyOrder(-1)] public StockDefinition? Stock;
@@ -207,8 +174,7 @@ public sealed class InstrumentDetails
     public string Description { get; set; } = string.Empty;
     public string DatabentoSymbol { get; set; } = string.Empty;   // the venue's raw symbol: ESM1, ESU8-ESZ8
     public string? Units { get; set; }                             // CME's unit of measure: IPNT, BBL, BU
-    public MatchType MatchType { get; set; } = MatchType.Unknown;  // fill allocation at a price level; not FIFO for ~3,100 CME contracts
-    public Session[] Sessions { get; set; } = Array.Empty<Session>();
+    public MatchRule MatchRule { get; set; }   // fill allocation at a price level; not FIFO for ~3,100 CME contracts
 
     // A future's dates nobody trades on; null when the exchange has none (see Spec.md "Future dates")
     public Timestamp? FirstTradeTimestamp { get; set; }
@@ -216,15 +182,6 @@ public sealed class InstrumentDetails
     public Timestamp? FirstDeliveryTimestamp { get; set; }
     public Timestamp? LastDeliveryTimestamp { get; set; }
     public Timestamp? FinalSettlementTimestamp { get; set; }
-
-    // Each change to a header field over the contract's life, applied by whoever runs the clock; the header holds the value now
-    public List<InstrumentDetail> Schedule { get; set; } = new List<InstrumentDetail>();
-
-    // Exactly the fields a schedule entry may change. Front-month flips are derived from the tick data where daily volume crosses (see Spec.md "Front month")
-    public static readonly HashSet<string> Replayed = new HashSet<string> { nameof(TickSize), nameof(MatchType), nameof(FutureHeader.IsFrontMonth), nameof(InstrumentHeader256.TickBands) };
-
-    // The plain fields whose values a rule derived rather than the exchange stated (FirstPositionTimestamp); null when none. A schedule entry says so itself
-    public HashSet<string>? DerivedFields { get; set; }
 
     // Finds another record by name: a spread's legs and an option's underlying. The catalog's loader sets it.
     public static Func<string, InstrumentDetails>? GetInstrumentDetails { get; set; }
@@ -322,6 +279,7 @@ public sealed class InstrumentDetails
             CoreGroupId = coreGroupId,
         };
         header256.AsInstrumentHeader().SetTickSize(TickSize);
+        header256.TickBands = Data.TickBands.FromBands(TickBands);
 
         // Step 2: the type's own section
         switch (Definition.InstrumentType)
@@ -366,27 +324,5 @@ public sealed class InstrumentDetails
         leggedHeader.LegCount = legDetailsList.Count;
         for (int legIndex = 0; legIndex < legDetailsList.Count; legIndex++)
             leggedHeader.Legs[legIndex] = new LegHeader() { InstrumentHeaderId = getInstrumentHeaderId(legDetailsList[legIndex].Leg.Symbol), Weight = legDetailsList[legIndex].Leg.Weight };
-    }
-
-    /// Applies one schedule entry to a header row: the value it holds from that moment. Throws on a field no header holds.
-    public static void ApplyScheduled(InstrumentDetail instrumentDetail, ref InstrumentHeader256 header256)
-    {
-        switch (instrumentDetail)
-        {
-            case InstrumentDetail<double> tickSize when instrumentDetail.Field == nameof(InstrumentHeader.TickSize):
-                // Why refused: a variable-tick instrument's grid is its rule's finest step and its bands are counted in it (see Spec.md)
-                if (!header256.TickBands.IsEmpty)
-                    throw new InvalidDataException($"InstrumentDetails.ApplyScheduled: a TickSize change at {instrumentDetail.Timestamp} on an instrument with tick bands, must not happen; schedule new TickBands instead");
-                header256.AsInstrumentHeader().SetTickSize(tickSize.Value);
-                break;
-            case InstrumentDetail<TickBand[]> tickBands when instrumentDetail.Field == nameof(InstrumentHeader256.TickBands):
-                header256.TickBands = TickBands.FromBands(tickBands.Value);
-                break;
-            case InstrumentDetail<bool> isFrontMonth when instrumentDetail.Field == nameof(FutureHeader.IsFrontMonth):
-                header256.AsFuture().IsFrontMonth = isFrontMonth.Value;
-                break;
-            default:
-                throw new NotImplementedException($"InstrumentDetails.ApplyScheduled: a scheduled {instrumentDetail.Field} change has no header field; add it here or drop it from the schedule");
-        }
     }
 }

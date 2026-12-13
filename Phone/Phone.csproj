@@ -42,6 +42,7 @@
 		<ProjectReference Include="..\Provider\Provider.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
 		<ProjectReference Include="..\Chart\Chart.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
 		<ProjectReference Include="..\Widget\Widget.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+		<ProjectReference Include="..\Calendar\Calendar.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
 		<ProjectReference Include="..\Mirror\Mirror.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
 	</ItemGroup>
 

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Calendar;
 using Provider;
 using Socket;
 using Tools;
@@ -24,6 +25,8 @@ public static class MirrorRunner
         ServerContext serverContext = new(serverName, Access.Write);
         // Why: until the copy's ServerContext maps the header region, this is the only handle keeping it alive on Windows
         GC.KeepAlive(serverHeaderBox);
+        // Why here: the calendar's rings are arrays the Mirror copies, opened after the server's on both ends so the layouts match (see Spec.md "Calendar")
+        new CalendarRings(serverContext, Access.Read);
 
         // Step 2: the layouts. Why at startup and loudly: rows are tagged by array number, so a desk built differently would put them in the wrong arrays and show plausible but wrong orders
         if (localLayoutHash != serverContext.GetLayoutHash())

@@ -139,6 +139,25 @@ here; the reasoning lives here.
   scrolled to the end: the last row's bottom was 16 px under the bar's top before, and is now just above it. A grid
   with no horizontal bar loses nothing: that row is then 0 px high. A new grid widget includes this file, not the
   Fluent one.
+- **Alerts widget (2026-12-09).** `AlertsWidget` lists today's alerts (by UTC date, the day `AlertWriter` files them under),
+  newest first by alert time. It reads `Alerts/<yyyy-MM-dd>.alert` in two folders: the principal's, which holds its algo's
+  alerts, and this GUI's own `<principal>_GUI<n>`, which holds the GUI's own (a server raises none). Every second it reads
+  what each file gained, at most 64 MB a pass, since a simulation's alert day reaches 2 GB. A file is indented JSON objects
+  one after another, not one per line, so `LogReader` cannot frame it, and an alert still being written waits for the next
+  pass. Each column is the text Logging wrote, so a renamed enum value (files hold the action `Amend`, now `Replace`) still
+  shows. When a Logging is killed mid-alert, the next Logging on that day appends straight after the torn bytes (two files of
+  2026-10-01). The widget skips the torn alert and goes on from the next `{` whose next line holds `"Header"` two spaces in.
+- **Algos widget (2026-12-09).** `AlgoWidget` (menu "Algos", also on the phone) has one row per position the workspace's
+  strategy holds, refreshed every 250 ms:
+  - AlgoStatus: the risk switch on the position (Live, ReduceOnly, Stopped), as the Positions widget shows it.
+  - Behaviours: `AlgoState.BehavioursString`, each behaviour the strategy's code has on, with its reasons (see "Algo
+    behaviours"). Timestamp: when a reason last changed, to the millisecond; "—" never.
+  - PositionOrder: the Send Order widget's Position-tab status line. Both call `Context.NewPositionOrderStatusText`.
+  Each row is copied with `TryCopy`, so a row being written keeps its last value and nothing waits. A server workspace lists
+  nothing: strategy 0 has no algo, which is also why its Send Order Position tab is disabled. Every column sizes to its
+  content and the grid scrolls sideways, since behaviours with their reasons run long; the widget opens 1280 px wide.
+  Rows grow to show an exception's whole stack trace. Not shown: a remote desk's stand-in alerts, which go to
+  `<server>/LocalMirror`.
 
 ## A trade moves the book (2026-12-02)
 
@@ -1348,6 +1367,66 @@ the market. While the target works it replaces the strategy's own targets; once 
     position set), and the allocation resets both rows. Any working target ends, and the strategy trades on its own again. This
     matches the restart rule for the algo switch: nothing re-arms itself (a realtime strategy starts Stopped).
 
+## Algo behaviours (2026-12-09)
+
+A strategy's code labels what its algo is doing and why, so a trader watching a ladder can see in the AlgoWidget why a side
+pulled or widened. The strategy's own code pulls or widens, and `SetBehaviour` records that it did. An algo may also act on a
+behaviour its strategy turned on: `Algo.IsBehaviourActive` says whether any reason holds it on, and `TemplateLadderAlgo` rests
+nothing while Pull is on and only its exits (the levels that take the position toward flat) while ReduceOnly is on. So a
+strategy stops its algo only through a behaviour, never through an unlabelled flag: `TemplateStrategy0` pulls around soy
+reports and weather runs for `ReportEvent` and `WeatherEvent` (2026-12-09; before, `Requote` took an `isPaused`). A widening
+the strategy does itself is labelled the same way: `TemplateStrategy1` sets its ladder's `TicksBetweenLevels` to 2 and `Widen`
+for `VolatilitySpike` while the second month's one-second volatility is above 6 ticks.
+
+- **The call.** `Algo.SetBehaviour(AlgoBehaviour, AlgoBehaviourReason, isActive)` turns one behaviour on or off for one reason
+  and returns `isActive`, so a rule reads as one `if`. A strategy calls it every pass with the rule's condition, so a reason
+  clears itself once the condition is false. The template strategies do it this way, as they price:
+  `bool isQuoteInvalid = _templateLadderAlgo.SetBehaviour(AlgoBehaviour.Pull, AlgoBehaviourReason.InvalidQuote, !isSecondQuoted || !isFrontQuoted);`
+  and `Wait` for `Initializing` while their statistics warm up. Either way they `return` a NaN price, and the algo, handed it
+  by `Requote`, builds no ladder and still calls `TryTarget`. Sending no targets cancels what is working; skipping `TryTarget`
+  would leave those orders in the market while the label says Pull.
+- **One writer per reason.** The strategy owns the template's InvalidQuote, because it sees every book it prices from;
+  `TemplateLadderAlgo` checks its own book without a label (2026-12-09). Why: when the algo also wrote InvalidQuote from its
+  own book alone, an unquoted front month had the strategy set the bit and the algo clear it on every book change, two row
+  writes a pass and a widget showing no Pull.
+- **Several at once, each with its own reasons.** The row holds, for each behaviour, a `Bitset64` of the reasons holding it on.
+  A behaviour is on while any of its reasons is set. Why not one reason set shared by every behaviour: say Pull is on for both
+  InvalidQuote and SessionClose. When the quote comes back, clearing InvalidQuote must leave Pull on for SessionClose, and the
+  widget must be able to say which reason holds which behaviour. `AlgoState.BehavioursString` shows it as
+  `Pull(SessionClose) | WidenExits(VolatilitySpike, EconomicEvent)`, in the `|` style of a reject's reasons.
+- **Behaviours** (`AlgoBehaviour`, at most 16): Pull, PullBids, PullAsks, PullExits, Widen, WidenBids, WidenAsks,
+  WidenEntries, WidenExits, ReduceOnly, HedgeOnly, Wait and Creep.
+  - Entries add to the position and exits reduce it.
+  - There is no PullEntries, because that is ReduceOnly.
+  - Wait means "does nothing for a while", and what that means is the trader's choice.
+  - Creep steps toward its price a tick at a time.
+  - This ReduceOnly is the strategy's, acted on by its algo (`TemplateLadderAlgo`). The risk switch's ReduceOnly on the
+    position is separate, and the RiskLayer enforces it (see "Algo stop").
+- **Reasons** (`AlgoBehaviourReason`, at most 64), in groups since 2026-12-13 (the user: logical order; renumbered, so the
+  widget lists them in this order too):
+  - the strategy: Initializing 0 (its statistics are not yet initialized);
+  - the market: InvalidQuote 1, LiquidityGone 2, VolatilitySpike 3, BidAskForecast 4, DailyPriceBands 5;
+  - the calendar: SessionOpen 6, SessionClose 7, WeekClose 8 (renamed from EndOfSession and EndOfWeek), Holiday 9,
+    FlatBy 10 (a contract the strategy trades or prices from is near its flat-by);
+  - scheduled events: EconomicEvent 11, ReportEvent 12, EarningsEvent 13, WeatherEvent 14;
+  - risk: DailyStopLoss 15 (the strategy's loss today has reached its daily stop).
+  A working position order is not a reason:
+  the widget reads that from the position's `PositionOrderTarget` row.
+- **The row.** `AlgoState` (`OrderType` 21, 192 bytes). `Header<OrderType>` takes 4 bytes, then `Timestamp` @8 (when a reason
+  last changed), then `ReasonsByBehaviour` @16 (16 × `Bitset64`, indexed by behaviour).
+  - There is one row per position in `<server>/AlgoStates`, created right after `PositionOrderStates`, at
+    `GetLocalPositionIndex(strategyId, instrumentId)`.
+  - Only the strategy's algo writes it, and only when a reason changes.
+  - The server resets it at `AllocatePosition`, so a restarted strategy starts with no behaviours, as it starts with no
+    position order.
+- **Cost on the hot path.** Measured with BenchmarkDotNet in a scratch copy, 8 rules a pass, on a desktop:
+  - 5.7 ns a pass when nothing changes: one bit compare a rule;
+  - 7.5 ns for the first draft, which wrote two bits a rule;
+  - about 8.5 ns more when a rule flips, for `Clock.Now` and the row write;
+  - no allocation.
+  On the box, the first write after the widget has read the row costs more (a reader on another core), but that happens only
+  on a change. A rule that flips every pass writes every pass, and nothing smooths it out.
+
 ## Spreads must be two-leg +1/-1 calendars
 
 `Spread` builds its risk legs as +1/-1, so any other shape (a butterfly, a ratio spread) would be
@@ -1567,6 +1646,9 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   P&L series calling `Position.Profit` (the instrument's own book and cached quote), can see a torn value. The cached
   quote was already read this way before; the own book now is too. Proposed fix: in realtime the trading thread fires
   the due reminders on its idle passes, as simulation does, and a strategy process runs no Clock thread.
+  Since 2026-12-09 the template strategies' calendar reminders (`TemplateStrategy1`'s flat-by and corn reports,
+  `TemplateStrategy0`'s flat-by, soy reports and weather runs) set their algo's behaviours on the Clock thread, so live an AlgoState
+  row has two writers, the reminders and the strategy thread's `SetBehaviour`; the same fix leaves one.
 - `Instrument.TryGetQuote(out quote)` is the own book's quote: the one the feed last set, else read from the book;
   `Instrument.TryGetQuote(in book, out quote)` is the one quote rule (open, both sides present) for any book.
 - Until 2026-10-16 each strategy's book was a shared region under its own directory, written under sequence bumps
@@ -1630,7 +1712,8 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   `CoreGroupScenario.NewStrategyClient(strategyName)` names it `<group>_<strategy>_Production` live and
   `<group>_<strategy>_CoreGroup` in simulation. A `Strategy` built with a client (`new Strategy(scenario, client)`) keeps
   its positions, fills, statistics, alert file, workspace and 64 order slots apart from the scenario's own client;
-  `GetFuture`, `GetSpread` and `GetFutureChain` take the client the instrument is for. The scenario's own client is
+  `Strategy.GetFuture`, `GetNextMonth`, `GetSpread` and `GetFutureChain` get the instrument on the strategy's own client (until 2026-12-08
+  they were the scenario's, with the client as an argument). The scenario's own client is
   `Clients[0]` (there is no `Scenario.Client` since 2026-12-04; a scenario's Build method adds it with
   `Clients.Add(new AlgoClient(ClientName, ServerName))` and its clock handler calls `ReadSockets()`): it carries the
   alert manager and the server-alive check, and is idle if every strategy has its own.
@@ -1660,7 +1743,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   the position and before it replies (strategy 0 has no client, so this is the only seed it gets). The client writes
   it after the reply, which is what clears a restarted strategy's leftover working quantities while the server stays
   up, and from then on only the client's risk layer writes it. The server's own checks use `ServerWorkingRisks`. A spread's legs are asked for first, by both the client and the server.
-  Strategy code is unchanged: `Scenario.GetFuture` is the instrument and `Strategy.GetPosition` the position.
+  Strategy code is unchanged: `Strategy.GetFuture` is the instrument and `Strategy.GetPosition` the position.
 - **Both block on the admin echo.** They are startup (or roll) calls. In a backtest the clock thread answers admin
   requests once the clock runs, so neither can be called from a market-data callback there; this was already true
   of `GetInstrument`.
@@ -1771,15 +1854,49 @@ the re-price opens the same gap again (EMD_TESTING, 2026-03-19: 604,330 re-price
 
 Whether an instrument is trading is what the exchange says, not what a timetable predicts. The
 instrument header's `TradingStatus` byte is the only session state. What may be sent in it is one
-rule, `RiskLayer.MaySend(tradingStatus, orderTargetAction)`, used by `Algo.Send` (both modes),
+rule, `RiskLayer.MaySend(tradingStatus, venue, orderTargetAction)`, used by `Algo.Send` (both modes),
 `RiskLayer.ValidateInstrument` (a create, client and server) and the simulated exchange (every
-target), so the three cannot disagree (2026-10-21):
+target), so the three cannot disagree (2026-10-21; the venue since 2026-12-12). For CME:
 
-| Status | Create | Amend | Cancel |
+| Status | Create | Replace, Reduce | Cancel |
 |---|---|---|---|
-| Open, Auction | yes | yes | yes |
+| Open, PreOpen, PreCross, Cross, NewPriceIndication | yes | yes | yes |
+| AuctionNoCancel | yes | no | no |
 | Halted | no | no | yes |
-| Closed, Unknown | no | no | no |
+| every other status, Unknown included | no | no | no |
+
+### Trading status (2026-12-12)
+
+The user's design, replacing our six coarse states and Databento's action beside them:
+- **One full list of states.** `TradingStatus` holds every state CME, the stock exchanges and options venues send, as they send
+  it: Unknown 0, Open 1, Closed 2, PreOpen 3, Halted 4, AuctionNoCancel 5, Quoting 6, Paused 7, Suspended 8, PreCross 9,
+  Cross 10, Rotation 11, NewPriceIndication 12, PreClose 13, PostClose 14, NotAvailableForTrading 15. 0-5 kept their numbers,
+  so every file written before reads as before; 3 was `Auction`, renamed `PreOpen`, so a JSON record that wrote "Auction"
+  by name no longer reads back. Before, CME's PreOpen, NewPriceIndication, PreCross and Cross were all `Auction` (3), and its
+  Close, PostClose and NotAvailableForTrading all `Closed` (2); now each is its own state.
+- **What a state allows is a rule in code, per venue.** `TradingRules` holds, for one venue, a 64-bit mask per question (send,
+  modify, cancel): bit n on means state n allows it. `TradingRules.s_tradingRulesByVenue` has a row per byte a `Venue` can
+  hold, so every venue indexes in range. CME's row (`Own`) is the table above, exactly the rule before. Every stock exchange's
+  row is empty, so it allows nothing until its rules are checked: the same state can mean different things on different
+  exchanges (a stock exchange may take orders for a reopening auction during a halt). The venue is the order's
+  (`OrderTarget.Venue`).
+- **Why not in the record** (the user's first sketch put the answers in each status record): a rule found wrong would be frozen
+  into two years of files until they were rebuilt, and the backtest converter and the live C++ feed handler would each write
+  CME's rules, so a backtest and live could drift apart. In code, one fix replays every recorded day with it.
+- **Questions that do not depend on the venue** are masks on the state itself (`TradingStatuses`): `IsAuction` (orders rest and
+  nothing matches until an uncross: PreOpen, AuctionNoCancel, Quoting, PreCross, Cross, Rotation, NewPriceIndication) for the
+  ladder's colour, and `IsClosed` (Closed, PostClose, NotAvailableForTrading) for the session's end. "Open" is the one state
+  `Open`, continuous trading on every venue, so its readers keep `== TradingStatus.Open`.
+- **The record holds only what the exchange said:** `TradingStatusUpdate` is the state @32 and the reason @38. Databento's
+  `is_trading` and `is_quoting` flags and the separate action field are deleted (the user, 2026-12-12): the full state says the
+  same. @33-@37 are reserved. No file was ever written with the flags and action (the Databento session, 2026-12-12: the only
+  status files are the old `.TradingStatus` ones, bytes 33-63 zero), so nothing is rebuilt for them. The Databento converter
+  writes every `.GenericTick` file fresh from raw with the full states once its rewrite is approved.
+- **Short-sale status** is `ShortSaleStatus` (Unknown 0, Allowed 1, AboveBestBidOnly 2), on `ShortSaleStatusUpdate` @32 and
+  `StockHeader` @168, replacing `IsShortSaleAllowed`. "Fully restricted" (no borrow) comes from a broker's locate, not an exchange
+  feed, so it is not a state here.
+- **Hot path.** `MaySend` is one array load and one shift and test where it was a switch; `IsClosed` and `IsAuction` one shift and
+  test. Nothing allocates. Not benchmarked.
 
 An instrument whose first status has not arrived yet (Unknown) cannot trade; a live server must
 publish status from the snapshot at startup. A refusal is `NotInSession` (or `NotInSessionInFlight`,
@@ -1797,7 +1914,7 @@ An algo sends only while it sees `Open`, but it learns of a close through the fe
 microseconds before a close meets the close at the client's risk check, the server's, or the exchange. It
 used to come back `NotInSession` and pause the algo. Now:
 
-- **The time of the change is in the header.** `InstrumentHeader.TradingStatusTimestamp` (offset 64) is the
+- **The time of the change is in the header.** `InstrumentHeader.TradingStatusTimestamp` (@76 since 2026-12-08) is the
   exchange time of the update that last changed `TradingStatus`. Only `Server.OnTradingStatusUpdate` writes
   it, on a change only (a repeated status keeps the time of the change), before the status byte, which it
   stores with `Volatile.Write`, so a reader that sees the new status sees its time.
@@ -3461,6 +3578,9 @@ correlations EMD–ES 0.85, EMD–NQ 0.70, ES–NQ 0.90: the separate betas are 
   moving averages, but a point must be fixed-size, so it caps the inputs and needs a field per pair, a `FileType` and
   a Logging writer. Worth revisiting if the Logging client count (one per Correl, 1,024 at most) becomes the limit.
 - **The betas are not saved**, only the pairs. A strategy that wants to chart them adds a `Series` per beta.
+- **`GetPoint(inputs)`** (2026-12-09) is the target the betas give for these inputs, without adding them: the theoretical
+  point, NaN until the betas solve. It is the preview, as `GetPoint` is on the other statistics, but it returns the
+  target, not a point struct, because a regression has none.
 - **The time** (2026-11-22): `OnValues(timestamp, inputs, target)` stamps every pair with the time given;
   `OnValues(inputs, target)` reads `Clock.Now` once for all of them, not once per pair.
 - **A pair's name and file** are `<name> <input>-<input>` with the two names in sorted order (`<name> <input>-Target`
@@ -3683,28 +3803,59 @@ trade was implied, and one aggressor's fill can be part outright and part implie
 - **The rule, live and in backtests alike** (agreed 2026-12-07 by this session, the CME session and the Databento session). Per
   instrument, per trade entry: one entry of CME's trade message (template 48) and the orders it lists, never pooled with other
   entries of the same TransactTime (Databento's T row and the F rows after it):
-  1. The entry lists the orders it filled, in sequence, continued in overflow messages; under an aggressor entry the first is
-     the aggressor's own, which is skipped (Databento: the F row with the T row's order id).
+  1. The entry lists the orders it filled, in sequence. An event's orders are one queue: each trade message's entries join its
+     end and its orders are dealt from its front, so an entry's orders can continue in later messages of the same TransactTime,
+     including messages that carry new entries of their own (ILink3, 40 hours: on channel 340 7 such, against 291 continuations
+     with no entries; on 318 1 against 504, so every channel needs the queue). ZSF7 at the 2026-12-07 open, TransactTime 1796653830140115287: 43 entries and no orders, then 28 entries
+     and 29 orders all owed to the first message, then 85 orders. Only the live parser deals the queue: Databento writes each
+     T row with its own F rows, at the packet that completes them (that event's 330 F rows of 55 ZS entries all on their T
+     row's instrument and price; 7,315,737 F rows over 98 ZL days, none without an open entry), so the converter needs
+     nothing. Under an aggressor entry the first listed order is the
+     aggressor's own, which is skipped. Template 48 has no aggressor-order field (the entry holds price, size, security, RptSeq,
+     order count, aggressor side, action and trade entry id), so Databento takes the T row's order id from this list; it writes
+     the aggressor's F row only when that order already rested in its book, and then always first, for the entry's size (ZL
+     2026-11-24: 1,985 such entries; the other 58,648 aggressors were fresh and have no F row).
   2. A listed order on the side opposite the entry's aggressor is that entry's outright lots: `Buy`/`Sell`.
   3. Every other listed order (under a no-aggressor entry, or on the aggressor's own side) is leg lots on the side it rested:
      `LegBuy` if it was an ask, `LegSell` if a bid. The own-side case is real: 18 lots on ZL on 2026-11-24.
-  4. An aggressor entry's lots less its outright lots are implied: `ImpliedBuy`/`ImpliedSell`.
+  4. An aggressor entry's lots less its outright lots and its own-side leg lots are implied: `ImpliedBuy`/`ImpliedSell`
+     (corrected 2026-12-09; it was size less outright, which counted the own-side legs twice). The entry's size counts
+     everyone on the aggressor's side at the price, so own-side orders filled through the spreads are inside it: on ZL on
+     2026-11-24 (security 42013109, TransactTime 1795502927717015287) a `Buy` of 5 listing three resting 1-lot bids, with no
+     seller in that book, is `ImpliedBuy` 2 + `LegSell` 3, not 5 + 3. Every entry prints exactly its size; the lots listed
+     after the aggressor's own order (outright plus own-side legs) above it are a bug (the converter throws).
+     Evidence: Databento, 98 ZL days, 681 entries with own-side fills, the aggressor's own row (where listed, 45 of them)
+     equal to size less outright less own-side every time; ILink3 on the wire, 19 such entries in 40 hours of channel 340,
+     every one with outright 0 and the aggressor's LastQty exactly that remainder. A grains case: of 5,806,331 aggressor
+     entries on 318 in the same hours, none had an own-side fill.
   5. A no-aggressor entry whose orders rested on both sides: `Auction`. One side only is a leg (step 3), the one-sided prints
      of an opening uncross included. Why per entry: two side-N entries of one TransactTime in different packets (ZLF7-ZLH7,
-     13:09 CT, 13 lots filling bids then 1 filling asks) are two legs, and pooled they looked like an auction.
-  6. One `Trade` per kind, in the order outright, implied, leg, at the entry's exchange timestamp, in the packet of the
-     entry's last listed order (so only an entry whose list overflows moves to a later packet).
+     13:09 CT, 13 lots filling bids then 1 filling asks) are two legs, and pooled they looked like an auction. On the wire
+     (ILink3, grains opens and reopens on 2026-12-07 and 12-08, channel 318's reopen) a both-sided entry of size q lists
+     exactly 2q, buys equal to sells, a one-sided one exactly q, and none lists between.
+  6. One `Trade` per kind, in the order outright, implied, leg, at the entry's exchange timestamp. Live, every entry goes
+     out at the end of the packet it is read in (the user's decision, 2026-12-11, replacing the wait of 2026-12-07): lots
+     whose orders are not listed yet count as outright (`Buy`/`Sell`) and come off the book, and nothing corrects them when
+     the rest of the list arrives (its orders are dealt from the queue and dropped); a no-aggressor entry's unlisted lots stay
+     `None`. Why: on a sweep the trade must move the book before CME's book messages, which follow it by a median 0.42 to
+     0.58 ms (channels 310, 318, 326; 0.9 ms on grains 340, 1.2 ms on FX 314), and the list's continuation comes about
+     10 µs after the first packet. A trade only removes lots, so an early outright label can make the book thinner for that
+     half millisecond, never crossed, and the event's close restates every traded price. Late aggressor entries whose
+     unlisted lots were partly implied (ILink3): 310 0 of 776, 318 3 of 6,095 (15 lots), 326 0 of 39 in 52 hours; 314 28 of
+     51 in 12 hours; 340 258 of 271 in 40 hours. Backtests keep the full list's label (the user's decision, 2026-12-11): the
+     converter labels every lot from the entry's whole list, so the simulator never fills a queue with implied lots that live
+     showed as outright for half a millisecond. Live and backtest labels differ only on those late entries.
   A listed order's side comes from the order table: live the CME server's, seeded from the market-by-order snapshot, in
   backtests the converter's. An order the table does not hold keeps its lots (live: its side from the best bid/ask before the
   event; Databento: the F row's own side) and is counted as a `GhostFill`, one counter per channel live, one per conversion
   in the converter; after a seeded start a non-zero count is a table bug. A no-aggressor entry's lots that no listed order
   covers stay a `None` print and are counted (`UnlistedTradeLots`, 0 on ZL that day). On ZL on 2026-11-24 (Databento, per entry): 183,791
-  aggressor lots = 151,617 outright + 32,174 implied (17.5%); 64,272 leg lots under one-sided side-N entries plus 18
-  same-side; 23 auctions of 661 lots. Pooling by TransactTime gave 27 lots the wrong kind. The converter's staging run of that
+  aggressor lots = 151,617 outright + 32,156 implied (17.5%) + 18 own-side leg lots; 64,272 leg lots under one-sided side-N
+  entries; 23 auctions of 661 lots. Pooling by TransactTime gave 27 lots the wrong kind. The converter's staging run of that
   day (cataloged instruments only, so no butterflies, user-defined or ZL-MZL spreads) matched an independent scan of the raw
-  file lot for lot: outright 151,121, implied 32,111, legs 62,240, auction 22 entries / 660 lots, 0 GhostFills, 0 prints in the
-  wrong array. ILink's earlier structural rule
-  (98.6% agreement) is replaced by this one.
+  file lot for lot: outright 151,121, implied 32,093, legs 62,240, auction 22 entries / 660 lots, 0 GhostFills, 0 prints in
+  the wrong array. Under step 4 before its correction it read implied 32,111: the 18 lots are the 6 entries' same-side fills
+  the raw file shows, and nothing else moved. ILink's earlier structural rule (98.6% agreement) is replaced by this one.
 - **Tick files.** A print stays `MarketByOrderAction.Trade`; its side byte holds the `AggressorSide` (`Order.AggressorSide`,
   `Order.NewTrade`). Files written before this hold only `Buy` (bid array), `Sell` (ask array) and `None`. YM, RTY, NQ, NKD
   and EMD on 2025-11-25 were counted, and every changed path (book, simulator, own-order filter) treats those three as before.
@@ -3726,11 +3877,16 @@ trade was implied, and one aggressor's fill can be part outright and part implie
 - **Own orders.** `OwnOrderFilter` shares our resting orders' recorded fills with the prints that took lots from their side
   (`Buy`/`Sell` and now `LegBuy`/`LegSell`), and finds our aggressive orders' prints by `GetSign` (outright and implied).
 - **Open.**
-  - Overflow: CME sends a long order list on in later template-48 messages, in later packets, with the same TransactTime (2 of
-    1,991 trade messages on grains, 11 of 71,930 on channel 318, none on ES, 6 to 30 µs later). The CME session proposes
-    sending each entry once its own orders are in, so only an overflowing sweep's tail waits; the converter stamps each entry
-    with the packet its orders completed in (Databento: 254 F rows in 91 ZL trades, 2.2 to 17.1 µs later, always at the price
-    of the last T row, never another row of that instrument between). Rule step 6 assumes the wait; the user's decision.
+  - Overflow (decided 2026-12-07: wait, rule step 6): CME sends a long order list on in later template-48 messages, in later
+    packets, with the same TransactTime (2 of 1,991 trade messages on grains, 11 of 71,930 on channel 318, none on ES, 6 to
+    30 µs later), dealt from the event's one queue (step 1). Each entry is sent once its own orders are in, so only an
+    overflowing sweep's tail waits; the converter stamps each entry with the packet its orders completed in (Databento: 254 F
+    rows in 91 ZL trades, 2.2 to 17.1 µs later). No C++ reads the order list yet (P71, P76).
+  - Step 1's first order is the aggressor's own: verified on ILink3's recordings (2026-12-07 00:16 to 12-08 16:05 CT), all
+    6,150,966 aggressor entries on 340 and 318. It is never a resting order on the opposite side; 6,088,546 were never seen
+    resting in the recording (no snapshot read, so a few may have rested before it began), 62,420 had rested on the
+    aggressor's side first; its LastQty is q less own-side lots in every one.
+    A check at the first production restart can confirm nothing changed.
   - Acceptance test: one full recorded day of MDP3 (channels 340, 318, 310) run through the CME server's code offline, against
     the Databento conversion of the same day; every Trade's side and levels identical per instrument and exchange time. Needs
     the user's OK to record.
@@ -3882,7 +4038,7 @@ MBO in backtests, CME MDP3's order book live) says which order moved, not what a
 order events into level totals and those totals into the 64-tick book. That is `MarketByPriceFromOrders` (`Data/
 MarketByPriceFromOrders.cs`).
 
-- **Full depth.** Each side keeps every level's total (`PriceLevelsByTicks`): an array over 65,536 ticks centred on the
+- **Full depth.** Each side keeps every level's total (`PriceLevelsByTicks`): an array over 131,072 ticks centred on the
   side's best price at the last snapshot (or its first level), an occupancy bitmap that finds the next level in a few word
   reads, and a short list (64) for a level outside the array. An add puts its lots on its level, a reduce or a cancel takes
   them off; a print moves nothing (the feed states the resting side's change as its own event).
@@ -3918,8 +4074,25 @@ MarketByPriceFromOrders.cs`).
   slot, and the walk in `Fill` or `Refill` went round for ever, hanging `EndSnapshot`. No real contract trades near ±2.1
   billion ticks, so only a garbage price reaches it; the fix keeps the live feed thread from freezing on one. Found by the
   C++ session (its §29); in scratch the case that hung gives the right bests, before and after both are cancelled, and
-  ordinary prices give the same book as before. The converter's `TickHistoryParser.Ticks` throws on a price outside the int
-  range instead of wrapping it (Databento session, 2026-12-07; live with its new binaries at the contract-month migration).
+  ordinary prices give the same book as before. The converter keeps a resting order priced outside the int range out of
+  the book and counts it per day, and throws only on a trade there (Databento session, 2026-12-10; live CME has the same
+  rule). Before that it threw on any such price (2026-12-07), and before that it wrapped one: the recorded M6E file shows
+  a crossed book for the 22 hours a 1-lot ask at 30,000,000.0 rested.
+- **Width (2026-12-10).** The array was 65,536 ticks, half of it (32,768) about 31% of NQ's price in ticks. NQ keeps a
+  ladder of resting asks from about 140,000 ticks (NQ 35,000.00) up. When NQ opens near 101,000 to 105,000, every rung
+  lies past the array's top edge and the 65th fails, so the book goes not valid. Live, CME's 2026-12-07 recording had more
+  than 64 such asks against a market near 105,700. In backtests, the Databento NQ December contract over 29 sessions
+  (2026-11-02 to 2026-12-04, each array centred on the day's opening snapshot) failed at the opening snapshot on 11-22,
+  11-23, 11-25, 11-26 and 11-27 (91 to 111 far asks), and the simulator threw as if the file were corrupt; 11-20 reached
+  63. At 131,072 (±65,536, ±62% of NQ) none failed, and the most far levels held at once were 5 asks and 9 bids. MNQ, same
+  ticks, on 11-22 to 11-27: at most 41 far asks at 65,536 (none failed) and 10 at 131,072. The width only decides whether
+  a book breaks, never what it shows: the 64-tick book is the same at any width while the book is valid. Live CME already
+  used 131,072; this makes it the one default for both. Cost: about 1 MB per instrument instead of 0.5 MB, and a snapshot
+  clears twice as much; speed unchanged (65,536 against 131,072, best of 7, snapshot clears included: NKD 18.1 against
+  18.1 ns an event and EMD 18.2 against 18.2 on 2025-11-25, NQ 33.0 against 31.8 on 2026-12-02's first 21.6 million
+  events). A width per instrument was rejected: one more rule both sides must compute alike, to save memory. A far level
+  past a full list still empties the whole book by design: dropping it would leave a wrong total, or a negative one when
+  it is cancelled. (ILink3 session and this one.)
 - **Speed**, measured on whole recorded days, best of 7 passes: 15 to 25 ns an order event including the book write; the old
   aggregation plus its changed-levels path, which did less, 19 to 21 ns.
 - **Verified:**
@@ -3962,16 +4135,65 @@ holds the very same structs, and one builder, `InstrumentDetails.NewInstrumentHe
 
 **Run time.** After the definition the header holds what changes or is stamped: ids, CoreGroup, trading status and its
 time, `TickSize` and `InverseTickSize`, the three fees. `TickSize` is run time because it can change during a contract's
-life: the catalog record keeps the listing value (`InstrumentDetails.TickSize`) and every later change in its `Schedule`;
-`InstrumentHeader.SetTickSize` is the one place the grid moves, writing both fields. A future's `IsFrontMonth` is run time
-the same way. The definition is never written after the header is built.
+life: the catalog record keeps the listing value (`InstrumentDetails.TickSize`), and every later change is a
+`TickSizeUpdate` generic tick (203, see "Generic ticks"); `InstrumentHeader.SetTickSize` is the one place the grid moves,
+writing both fields. A future's `IsFrontMonth` is run time the same way. The definition is never written after the header
+is built.
 
-**Schedules.** Whoever runs the clock applies them. The simulator, at clock start, writes every entry at or before the run's
-start into the header at once and sets a reminder for each entry inside the run, never one past its end (a pending
-reminder past the end drags the last tick past it). `InstrumentDetails.ApplyScheduled` turns an entry into a header value:
-`TickSize` and `IsFrontMonth` today. Front-month flips are now schedule entries in the catalog, derived from the tick
-data and marked `IsDerived`, or stated by CME; the simulator's own walk over last trade dates (`SetFrontMonths`) is gone.
-A plain field a rule derived is named in `DerivedFields`.
+**No schedule (2026-12-13, the user).** The catalog record holds no dated changes any more: `Schedule`, its entry classes
+(`InstrumentDetail` and its five leaves), `Replayed` and `InstrumentDetails.ApplyScheduled` are deleted, and so is the
+simulator's walk over them (`ApplySchedules`). Each thing a schedule carried went where it is simplest:
+- **Tick size:** a `TickSizeUpdate` in the contract's generic tick file, written on a change and restated in each day's 00:00
+  UTC block, so a backtest (always starting at a day's start) has the grid in force on its first tick. About 100 changes a
+  year, all STIR halvings in the Sunday gap. Live never changes a grid intraday (the C++ server reads definitions at start),
+  so it sends none.
+- **Front month (backtest):** `ServerSimulator.SetFrontMonths` at clock start, with Databento's rule: per exchange and root,
+  futures sorted by last trade, each is front from the previous future's last trade (the first from always) until its own.
+  It sets the flags in force at the run's start and one Clock reminder per flip inside the run, never one at or past its end.
+  The rule reproduced the catalog's old `IsFrontMonth` entries on all 322 futures of ZC, ES, SR3, CL and ZN (scratch,
+  2026-12-13). Live, the C++ server takes CME's lead-month list (P47); the two can disagree in a contract's last days
+  (accepted).
+- **Match rule and tick bands:** fixed catalog fields (below), no generic tick. Nothing replays a change of either: the match
+  rule's settings come from one sheet (2026-12-07) and nothing reads them (the simulator allocates FIFO; live, CME matches),
+  and tick bands are options-only, which are not replayed. Tick bands did change once (rules 17 and 18, 2026-06-28); the
+  catalog holds the current tables.
+Old catalog files still load: the `Schedule` property is ignored on read.
+
+**Match rule (2026-12-11).** `InstrumentDetails.MatchRule` is how CME allocates fills among resting orders at one price:
+the algorithm (`MatchType`, CME tag 1142) and its settings in one `MatchRule` record, a fixed catalog field since 2026-12-13
+(was a schedule entry). One setting per column of
+CME's Globex Product Reference Sheet (S:\CME\Reference\globex-product-reference-sheet.xlsm, sheet dated 2026-12-07, tabs
+"All Futures and Options" and "Delisted", header row 3):
+
+| Setting | Sheet column |
+|---|---|
+| `MatchType` | "Algorithm*" |
+| `TopPercent` | "Top Order Percent Allocation" |
+| `TopMinimumLots` / `TopMaximumLots` | "Top Order Allocation Minimum" / "Maximum" (lots: ZC 1 / 500, SR3 0 / 50,000) |
+| `FifoPercent` / `ProRataPercent` | "FIFO Percent Allocation" / "Pro-rata Percent Allocation" (both kept: 6E-6E SD and IQB-IQB RT publish FIFO 20 and a blank pro-rata) |
+| `ProRataMinimumLots` | "Pro-rata Minimum Allocation" |
+| `IsLevelingEnabled` | "Residual Allocation - Pro Rata Leveling/FIFO": Leveling true, FIFO false |
+
+- The sheet's percents are fractions (0.4); the catalog holds whole percents (40), and the converter throws on one that is
+  not whole. Top order is on when `TopPercent` is above 0; the sheet has no separate switch, so neither does the record.
+- A blank cell is 0 or false: LE, GF and HE are K with only FIFO 1, so FIFO in practice; SR3's top minimum 0 is a real 0.
+  `IsOnSheet` is false when the sheet does not list the product, and every setting is then 0; `MatchType` is still known
+  from the definition (tag 1142). The sheet has no lead market
+  maker column, so the record has no such setting. A spread with its own row (Strategy Type) takes that row.
+- Example, ZC: `{ "MatchType": "Configurable", "IsOnSheet": true, "TopPercent": 100, "FifoPercent": 40, "ProRataPercent":
+  60, "IsLevelingEnabled": true, "TopMinimumLots": 1, "ProRataMinimumLots": 1, "TopMaximumLots": 500 }`. SR3 (A): top 100%
+  of 0 to 50,000 lots, FIFO 0, pro-rata 100 with a 2-lot minimum, residual FIFO.
+- **Layout (2026-12-13):** a 20-byte struct, small enough for a generic tick's 32-byte payload should it ever need to travel:
+  `MatchType` @0, `IsOnSheet` @1, `IsLevelingEnabled` @2, the three percents @3-@5 as bytes (a percent never exceeds 100:
+  the user's rule), two reserved bytes, then ints: the two minimums @8, @12 and `TopMaximumLots` @16 (wide, so no lot count
+  on a future sheet overflows).
+  A record written before has no `IsOnSheet` and reads it false, so the catalog is rewritten.
+- Rounding, from CME's algorithm page as relayed by the Databento session (the sheet gives none): pro-rata lots are rounded
+  down and the remainder passes to the next step; leveling gives at most 1 lot to each order that got 0 from pro-rata,
+  then FIFO takes what is left.
+
+Catalog JSON only: live CME does the matching, so no header field and nothing for C++. The simulator still allocates FIFO;
+using these settings there is a later change the user takes up separately.
 
 **Periods and names.** A future or option is named by its own period, `ContractPeriod` (8 bytes: `PeriodType`, year,
 month, day, week), never by a date the exchange can move. `PeriodType` is Month, Day (a daily or weekly future named by
@@ -3979,8 +4201,15 @@ its day, CME tag 200 `yyyyMMdd`; an OPRA option by its expiry), Week (a weekly o
 quarter). The text writes the period, so a monthly, a weekly, a daily and a quarterly of one root never share a name:
 `Future XLME CA 2027-01`, `2027-01w3`, `2027-01-20`, `2027-Q1`. Where the exchange lists one instrument for a date, that is
 one contract whatever cycle the date belongs to (LME's third-Wednesday monthly is the daily prompt for that date).
-`Scenario.GetFuture` and `GetFutureChain` take a `PeriodType` (Month unless asked), so a chain never mixes periods; their
-`months` filter reads the contract's month, so `[1]` finds CLF7, not the contract that stops trading in January.
+`Strategy.GetFuture` and `GetFutureChain` select by contract, never by last trade date (2026-12-09): given a `ContractPeriod`, they
+take the root's futures of that period whose contract is that one or later, nearest first (sorted by contract, not row order), and
+`GetFuture` the first. One rule, nothing else: a contract that has stopped trading is still chosen, so a caller passing this month
+(`ContractPeriod.FromTimestamp(Clock.Now)`) on 2026-12-09 gets CL Dec-26, which stopped on 2026-11-20. Matching across products
+works whatever their last-trade rules: HO Jan-27 stops 2026-12-31, CL Jan-27 on 2026-12-21, and `GetFuture("XNYM", "CL",
+hoJan.Contract)` is CL Jan-27, where the old last-trade cut gave CL Feb-27. The period comes from the contract, so a chain never
+mixes periods; the `months` filter reads the contract's month, so `[1]` finds CLF7, not the contract that stops trading in January.
+`Strategy.GetNextMonth(future)` is the first other future of the same root and period from the future's contract on: the next
+listed contract (corn's May after its March), not the next calendar month.
 
 | Type | Name | Short |
 |---|---|---|
@@ -4009,9 +4238,11 @@ and an index is never traded, so those two are exempt) and refuses an inverse pe
 **Layout** (bytes; every type's row inside the 256-byte overlay): `InstrumentHeader` 128: `Header` @0, `InstrumentDefinition`
 @4 (`InstrumentType` @4, `Currency` @5, `TickRuleType` @6, `Exchange` @8, `Root` @16, `ProductGroupRoot` @24,
 `ExchangeInstrumentId` @28, `PointValue` @32, `Multiplier` @40, `DisplayFactor` @48), `InstrumentHeaderId` @56,
-`InstrumentId` @60, `CoreGroupId` @64, `TradingStatus` @65, `ProductGroupId` @66, `TradingStatusTimestamp` @72, `TickSize`
-@80, `InverseTickSize` @88, fees @96, @105, @114. `FutureHeader` 161 (definition @128, `Contract` @144, `IsFrontMonth`
-@160); `OptionHeader` 164 (`Contract` @144, `UnderlyingInstrumentHeaderId` @160); `StockHeader` 168; `PerpetualHeader` 176
+`InstrumentId` @60, `CoreGroupId` @64, `TradingStatus` @65, `ProductGroupId` @66, `IsImpliedMatching` @67, `UpperTicksBound` @68, `LowerTicksBound` @72,
+`TradingStatusTimestamp` @76, `TickSize` @84, `InverseTickSize` @92, fees @100, @109, @118 (the bounds came in on 2026-12-08
+and moved the six fields after them down 4 bytes; see "Generic ticks"). `FutureHeader` 161 (definition @128, `Contract` @144,
+`AssetClass` @153, `IsFrontMonth` @160); `OptionHeader` 164 (`Contract` @144, `AssetClass` @155, `UnderlyingInstrumentHeaderId`
+@160; see "Asset class"); `StockHeader` 169 (`ShortSaleStatus` @168; see "Generic ticks"); `PerpetualHeader` 176
 (funding rate, next funding, mark and index price from @144); `LeggedHeader` 184 (`LegCount` @128, legs @136). A pair and an
 index use `InstrumentHeader` alone. Every row's last 64 bytes, @192, are its tick bands.
 
@@ -4022,11 +4253,13 @@ and 18 went from two to four levels a side on 2026-06-28), so they are run time,
   eight `TickBand { int FromTicks; int StepTicks }`, lowest first, in ticks of the instrument's grid. A band applies from its
   price up, inclusive. An exclusive bound is the next grid price: CME's "P > 500" on a 5 grid is `FromTicks` 101. The lowest
   band starts at `int.MinValue`, and a slot with `StepTicks` 0 is unused. Empty means a fixed grid.
-- **Source:** dated `TickBands` entries in the catalog's schedule (`InstrumentDetailTickBands`, `"ValueType": "TickBands"`),
-  applied like every schedule entry. Each entry replaces all eight slots. `TickBands.FromBands` refuses more than eight
-  bands, bands out of order and a step below one tick, loudly, naming the entry.
-- **Grid:** a variable-tick instrument's grid (`TickSize`) is the rule's finest step, and its bands are counted in it, so a
-  `TickSize` schedule entry on an instrument with bands is refused rather than leaving the bands on the wrong grid.
+- **Source:** the catalog record's `TickBands` array (2026-12-13; was dated schedule entries), copied into the header by
+  `NewInstrumentHeader256`. Only options have a rule (futures and spreads have none in the data), options are not replayed,
+  and CME's tables have at most four bands a side. `TickBands.FromBands` refuses more than eight bands, bands out of order
+  and a step below one tick, loudly.
+- **Grid:** a variable-tick instrument's grid (`TickSize`) is the rule's finest step, and its bands are counted in it, so
+  `Server.OnTickSizeUpdate` throws on a tick-size change for an instrument with bands rather than leaving the bands on the
+  wrong grid; the converter never writes one.
 - **Use:** `Instrument.GetStepTicks(priceTicks)` (and `TickBands.GetStepTicks`) is the tradable step at a price: 1 on a fixed
   grid or below every band. It takes at most eight compares; BenchmarkDotNet over 1,024 prices measured 0.48 ns on a fixed
   grid and 1.6 ns on rule 1's three bands, with no allocation. Nothing refuses an off-step order yet; the exchange does.
@@ -4036,13 +4269,14 @@ and 18 went from two to four levels a side on 2026-06-28), so they are run time,
   - Rule 1's steps at ±500, ±505, 510, 0 and both int extremes.
   - Empty bands and prices below every band step 1.
   - Eight bands fit; nine, out-of-order and a zero step are refused.
-  - A schedule entry writes them, and a later entry replaces them.
-  - A `TickSize` entry is refused under bands but still applies on a fixed grid.
+  - A schedule entry writes them, and a later entry replaces them (schedule entries removed 2026-12-13).
+  - A `TickSize` entry is refused under bands but still applies on a fixed grid (now `Server.OnTickSizeUpdate`).
   - The catalog JSON round-trips them, `int.MinValue` included.
 
 **Catalog file.** `{ "Symbol", "TickSize", "Definition": {...}, "Future" | "Option" | "Stock" | "Perpetual": {...},
-"Legs", "UnderlyingSymbol", "Description", "DatabentoSymbol", "Units", "MatchType", "Sessions", the future's catalog-only
-dates, "Schedule", "DerivedFields" }`. `Symbol` is written for a reader and ignored on read. The old format does not load:
+"Legs", "UnderlyingSymbol", "Description", "DatabentoSymbol", "Units", "MatchRule", "TickBands", the future's catalog-only
+dates }`; `Schedule` was removed on 2026-12-13 and is ignored on read. `Sessions` was removed on 2026-12-11: nothing read it, and trading hours reach us as `TradingStatusUpdate`
+records; a date-only catalog date is 00:00 UTC of that date. `Symbol` is written for a reader and ignored on read. The old format does not load:
 the catalog is rewritten from the raw downloads, with a one-to-one map of old to new names kept for the tick files and the
 S: files named by symbol (keyed by file name and by the file's own symbol, since some old files were renamed halfway).
 
@@ -4116,118 +4350,483 @@ them, the first time a position is got, beside its markouts.
   the ES root's 1, 0, then 1 with ES Jun at 2 and ES Mar at −1 open together; a position that never left flat (NQ) wrote
   no point; no book position series. In run 2 ES Jun reads 0 again and the ES root 0, ES Mar's −1 having left with it.
 
-## Calendar (2026-12-07)
+## Calendar (2026-12-08; replaces the 2026-12-07 window)
 
-The calendar is a warning, not a news feed: it tells a strategy that a release, a holiday, a company or index event or one of
-its contracts' dates is near, so it can pause or reduce. It holds no forecast, previous or actual figures.
+The calendar warns a strategy that something which moves or stops its market is near:
+- an economic release;
+- a USDA report;
+- an exchange holiday;
+- one of its contracts' dates;
+- a weather model run.
 
-**Rows.** `CalendarEvent` (80 bytes: `Timestamp`, `CalendarEventType`, `Name`) heads one struct per type, as
-`InstrumentHeader` heads the instrument types:
+It carries what the sources publish ahead, such as an economic release's forecast and previous figure. It has no actuals.
 
-| Type | Its own fields |
+The code is in the `Calendar` project. It holds the event types, the files, the rings, the publisher, the strategy feed and
+`Calendar.exe`.
+
+**Event types.** Each type is its own struct, and each starts with `CalendarEventHeader` (88 bytes):
+- the type @0;
+- `IsCancelled` @4;
+- `Timestamp` @8: when it happens, in UTC;
+- `NicTimestamp` @16: when this version was first seen; 0 means always known;
+- `Name` @24.
+
+| Type | Size | Its own fields | Same event when | From |
+|---|---|---|---|---|
+| `EconomicEvent` | 108 B | `EconomicEventType` (Release, Speech, Testimony, Decision, Meeting, Auction), `ImpactType` (Low, Medium, High), `Currency`, `Previous`, `Forecast` | same `Timestamp`, `Name` and `Currency` | Forex Factory, hourly |
+| `ReportEvent` | 104 B | `ReportType` (18 NASS reports), `ReleaseId`, `Commodities` | same `ReleaseId` | NASS, daily |
+| `HolidayEvent` | 104 B | `ProductGroupRoot` (MDP3 tag 1151), `EndTimestamp` (trading resumes) | same `Timestamp` and group | CME trading schedules, daily |
+| `ContractEvent` | 96 B | `ContractEventType` (FirstPosition, LastTrade, FlatBy), `InstrumentId` | same instrument and date type | the allocated futures' headers, hourly |
+| `WeatherEvent` | 112 B | `WeatherModel` (Gfs, Gefs, EcmwfHres, EcmwfEnsemble, CpcOutlook), `RunTimestamp`, `EndTimestamp` (last data out) | same model and run | a fixed timetable |
+
+- An economic event has one type, even when two things happen together. A press conference is a Speech.
+- `Currency.All` marks an event that moves every currency (OPEC).
+- `Previous` and `Forecast` are kept as the source shows them, up to 8 characters ("3.85|3.4" means revised|first).
+- `Commodities` is a `Bitset64<Commodity>`: a report can cover several (Grain Stocks covers corn, soybeans and wheat).
+- A weather run has no commodities. Which ones a run matters to depends on the month the strategy trades, so the strategy
+  decides.
+- Every enum value is a file and shared-memory value, so never renumber one. `CalendarEventType` 3 and 4 were Corporate
+  and Index.
+
+**Versions.** A change is never an edit. It is a new version of the event: new, amended or cancelled.
+- A cancel is a copy with `IsCancelled` set. It is made for a filed event inside the span the download covers that the
+  download no longer lists. A later version without the flag restores the event.
+- `NicTimestamp` is when the version was first seen. It lets a strategy tell a release known for a week from one announced
+  this morning.
+- A new event first seen after it happened is stamped 0 (always known). It was missed, not announced late.
+
+**Files.** `<server>/CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent` (`CalendarEventFiles`):
+- There is one file per downloaded type and UTC day of the event, with one JSON line per version, only ever appended.
+- They are the history a backtest replays: each version appears when live first saw it.
+- A torn last line, left by a crash mid-append, is skipped on reading and cut by the next append. Any other line that does
+  not parse throws, naming the file and line.
+- Contract and weather events are derived, never filed.
+- A backtest server reads its own folder. To replay live's calendar, copy the live server's `CalendarEvents` folder into it.
+
+**Rings.** There are five shared arrays under the server's name, one per type:
+
+| Ring | Slots |
 |---|---|
-| `EconomicEvent` (100 B) | `EconomicEventType` (Release, Speech, Testimony, Decision, Meeting, Auction), `ImpactType` (Low, Medium, High), `Currency`, `Institution` |
-| `HolidayEvent` (104 B) | `HolidayType` (Closed, EarlyClose, LateOpen), `Exchange`, `EndTimestamp` |
-| `CorporateEvent` (104 B) | `CorporateEventType` (Earnings, ExDividend, Split, Guidance, InvestorDay, ProductEvent), `TimeOfDay`, `Root`, `Exchange` |
-| `IndexEvent` (112 B) | `IndexEventType` (Rebalance, Reconstitution, Addition, Deletion), `IndexName`, `Root` |
-| `ContractEvent` (112 B) | `ContractEventType` (FirstPosition, LastTrade, FlatBy, FrontMonthRoll, TickSizeChange), `Exchange`, `Root`, `Contract` |
+| `<server>/EconomicEvents` | 1,024 |
+| `<server>/ReportEvents` | 256 |
+| `<server>/HolidayEvents` | 1,024 |
+| `<server>/ContractEvents` | 256 |
+| `<server>/WeatherEvents` | 1,024 |
 
-`CalendarEvent128` is the 128-byte row that holds any of them. Its typed views (`AsEconomic()` … `AsContract()`) work as
-`InstrumentHeader256`'s do, and a view of the wrong type throws.
+- The server allocates none of them. The first process to open one creates it, through `CalendarRings` and
+  `Context.NewSharedArray`, which is now public so that each ring registers with that context for the Mirror.
+- Each ring has one writer, the publisher. It appends each version in the slot after the last, wrapping, and never
+  rewrites a slot.
+- **Reading in order** (`CalendarEventReader`). A reader keeps the slot it read last and that slot's sequence.
+  - Every append is one `Write` (+2) in slot order, so all slots of one lap share a sequence, and slot 0 of the next lap is
+    2 higher.
+  - The next slot holds a new entry when its sequence equals the last one's (2 more at slot 0).
+  - Lower means nothing yet, and one lower means it is being written.
+  - Higher means the publisher lapped the reader. This is counted in `LappedCount`, and the reader starts again from the
+    oldest entry left.
+  - A new reader starts at the oldest entry.
+- Worked example, with 8 slots and 10 entries written:
+  - Slots 0–1 hold entries 9–10 at sequence 4; slots 2–7 hold entries 3–8 at sequence 2.
+  - A new reader sees that slot 0's lap (4) is the newest and that slot 2 is the first older slot. It reads slots 2–7
+    (expecting 2), then slot 0 and slot 1 (expecting 4).
+  - It then waits at slot 2, which shows 2 and has to reach 4.
+- **A killed publisher** leaves its slot odd forever. The next one finishes that slot by copying the row and calling
+  `ReleaseLock`, which lands it on the lap's sequence. It does not use `RecoveryWrite`, which would jump a lap and make every
+  reader think it had been lapped.
 
-**Files.** Each server has its own: `<server>/CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent`
-(`Context.GetCalendarEventsFilePath`).
-- There is one folder per type and one file per UTC day of the event. Records are appended, one JSON line each.
-- A record is appended only when it is new or has changed. On reading, the last line for an event's identity wins.
-- The identity is the type, `Timestamp`, `Name` and the subject:
-  - Economic: `Currency`;
-  - Holiday: `Exchange`;
-  - Corporate: `Root` and `Exchange`;
-  - Index: `IndexName` and `Root`;
-  - Contract: `Exchange`, `Root` and `Contract`.
-- A line may leave out `CalendarEventType`, because the folder names it. A hand-written holiday or earnings line needs only
-  its own fields.
-- Holidays, corporate events and index events have no fetcher. Their files are written by hand.
+**The publisher** (`CalendarPublisher`) is the same class live and in a backtest.
+- Each version is published at the later of two times: a week before its event (`PublishLead`) and when it was first
+  seen. So the ring holds what a trader knew then: a release appears a week ahead, and an amendment when it was made.
+- **At the clock's start** it schedules every filed version from the start of today (UTC). In a backtest it stops at the
+  day after the run's end plus the lead. Then it runs the first hourly pass.
+- **Every whole hour:**
+  1. Live only, it downloads each source that is due: Forex Factory every hour, NASS and CME every day. It files what
+     changed and schedules it.
+  2. It derives the allocated futures' dates and the weather runs, and schedules them.
+- The only difference between live and a backtest is one condition: only a realtime clock downloads. A backtest replays
+  what live filed.
+- A failed download alerts once per streak of failures and retries each hour.
+- Holidays are published only for the server's own product groups: those of its instrument headers when the clock starts.
+  Every group is filed.
+- **Restart.** A publisher may start on a ring that still holds entries: Calendar.exe restarted while a strategy or the
+  Mirror kept the ring mapped. It then carries on after the newest entry. It skips any version the ring already holds,
+  meaning one with the same bytes apart from `NicTimestamp`.
 
-**The window.** The shared array `<server>/CalendarEvents` sits after `InstrumentHeaderIdByInstrumentId`.
-- It holds 1,024 rows of 128 bytes: every filed event from yesterday's UTC midnight up to 15 midnights ahead, in time
-  order. Unused rows are None.
-- What does not fit is dropped from the end and counted in the log.
-- It is C#-only. The Mirror copies it like any other array, so the Mirror's layout hash changed: the desk, the box and the
-  phone deploy together.
+**Calendar.exe** (`Calendar <ServerName>`) runs beside a live server.
+- It attaches read-only to the posted server header. It refuses to start if that process has exited, so start it after
+  the server.
+- It alerts as `<server>/Calendar.alert` and runs the publisher on a realtime clock.
+- It exits when the server process exits.
+- A backtest needs no Calendar.exe. The ServerSimulator clears the rings, so an earlier run's entries are gone, and runs
+  the publisher on the backtest's clock.
 
-**Writers.** There is one per mode.
-- **Live:** the LoggingServer's calendar thread. It runs at startup and every whole hour, which includes each UTC midnight.
-  Each pass does three things:
-  1. It fetches the Forex Factory weekly export (`ForexFactoryCalendar.ThisWeekUrl`).
-  2. It adds the allocated futures' FirstPosition, LastTrade and FlatBy dates, taken from their headers.
-  3. It appends what is new, then rewrites the window from the files.
+**Sources.**
+- **Forex Factory** (`ForexFactory.ThisWeekUrl`): this week's export.
+  - The title becomes `Name`, cut to 64 characters. The time is converted to UTC from the feed's offset.
+  - The country becomes `Currency`. `CNY` (18) and `All` (255) were added on 2026-12-07. An unknown code throws, so it is
+    added to `Currency` rather than dropped, and the next hour retries.
+  - The impact is High, Medium or Low. The feed's Holiday rows are skipped: exchange holidays come from CME.
+  - The type comes from a table of title words in `Economic.cs`: "Speaks" and "Press Conference" are Speech.
+  - The span is the New York Sunday-to-Sunday week of its first event.
+- **NASS** (`Nass.ReleaseCalendarUrl`): the release calendar (.ics).
+  - 18 reports are kept by their exact titles, each with its commodities. The rest are skipped.
+  - The span runs from the first release to the last.
+- **CME trading schedules** (Reference Data API).
+  - The credentials are read from `S:\CME\Config\ReferenceDataApi.json` (`Production`) into memory only.
+  - Test schedules are skipped.
+  - In each schedule, an open period runs from an "open" to the next event that is not.
+  - A break between two open periods is a holiday when it is not the normal week's: in the 12 weeks around it (6 each
+    side, within the schedule), fewer than a third as many breaks stop on its Chicago weekday with a length within an hour
+    of its own.
+  - **Why the weeks around it:** schedules change their hours. The crypto products went 24/7 in May 2026, the Bloomberg
+    index changed in October 2026, and Black Sea wheat dropped a mid-session break in July 2026. Over the 2.4 years the API
+    returns, an old week's breaks are rare and would all look like holidays.
+  - **Why within an hour:** on a daylight-saving weekend the weekend break is an hour shorter or longer.
+  - **Why lengths, not clock times:** a schedule kept in another zone moves against Chicago's for the weeks their daylight
+    saving differs.
+  - **Why not a fixed count:** "fewer than 10" (the first rule) missed ES's Monday holidays, which come 11 times in 2.4
+    years.
+  - Names come from Nager.Date's US holidays, in this order:
+    1. a nationwide holiday on a Chicago day the break covers;
+    2. a state holiday on such a day (Good Friday is one);
+    3. a nationwide holiday the day before the break stops, plus " (early close)";
+    4. otherwise "Holiday". These are other countries' holidays and unusual maintenance windows.
+  - Each break becomes one event per product group (codes of up to 4 characters).
+  - The cancel span is the range that every schedule running now covers. Schedules that have ended or not yet begun are
+    left out, because a group moves to a new schedule on a date.
+- **Contract dates:** derived every hour from the allocated futures' headers: FirstPosition (physically settled only),
+  LastTrade and FlatBy. A new date is always known (0); a moved one is first seen now. They are in the calendar for the
+  GUI: a strategy reads its own contract's dates straight from its header (`Future.FlatByTimestamp`), with no wait.
+- **Weather:** a fixed timetable of the runs' usual first and last data. It is derived for each day up to the lead ahead,
+  the same live and in a backtest. Delays are after the run time (UTC):
 
-  A failed fetch is logged and retried the next hour; the window is still rewritten from the files. The thread opens the
-  window for writing with `ServerContext.NewCalendarEventsWriter()`, on its read-only context.
-- **Backtest:** the ServerSimulator, when the clock starts (warm-up).
-  1. It files the allocated futures' dates, including two from the catalog's schedule: FrontMonthRoll (an `IsFrontMonth`
-     entry turning true) and TickSizeChange (a `TickSize` or `TickBands` entry).
-  2. It reads, once, every filed day the run's windows can show.
-  3. It writes the window at the start and again at each simulated midnight. This is a copy only and does not allocate.
+| Run | GFS | GEFS | ECMWF HRES | ECMWF ENS |
+|---|---|---|---|---|
+| 00z | 3:34 / 5:15 | 3:47 / 6:33 | 5:45 / 7:34 | 6:40 / 7:40 |
+| 06z | 3:31 / 5:14 | 3:46 / 6:32 | 5:45 / 6:27 | 6:40 / 7:04 |
+| 12z | 3:33 / 5:20 | 3:49 / 6:34 | 5:45 / 7:34 | 6:40 / 7:40 |
+| 18z | 3:32 / 5:13 | 3:50 / 7:08 | 5:45 / 6:27 | 6:40 / 7:04 |
 
-  A backtest server reads its own folder. To replay live's economic calendar, copy the live server's `CalendarEvents`
-  folder into it.
+  The CPC outlook comes at 15:00 New York time.
 
-**Reading.** `CalendarEvents.TryGetNext<TFilter>(from, ref filter, out row)` takes a struct filter (`ICalendarEventFilter`).
-It returns a copy of the first row at or after `from` that the filter matches, and does not allocate. A row that is being
-written is skipped for that pass; the read never waits for it.
+**Strategies** (`CalendarFeed`). Each Scenario builds one feed, as `Scenario.CalendarFeed`, before its strategies.
+- There is one feed per type. A strategy calls `Subscribe(filter, handler)`.
+- Every minute on the clock thread, live and in a backtest, each ring's new versions go to every handler whose filter
+  matches.
+- A filter is a struct holding one bitset per field. An empty bitset matches any value, and `Currency.All` matches any
+  currency filter. `HolidayEventFilter` takes product group roots, and `ContractEventFilter` takes instrument ids.
+- A handler subscribed before the clock starts gets every entry still in the ring first.
+- Handlers run on the clock thread, not the strategy thread. Anything the strategy thread needs, a handler must hand
+  across itself.
+- Nothing allocates after the subscriptions, and the hot path is untouched.
+- If one handler throws, the remaining subscribers miss that entry. The exception goes to `Clock.Exception`, and reading
+  resumes at the next minute.
 
-**The Forex Factory mapping.**
-- The title becomes `Name`, cut to 64 characters.
-- The country becomes `Currency`. `CNY` (18) and `All` (255) were added for China's releases and for the events that move
-  every currency. An unknown code throws, and the next hour retries.
-- The impact maps High and Medium to themselves and anything else to Low.
-- The feed's Holiday rows are skipped: exchange holidays are their own type.
-- `EconomicEventType` is taken from the title's words:
-  - Speaks: Speech;
-  - Testifies or Testimony: Testimony;
-  - Auction: Auction;
-  - the rate words: Decision;
-  - Statement, Minutes, Press Conference and the like: Meeting;
-  - anything else: Release.
-- `Institution` is the currency's central bank, except for a Release or an Auction.
-- The time is converted to UTC from the feed's offset.
+**Mirror.** The rings are arrays that the Mirror copies like any other.
+- Both ends open them right after their `ServerContext` exists: `Mirror/Program.cs` (RunLocal) and `Mirror/MirrorRunner.cs`
+  (RunRemote). So they register after the server's arrays, in the same order on both ends, and the layout hash covers them.
+  The box, the desks and the phone deploy together.
+- A remote copy's sequences are the Mirror's, not the publisher's. The widget therefore scans every slot rather than
+  reading in order. Strategies run beside the server, on the real rings.
 
-**Widget.** `CalendarWidget` shows the window.
-- Columns: time (UTC), countdown, type, sub-type, impact, name, subject.
+**Widget** (`CalendarWidget`).
+- Every second it copies every slot of the five rings and keeps each event's latest version, the one with the highest
+  `NicTimestamp`.
+- It drops cancelled events and those before yesterday (UTC), and lists the rest by time.
+- Columns: time, countdown, type, sub-type, impact, name, subject, details, and updated (the `NicTimestamp`).
 - Filters: toggles by type and by impact, plus the column regex filters.
-- Past rows are grey and the next event is yellow.
-- "Now" is `Clock.Now` live, and the latest market-data timestamp in a backtest.
+- Past rows are grey and the next event is yellow. "Now" is `Clock.Now` live, and the latest market-data timestamp in a
+  backtest.
 - It is on the phone as well.
+- A layout saved with the old types (Corporate, Index) no longer parses, so the widget opens with its defaults.
 
-**Flat by moved.** The decision now lives on `FutureDefinition.FlatByTimestamp`, so a contract event can be built from the
-definition alone. `Future.FlatByTimestamp` forwards to it, and the behaviour is unchanged.
+**Removed:**
+- the 2026-12-07 window: `CalendarEvent128` and its `<server>/CalendarEvents` array;
+- the LoggingServer's calendar thread (Logging does logging only);
+- `ForexFactoryCalendar` and `Provider/CalendarEventFiles`;
+- the holiday, corporate and index types of that version;
+- its FrontMonthRoll and TickSizeChange contract events, and `EconomicEvent.Institution`.
+
+No files of the old layout existed, locally or on the box.
+
+**Flat by.** Kept from 2026-12-07: the decision lives on `FutureDefinition.FlatByTimestamp`, so a contract event is built
+from the definition alone. `Future.FlatByTimestamp` forwards to it, and the behaviour is unchanged.
 
 **Residuals.**
-- A rescheduled feed event keeps its old line. Its new time is a new identity, so both rows show until the old one is past.
-- Live files no FrontMonthRoll or TickSizeChange, because the LoggingServer does not read the catalog.
-- A `ContractEvent` names its contract (`Exchange`, `Root`, `Contract`), not an `InstrumentId`, because a filed record
-  outlives a run's ids. A FrontMonthRoll is filed on the contract that becomes the front month.
-- The feed is fetched at most once an hour within a process, but a restart fetches again at once. Only the feed's current
-  week is fetched.
-- DST changes are not filed.
+- A late weather run shows at its usual time. A strategy that needs the real landing must check for itself.
+- Holidays of product groups added to the server mid-run are not published until Calendar.exe or the backtest restarts.
+- A reader lapped by the publisher skips the entries overwritten in between, and `LappedCount` counts each lap.
+- Backtests use today's weather timetable. Historical ECMWF timetable changes are not modelled.
+- Forex Factory has no ids. A moved release is a cancel of the old one and a new event.
+- Names of other countries' holidays are not looked up. They show as "Holiday".
+- Nothing starts Calendar.exe on the box yet. It has to be started beside the live server (see the C++ handoff, C38).
 
-**Verified** in a scratch harness: a Simulation server with two synthetic CL futures, run over 2026-12-07 to 2026-12-10,
-with the feed served from a cached copy.
-- Live pass:
-  - The first pass filed 107 lines and the second filed 0.
-  - A refused feed was logged, and the window was still written: 108 rows.
-  - The hand-written holiday's second line won: its `EndTimestamp` was 22:00, not the first line's 23:00.
-  - The hand-typed corporate line without a type was read as Corporate.
-- Backtest:
-  - At the clock's start it added FrontMonthRoll (12-10) and TickSizeChange (12-15).
-  - At the 12-09 midnight the window was 88 rows, from 12-08 00:01 onwards.
-- `TryGetNext` from 12-09 returned:
-  - High USD: the Federal Funds Rate at 19:00;
-  - CL: CL 2027-02 FrontMonthRoll;
-  - XCME holiday: the test early close;
-  - High JPY: none.
+**Verified** in a scratch harness against the real files saved on 2026-12-08: the NASS calendar, the 187 CME trading
+schedules, and one live Forex Factory download. 26 checks passed:
+- **NASS:** every kept release has a type and an id.
+- **CME:** 17,265 holiday events, with a cancel span of 2026-12-06 to 2027-02-28.
+  - ES and ZC list exactly CME's US holidays, 2025-12 to 2028-04: Christmas, New Year, MLK, Presidents, Good Friday,
+    Memorial, Juneteenth, Independence, Labor, Thanksgiving and its Friday early close.
+  - No daylight-saving weekend appears.
+  - Under the first rule (fixed count, whole range), ES had missed its Monday half-days. 5,206 events had been unnamed,
+    and crypto, Bloomberg and Black Sea wheat regular breaks had shown as holidays.
+  - 1,028 remain unnamed. They are Malaysian, Japanese, Chinese, Mexican and European holidays, crypto and event-contract
+    maintenance windows of unusual length, and one weekend on which the Bloomberg index changed its hours.
+- **Files:** all 17,265 holidays read back byte-identical. The amended report won. A torn line was skipped and then cut.
+- **Source stamping:**
+  - New events: first seen now.
+  - Amended: first seen now.
+  - New but already past: 0.
+  - Dropped from the download: cancelled now.
+  - Not due within the hour: nothing.
+  - A failing streak: one alert.
+  - Restarted: nothing new.
+  - Listed again: restored.
+- **Ring in a simulated clock:**
+  - Versions are read in publish order, each within a minute of its publish time and never before.
+  - A burst of 10 into 8 slots lapped the reader once, and it went on with the 8 entries left, in order.
+  - The EUR filter got only its event and its cancel.
+  - A restarted writer republished nothing the ring held.
+  - A slot left odd was finished and read once.
+  - A late reader read the whole ring, oldest first.
+
+## Generic ticks (2026-12-08, records per type 2026-12-09)
+
+Besides its book and trades, an exchange publishes facts about each instrument: its trading status, the settlement price,
+the opening price, open interest, cleared volume, the daily price limits, and for stocks and options the official close,
+auction prices and an option settlement's volatility and delta. Databento delivers the statistics in its `statistics` schema
+and the status in its `status` schema. Each fact is a **generic tick**, a 64-byte record, so backtests replay them and the live
+feed delivers them the same way. The daily price band, implied matching and a stock's short-sale status are also kept on the
+instrument's header.
+
+**Which one: two bytes.**
+- `TickType.GenericTick` (20) says a record is a generic tick, and `TickHeader.GenericTickType` (@2, formerly a reserved byte)
+  says which.
+- 20 was `TradingStatus`, and `GenericTickType.TradingStatus` is 0. So a status record written before (byte 0 = 20, byte 2 = 0)
+  already is a GenericTick TradingStatus: no file is rewritten and the C++ server's status messages do not change.
+- `GenericTickType` 1 to 26 are Databento's `StatType` numbers, so a converter casts. The one exception: Databento's upper (17)
+  and lower (18) price limits are one `PriceLimit` (17) whose `Side` says which, and 18 is never written.
+- **Not kept (the user's decision, 2026-12-11):** 4/5 session low and high and 7/8 session highest bid and lowest offer
+  (computed from our own book and trades; 8.8 billion of the 11.3 billion CME statistic rows, 97% of them options), 12
+  NetChange and 13 Vwap (computable from trades), 19 BlockVolume, 21-23 the market-wide circuit breaker levels (a halt reaches
+  us as `TradingStatus`) and Databento's venue-specific 10001 and 10002 (were 101 and 102). The converter skips them and the
+  numbers are never reused. Kept although nothing here uses them yet: 10 `FixingPrice` (crypto, yen Nikkei and TOPIX) and
+  202 `TradingSessionChange`. **Settled for stocks (2026-12-12):** 11 `ClosePrice`, 16 `UncrossingPrice` and 201
+  `ShortSaleStatus` are kept; 14 Volatility, 15 Delta, 20 IndicativeClosePrice and 24-26 the auction collars are not kept,
+  because no CME data and none of the five listing stock exchanges' two years (Nasdaq, NYSE, NYSE Arca, NYSE American, Cboe
+  BZX, 2024-09-01 to 2026-12-10; Databento session, 2026-12-11) carries a row of them. There, only 1, 11 and 16 occur, each with
+  its auction's quantity; Nasdaq also sends an open and a close with no price for a stock it does not list, which the converter
+  skips. The consolidated summary feed (EQUS.SUMMARY) is not used (the user, 2026-12-12): stock statistics and status come
+  only from the listing exchanges. The CME census behind it (databento-d5, 2026-12-10, every day 2024-09-01 to 2026-12-07): CME sends only
+  types 1-10, 17 and 18, never 11-16 or 19-26, with no deletes; the eight free stock venues' statistics are empty; CME
+  options carry no volatility or delta.
+- HFT's own types start at 200. They come from Databento's status records: `ImpliedMatchingStatus` (200) from its
+  `trading_event` 3 and 4, `ShortSaleStatus` (201) from `is_short_sell_restricted`, `TradingSessionChange` (202) from
+  `trading_event` 2. `TickSize` (203, 2026-12-13) comes from the definition's `min_price_increment`, written on a change and
+  restated in each day's 00:00 UTC block; it replaced the catalog schedule's tick-size entries (see "No schedule").
+- `TickType.Settlement` (7) is retired: a settlement is `GenericTickType.Settlement` (3). No file on Z: held a 7 (Databento,
+  Refinitiv and RefinitivNew checked on 2026-12-08). The C++ server sent it live and changes in the same deploy (handoff P73,
+  L18).
+- These numbers are file and wire values: never renumber.
+
+**The records** (`Data/GenericTick.cs`). `Tick` is the 64-byte container; `tick.As<TRecord>()` reads it as its type's record.
+Every type has its own record, named after it: `SettlementUpdate`, `OpenInterestUpdate`, `PriceLimitUpdate` and so on, each
+holding everything its source gives (the user's decision, 2026-12-09: one record per type, nothing cut to fit a shared layout).
+What records share is one struct they contain, never copied fields:
+- **A statistic** starts with `StatisticHeader` (48 bytes): its `TickHeader` @0, `TradingDate` @32, `StatisticFlags` @40 and
+  `IsDeleted` @41. Its own values start @48:
+
+| Own fields | Records |
+|---|---|
+| `Price` @48, `Quantity` @56 | OpeningPrice, IndicativeOpeningPrice, ClosePrice, UncrossingPrice |
+| `Price` @48 | Settlement, FixingPrice |
+| `Quantity` @48 | ClearedVolume, OpenInterest |
+| `Ticks` @48 (int), `Side` @52 | PriceLimit |
+
+- **A status** starts with its `TickHeader` @0, and its own fields start @32:
+
+| Record | Own fields |
+|---|---|
+| `TradingStatusUpdate` | `TradingStatus` @32, `TradingStatusReason` @38 (@33-@37 reserved; see "Trading status") |
+| `ImpliedMatchingStatusUpdate` | `IsImpliedMatching` @32 |
+| `ShortSaleStatusUpdate` | `ShortSaleStatus` @32 |
+| `TradingSessionChangeUpdate` | none: the event is the fact |
+| `TickSizeUpdate` | `TickSize` @32 (double, the grid from now on) |
+
+- Each record's times are the `TickHeader`'s three (exchange, sending, NIC), filled as for any other tick. The simulator
+  releases a generic tick at its NIC time like a trade, so a record needs all three. Databento's status schema has no
+  `ts_in_delta`, so a status record's sending time is its exchange time; a statistic's is `ts_recv − ts_in_delta`, as a book
+  message's. Within a contract's file the NIC time never goes backwards and is never before the exchange time.
+- `TradingDate` is Databento's `ts_ref`, at its UTC midnight, and `MinValue` when there is none. Databento sets it for a
+  settlement, cleared volume and open interest.
+- A price the source leaves undefined is `NaN`; a quantity it leaves undefined is `long.MinValue`. An indicative open always
+  carries a quantity; an opening price, a close and an uncrossing price do when the venue provides it.
+- `IsDeleted` is Databento's `update_action` Delete: the exchange withdrew the figure.
+- `StatisticFlags` is Databento's `stat_flags` byte, stored as it comes, so if a bit's name proves wrong the names change and
+  no file is rewritten.
+- `TradingStatus` is Databento's `StatusAction` mapped to our full list (see "Trading status"; the comment on each value names
+  its CME and Databento numbers). `TradingStatusReason` is Databento's `StatusReason`, with its numbers, so a converter casts.
+  The reason says why an instrument halted: a limit-up/limit-down pause, pending news, a regulator, an order imbalance, a
+  market-wide halt level. Every value is kept, including order imbalance and the market-wide halts, which the stock history
+  never showed: a market-wide halt must not arrive as an unknown number. A reason stays on the rows after a halt (the quoting
+  and resume rows), so it says why the stock last halted. Cboe BZX never sends a reason.
+- The record holds the state in effect. Databento's action None means "no change", and CME sends such rows only to carry
+  an event (ZL: two a day per contract, implied matching on and off). So a row with action None keeps the last state and
+  its reason and writes no status record; its event goes in its own record. Without this rule, ZL's records would read
+  Unknown for the whole session after each day's implied-matching-on.
+- `PriceLimitUpdate.Ticks` is the limit in grid ticks, which the converter works out with the tick size in force when the
+  limit was set (price × `InverseTickSize`, rounded). `Side.Buy` is the upper limit (nothing buys above it), `Side.Sell` the
+  lower. Example: ES at tick size 0.25 with an upper limit of 7193.50 is written `Ticks` 28,774, `Side` Buy.
+
+**Status beyond open and closed.**
+- **`TradingStatus.AuctionNoCancel`** (5) is the window before an open when the exchange takes new orders but no change and no
+  cancel: Databento's `trading_event` NoCancel, "Order entry is allowed. Modification and cancellation are not allowed."
+  `RiskLayer.MaySend` allows a create only (see "Session state is the exchange's TradingStatus"). An algo's change or cancel
+  in it waits, as one in a halt does, and goes when the status moves on. The ladder shows it amber, like an auction.
+  Live, the C++ server must map CME's own status to it (handoff P73); CME's pages were unreachable on 2026-12-08, so which CME
+  tag values mean it is unverified.
+- **Implied matching.** `InstrumentHeader.IsImpliedMatching` (@67, formerly a reserved byte) says whether the exchange makes
+  implied prices in this book now. The server copies it from each `ImpliedMatchingStatusUpdate`. It is on the shared header, not
+  the future's, because implied matching is mostly on spreads (ZL: 38 futures, 591 spreads with status files). The converter
+  restates it at the start of each day, so a backtest that starts mid-history learns it on its first day.
+- **Short-sale status.** `StockHeader.ShortSaleStatus` (@168; the row is 169 bytes) is `AboveBestBidOnly` under the SEC's
+  short-sale restriction (Rule 201): a stock may still be sold short, but only above the national best bid. `Allowed` means no
+  restriction. From Databento's `is_short_sell_restricted`: `N` writes Allowed, `Y` writes AboveBestBidOnly, `~` writes no
+  record. It is `Unknown` until the feed says, which a gate treats as restricted (enum since 2026-12-12; was the bool
+  `IsShortSaleAllowed`). Every stock exchange mirrors the same restriction: about 8,800 stocks were restricted at some time in
+  two years on each.
+- **A new trading session.** A `TradingSessionChangeUpdate` says the exchange began a new session (its trading date moved on).
+  Nothing on the header moves; a strategy that keeps session figures resets them.
+
+**Where they go.**
+- `Instrument.OnGenericTick`: a status first moves the instrument's own status (and raises `TradingStatusUpdateEvent` on a
+  change); every generic tick then goes to `Instrument.GenericTickChanged`. A strategy checks `GenericTickType` and reads
+  the record: `tick.As<SettlementUpdate>()`.
+- `Server.OnGenericTick` looks up the instrument's header once and switches on the type. A status moves `TradingStatus`, and a
+  closed one (`IsClosed`) ends the session (the product group's message-efficiency day and the fills count); a price limit moves its side
+  of the band; implied matching and the short-sale status move their header field; a tick size that differs from the
+  header's moves the grid (`SetTickSize`), and the daily restatement of the same one changes nothing. Then the tick is published on the
+  instrument's ring, so a reader that sees the tick sees its header. A short-sale status for an instrument that is not a stock
+  throws: it is a converter's bug.
+- The session's end on a close now runs just before the status is published; it ran just after. Both are on the server's one
+  thread, so only the order a client sees changes: the fills count has reset by the time it sees Closed.
+- **The simulator.** `ExchangeSimulator.OnTick` drives a contract's simulated session from its recorded status and sends every
+  other generic tick to the clients; `ReleaseToServer` hands each one to `Server.OnGenericTick` when its NIC time comes.
+  - `InstrumentSimulator` keeps the exchange's last status record whole. A recorded status that says something new is
+    forwarded as recorded, with its three times, so it reaches the server at its recorded NIC time plus the latency, as a
+    recorded trade does. Before, the simulator rebuilt it with the exchange time in all three, so it skipped the recorded
+    exchange-to-NIC delay and reached the server that much early (see Simulator/spec.txt).
+  - "Something new" is any field but the header (`TradingStatusUpdate.IsSameStatus`), so a change of reason under
+    the same status is forwarded too. Each day's restatement of an unchanged status is dropped, as before.
+  - The book and the resting orders are cleared when the status becomes closed (`IsClosed`), not again on a later closed
+    record (a PostClose after a Close).
+  - A contract with no recorded status gets records built from the session's hours (one time for all three), as before.
+- **What CME sends.** This is from Databento's CME page (read only as a summary):
+  - daily statistics: settlement, cleared volume, open interest, fixing price;
+  - session statistics: opening and indicative opening price, session high and low, highest bid and lowest offer (the last
+    four not kept);
+  - the limits banding message: the upper and lower price limits.
+  - Open interest and cleared volume are said to arrive on the next UTC day, and Friday's on Sunday. CME often sends a
+    preliminary settlement first; the final one is the one to use.
+- **Stocks and options.** Stocks bring the opening, closing and uncrossing auction prices with their quantity, the trading
+  status with its reason, and the short-sale status (counted 2026-12-11; see "Not kept" above). They use states CME does not:
+  Quoting (every stock's pre-open on NYSE American, and a halted stock's reopening window), Paused (Nasdaq's
+  limit-up/limit-down pause; the NYSE exchanges send a limit-up/limit-down pause as Halted with reason 50) and Suspended
+  (routine on Cboe BZX: 16,192 stocks on 515 of 571 days). What each allows is open: their `TradingRules` rows are empty until
+  checked. CME options carry no volatility or delta, and OPRA is not bought.
+
+**The file.** One `<contract>.GenericTick.Tick.zstd` per contract holds its status and statistics, in time order. It replaces
+`<contract>.TradingStatus.Tick.zstd`.
+- The existing status files (75,449 on Z: on 2026-12-08) come back as `.GenericTick` files from the Databento migration's
+  re-parse. Nothing is renamed live, because the running daily update would keep writing `.TradingStatus` files beside them
+  (decided 2026-12-09).
+- A file's kind is parsed from its name, and the backtest file search throws on a name it cannot parse. So until the
+  migration, no backtest of a product folder holding a `.TradingStatus` file runs from this code. None is run until then
+  (accepted 2026-12-09).
+- Writing the file is the Databento pipeline's job. No reader changed beyond the type check: the simulator
+  opens every file in a product folder and handles each record by its type.
+- Options: one file per contract, for every option product, but only for the days Databento serves free (decided 2026-12-09).
+
+**The daily price band** is on every header, so a strategy, the risk layer and the simulator read it without the feed:
+- `UpperTicksBound` @68 and `LowerTicksBound` @72, in grid ticks.
+- `int.MaxValue` and `int.MinValue` mean no bound. The header's field initializers set them, so a header built in C# starts
+  unbounded on both sides, and a market with a limit on one side only is still right.
+- Only the server writes them. `Server.OnGenericTick` takes a `PriceLimitUpdate` and writes its `Ticks` to the side its `Side`
+  names, with `Volatile.Write`. A deleted limit makes that side unbounded. The write comes before the tick is published.
+- **An empty side is no bound** (the user, 2026-12-13). A source row with no price for a side writes a `PriceLimitUpdate`
+  whose `Ticks` is `int.MaxValue` (upper) or `int.MinValue` (lower), never nothing. The data says so (Databento session,
+  futures on 2026-12-10): the upper side was empty on 96% of limit rows and the lower on 48%; ES's upper empties at 14:30 UTC
+  when CME's equity rule lifts the upside limit for regular hours and returns at 21:01; ZN, GC and 6E never have an upper
+  side and their lower is one tick, a floor. Before, the converter skipped such a row, so ES's overnight upper stayed in
+  force through regular hours.
+- **Not restated at 00:00** (the user, 2026-12-13; first approved, then declined the same day). CME sends the next trading
+  day's limits at about 22:40 UTC and repeats them at about 00:30 UTC, so a backtest of several days carries them across
+  midnight. Restating would have every daily converter run read yesterday's limits back from each contract file's tail.
+  Accepted residual: a backtest's first day has no limits from 00:00 to 00:30 UTC. The other states are still in the 00:00
+  UTC block (status, implied matching, short-sale status, and tick size from that day's definitions, with no carry-over).
+  Limits also change intraday (ES at 13:28, 13:32, 14:00, 14:30, 20:25, 21:01 on 2026-12-10).
+- In a backtest, the replayed limit reaches `Server.OnGenericTick` through the simulator, as live does. Live, the C++ server
+  writes the band (handoff P73).
+- **Layout change.** The pair sits side by side, aligned, from @68. The six fields after them moved down 4 bytes:
+  `TradingStatusTimestamp` @76, `TickSize` @84, `InverseTickSize` @92 and the fees @100, @109 and @118. The header stays 128
+  bytes.
+
+**Hot path.**
+- `InstrumentFeed.OnInstrumentData` and the simulator's `ReleaseToServer` have one constant case for every generic tick, so
+  the switch stays a plain jump table. No allocation.
+- `Server.OnGenericTick` now looks up the header for every generic tick, not only a status or a limit: two array reads. Then a
+  jump-table switch, at most one header write, and the ring write. It allocates nothing. Statistics come a few per instrument
+  per day, so the extra lookup is not measurable; not benchmarked.
+
+**Residuals.**
+- The flag bits' names and the day open interest arrives come from a summary of Databento's CME page. One downloaded day of
+  ES statistics will confirm them. Since the byte is stored as Databento sends it, a correction renames enum values only.
+- `GenericTickType` is a public field of every `TickHeader`, so the JSON of a trade's or a book message's header shows
+  `TradingStatus` (its 0) there. Only a generic tick's value means anything.
+- `Instrument.GenericTickChanged` fires for a status tick too, every time, while `TradingStatusUpdateEvent` fires only on a
+  change.
+- The band is in ticks of the grid when it was written. A tick-size change while a band holds does not rescale it until the
+  next limit arrives.
+- The Mirror's layout hash covers each array's element size and capacity, not field offsets. It does not catch the header's
+  moved fields, so the lockstep deploy (handoff L18) is the only guard.
+- Nothing refuses an order outside the band yet, and nothing reads `IsImpliedMatching` or `ShortSaleStatus` yet.
+- Databento's `sequence` and `channel_id` are not stored.
+
+**Verified (2026-12-09):**
+- Data, Provider, Simulator, Widget, Mirror, Workspace, Logging, Chart, Calendar and Debug build. Strategy and Testing do not,
+  because of unrelated, unfinished edits in Strategy.
+- In a scratch harness, every `GenericTickType` has its record, each 64 bytes at the offsets above (`StatisticHeader` 48),
+  each reads back through `Tick.As` and prints as JSON. `IsImpliedMatching` is @67, `IsShortSaleAllowed` @168.
+  `IsSameStatus` is true for a restatement and false for a changed reason. `MaySend` gives the table in "Session state is the
+  exchange's TradingStatus".
+- Not run in a backtest.
+
+## Asset class (2026-12-08)
+
+What a future or an option trades in: `AssetClass` on `FutureDefinition` @25 and `OptionDefinition` @27 (the headers' @153 and
+@155). Both took a reserved byte, so nothing moved and no deploy has to be in lockstep. It is CME's product complex (MDP3 tag
+462 `UnderlyingProduct`, Databento's `underlying_product`), with CME's numbers, so a definition's value is cast:
+
+| Value | `AssetClass` | CME products in the 2026-12-06 definitions |
+|---|---|---|
+| 2 | `Agriculture` | ZC ZS ZW ZL ZM ZO ZR, LE HE GF, DC GD, LBR |
+| 4 | `Forex` | 6E 6J 6A M6E |
+| 5 | `Equity` | ES NQ YM RTY EMD, and the crypto futures BTC ETH SOL XRP MBT |
+| 12 | `Other` | A7E JCC APS A9N |
+| 14 | `InterestRate` | ZT ZF ZN TN ZB UB ZQ SR3 |
+| 16 | `Energy` | CL RB NG TTF |
+| 17 | `Metal` | GC SI HG PL |
+
+- `Unknown` (0) is a catalog record written before 2026-12-08, or an option with nothing to take a class from.
+- CME files its crypto futures under Equity, and nothing in the definition separates them. There is no `Crypto` value until a
+  venue needs one.
+- 17,262 of the 2026-12-06 definitions, all options (EW, ES, LE, HE, OZC and others), carry 255, no class. The Databento
+  converter gives such an option its underlying future's class when it writes the catalog, so the catalog holds the fact and
+  nothing in HFT derives it.
+- On futures and options only, by decision: a stock is equity and a pair is forex.
+- Live, the C++ server fills it from tag 462 (handoff P74).
+- Verified: `FutureDefinition` and `OptionDefinition` stay 32 bytes, with `AssetClass` at @25 and @27 and at @153 and @155 in
+  the headers; the name serializes as `"InterestRate"`.
 
 ## Open items
 

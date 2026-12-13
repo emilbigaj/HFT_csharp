@@ -129,6 +129,7 @@ public sealed class InlineArrayConverterFactory : JsonConverterFactory
         Register<ushort>();
         Register<byte>();
         Register<sbyte>();
+        Register<Bitset64>();   // AlgoState.ReasonsByBehaviour
 
     }
 

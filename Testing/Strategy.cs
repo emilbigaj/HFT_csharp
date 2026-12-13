@@ -15,7 +15,7 @@ namespace Testing;
 // Why no profit series of its own: the library's ProfitSeries records every position's profit by contract, by root and in total
 public class TestingStrategy : Strategy.Strategy
 {
-    public TestingStrategy(Scenario scenario) : base(scenario)
+    public TestingStrategy(Scenario scenario, FileSystemPath clientDirectoryPath) : base(scenario, clientDirectoryPath)
     {
         _latency = NewSeries<Point>("Latency");
     }
@@ -53,9 +53,10 @@ public class TestingStrategy : Strategy.Strategy
         };
 
 
-        lead.SettlementChanged += (in Settlement settlement) =>
+        lead.GenericTickChanged += (in Tick tick) =>
         {
-            Console.WriteLine(settlement);
+            if (tick.TickHeader.GenericTickType == GenericTickType.Settlement)
+                Console.WriteLine(tick.As<SettlementUpdate>());
         };
 
         position.PositionChanged += (in PositionHeader header) =>

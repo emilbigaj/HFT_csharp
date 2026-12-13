@@ -1,0 +1,67 @@
+# C++ alignment report — 2026-12-13: generic ticks, the full trading status, algo behaviours, the order-built book
+
+This handoff is for the engineer or agent who maintains the C++ CME server and the C++ `Client`. It lists what the C# commit
+of 2026-12-13 asks of the C++ side, in the order to do it. The full text of each item (layouts, offsets, rules, examples) is
+in `cpp_alignment_report_2026-10-12.md` under the same P number; this report does not repeat it. C# is the source of truth:
+where the two reports differ, the 2026-10-12 item wins.
+
+## 1. What to port, in order
+
+| Item | What | Kind | Lockstep |
+|---|---|---|---|
+| P73 | Generic ticks: `TickType` 20 renamed `GenericTick` (value unchanged), `Settlement` (7) retired, `TickHeader` @2 = `GenericTickType`, one 64-byte record per type; the daily price band in `InstrumentHeader` (`UpperTicksBound` @68, `LowerTicksBound` @72, six fields after them move 4 bytes); `IsImpliedMatching` @67; `AuctionNoCancel` | MUST PORT | L18 |
+| P79 | `TradingStatus` is the full list of exchange states (0-15; 3 `Auction` renamed `PreOpen`); CME's tag 326 mapping changes for five values; the gate is a per-venue rules table; `TradingStatusUpdate` = state @32, reserved @33-@37, reason @38; `ShortSaleStatus` enum (stocks only) | MUST PORT | with P73 |
+| P80 | `GenericTickType.TickSize` = 203 (`TickSizeUpdate`, double @32). Live sends none: reserve the number | RESERVE | none |
+| P75 | The `AlgoState` region (192-byte row, `OrderType` 21, `<server>/AlgoStates`, reset at `AllocatePosition`). **`AlgoBehaviourReason` was renumbered on 2026-12-13**: take the values from P75 as it stands now | MUST PORT | L19 |
+| P74 | `AssetClass` on future (@153) and option (@155) headers, from MDP3 tag 462 | PORT | not lockstep |
+| P76 | Trade rule corrections: implied lots exclude own-side legs; one order queue per event | MUST PORT | none (nothing reads the order list yet) |
+| P77 | The order-built book's default width is `1 << 17`; drop CME's own constant | MUST PORT | none |
+| P78 | An overflowing trade entry is published at once, its unlisted lots outright | DONE IN C++ (record only) | none |
+
+P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
+
+## 2. Changes since the items were first written
+
+- **P73, price limits.** A side CME sends with no price is no bound: send that side's `PriceLimitUpdate` with `INT32_MAX`
+  (upper) or `INT32_MIN` (lower), never skip it (decided 2026-12-13). Live never restates limits, and neither do backtests
+  now (the 00:00 UTC restatement was declined on 2026-12-13), so nothing changes for the C++ there.
+- **P73/P79, the status record.** The 2026-12-09 version's `IsTrading`, `IsQuoting` and action bytes @33-@37 were deleted on
+  2026-12-12. Your status message must keep bytes 33-63 zero; the reason @38 may stay zero (none).
+- **P75, reasons.** `EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; `SessionOpen` and
+  `DailyStopLoss` are new; all sixteen values were renumbered into groups (strategy, market, calendar, scheduled events,
+  risk). A row's bits now mean other reasons than in the 2026-12-09 numbering.
+- **Catalog only, nothing to port.** The catalog record's `Schedule` is deleted; `MatchRule` is a fixed 20-byte catalog
+  field and `TickBands` a catalog array copied into the header at build. A backtest's front month now comes from last-trade
+  dates (`ServerSimulator.SetFrontMonths`); live keeps CME's lead-month list (P47). The two can differ in a contract's last
+  days (accepted).
+
+## 3. Deploy
+
+- **One deploy for P73, P79 and P75:** the C++ server, every C# process on the box and every desk package together, with fresh
+  shared memory (remove the old `InstrumentHeaders` region under `/dev/shm`). Why each matters:
+  - P73 moves six header fields 4 bytes, and the Mirror's layout hash does not see it (the header is still 128 bytes), so
+    an old and a new end connect and misread each other (L18).
+  - A new C# client throws on the old `TickType` 7, so the settlement must arrive as a `GenericTick`/`Settlement` from the
+    same deploy (L18).
+  - An old C# client gates CME's `PreCross`, `Cross` and `NewPriceIndication` (now 9, 10, 12) as "nothing allowed" and
+    refuses orders in them (P79).
+  - Every C# context maps `AlgoStates`, which an old server never creates or resets, and a reader on the other reason
+    numbering names the reasons wrongly (L19).
+- **Not lockstep:** P74, P76, P77, P80.
+- **Already on the box (ILink3 session, 2026-12-13, its user's go):** CME core group 5 is renamed `Crypto` to `Livestock`
+  (segment 71, channel 352; `Livestock.coregroup` and `Livestock.ratelimit`), taking effect at the next restart. Segment 71's
+  gateways still need a route from the box (root). A C# strategy asking for `Crypto` now fails `GetCoreGroupId`.
+
+## 4. Verification
+
+- **C#:** Data, Provider, Simulator, Strategy, Testing, Widget, Mirror, Workspace, Calendar and Logging build. Scratch
+  harnesses checked every record size and offset above; the CME rules row against the old status switch (64 of 64
+  combinations); an old catalog file loading with `Schedule` ignored; and the front-month rule against the old catalog
+  entries (322 of 322 futures). Nothing in this report has run in a simulation or live.
+- **C++, to report back:**
+  1. Your status message zeroes bytes 33-63.
+  2. What you send today for CME's workup states (tag 326 = 201, 202): C# has no state for them.
+  3. CME's numbers for tag 1174 `NoCancel`, `ResetStatistics`, `ImpliedMatchingON` and `ImpliedMatchingOFF`, from your MDP3
+     schema (C# has only Databento's names).
+  4. Tag 327 (halt reason): what you map it to, if anything; C# keeps Databento's `StatusReason` numbers @38.
+  5. After the deploy, one CME session's generic ticks read by a C# client: types, sides and `Ticks` as above.

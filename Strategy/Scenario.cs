@@ -1,4 +1,5 @@
 ﻿using Tools;
+using Calendar;
 using Data;
 using Provider;
 using System.Threading;
@@ -19,13 +20,12 @@ namespace Strategy;
 public class Scenario
 {
     public AlertManager AlertManager { get; private set; } = null!;
+    public CalendarFeed CalendarFeed { get; private set; } = null!;   // the server's calendar; strategies subscribe in their constructors (see Spec.md "Calendar")
     public string Name { get; }
     public virtual FileSystemPath ServerName { get; }
     // The server names its CoreGroups (ServerContext.EnumerateCoreGroups); this picks the one the strategy thread runs on.
     public string CoreGroupName { get; set; } = "";
-    public virtual FileSystemPath ClientName { get; }
-
-    public readonly List<Client> Clients = new();   // every algo client of the process: the scenario's own first (its Build method adds it), then those NewClient added
+    public readonly List<Client> Clients = new();   // every algo client of the process, in the order the strategies' constructors built them (NewClient)
     private readonly Dictionary<Client, ProfitSeries> _profitSeriesByClient = new();   // one per client: several strategies can share a client's book
     public Timestamp SimulationBegin { get; set; } = Timestamp.MinValue;
     public Timestamp SimulationEnd { get; set; } = Timestamp.MaxValue;
@@ -40,7 +40,6 @@ public class Scenario
     {
         Name = name;
         ServerName = ServerContext.GetDirectoryPath(Name);
-        ClientName = ClientContext.GetDirectoryPath(Name);
     }
 
     // Simulation-only: provision an instrument's quantity limits so a backtest can actually exercise
@@ -55,79 +54,6 @@ public class Scenario
         riskLimit.Timestamp = Clock.Now;
         ServerSimulator!.ServerContext.GetRiskLimit(instrument.InstrumentId).Write(in riskLimit);
     }
-
-    public Spread GetSpread(string exchange, string root, Timestamp longMaturity, Timestamp shortMaturity, Client? client = null)
-    {
-        AddProductSearch(exchange, root);
-
-        Context context = ContextManager.ServerContext;
-
-        String8 _exchange = new String8(exchange);
-        String8 _root = new String8(root);
-        foreach (var header256 in context.EnumerateInstrumentHeaders())
-        {
-            Console.WriteLine(header256.AsInstrumentHeader().Definition.InstrumentType);
-            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Spread)
-                continue;
-            ref LeggedHeader leggedHeader = ref header256.AsLegged();
-            if (leggedHeader.InstrumentHeader.Definition.Exchange == _exchange && leggedHeader.InstrumentHeader.Definition.Root == _root)
-            {
-                LegHeader longLeg = default, shortLeg = default;
-                foreach (LegHeader leg in leggedHeader.Legs)
-                {
-                    if (leg.Weight > 0)
-                        longLeg = leg;
-                    else if (leg.Weight < 0)
-                        shortLeg = leg;
-                }
-
-                ref readonly FutureHeader @longLegHeader = ref context.GetInstrumentHeader(longLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
-                ref readonly FutureHeader @shortLegHeader = ref context.GetInstrumentHeader(shortLeg.InstrumentHeaderId).GetReadonlyRef().AsFuture();
-                if (longLegHeader.Future.LastTradeTimestamp >= longMaturity && shortLegHeader.Future.LastTradeTimestamp >= shortMaturity)
-                {
-                    return ((client ?? Clients[0]).GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
-                }
-            }
-        }
-        return default!;
-    }
-
-    public Future GetFuture(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null, PeriodType periodType = PeriodType.Month)
-    {
-        if (Clock.Mode == ClockMode.Simulation)
-            AddProductSearch(exchange, root);
-        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, maturity, months, periodType))
-            return ((client ?? Clients[0]).GetInstrument(instrumentHeaderId) as Future)!;
-        return default!;
-    }
-
-    public FutureChain GetFutureChain(string exchange, string root, Timestamp maturity, int[]? months = null, Client? client = null, PeriodType periodType = PeriodType.Month)
-    {
-        AddProductSearch(exchange, root);
-        List<Future> futures = new List<Future>();
-        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, maturity, months, periodType))
-            futures.Add(((client ?? Clients[0]).GetInstrument(instrumentHeaderId) as Future)!);
-        return new FutureChain(futures);
-    }
-
-    // The root's futures of one period (monthlies unless asked) still trading at maturity, in header order, whose contract month is one of
-    // months (any when null). Why the period: a root may list weeklies or dailies beside its monthlies, and a chain must not mix them
-    private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, Timestamp maturity, int[]? months, PeriodType periodType)
-    {
-        String8 exchangeString8 = new String8(exchange);
-        String8 rootString8 = new String8(root);
-        foreach (InstrumentHeader256 header256 in ContextManager.ServerContext.EnumerateInstrumentHeaders())
-        {
-            ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
-            if (definition.InstrumentType != InstrumentType.Future || definition.Exchange != exchangeString8 || definition.Root != rootString8)
-                continue;
-            ref readonly FutureDefinition future = ref header256.AsFuture().Future;
-            bool isWantedMonth = months == null || months.Contains(future.Contract.Month);
-            if (future.Contract.PeriodType == periodType && isWantedMonth && future.LastTradeTimestamp >= maturity)
-                yield return header256.AsInstrumentHeader().InstrumentHeaderId;
-        }
-    }
-
 
     public void Start()
     {
@@ -146,14 +72,17 @@ public class Scenario
             Clock.End = SimulationEnd;
             ServerSimulator = BuildSimulation();
         }
-        AlertManager = new AlertManager(Clients[0].Context);
-        Clock.Exception += AlertManager.OnException;
-        Clients[0].OrderRejected += (in orderRejected) => AlertManager.OnOrderRejected(orderRejected, "");
         // Why before the strategies: at each second this check runs ahead of their timers, which would read a server that is gone
         if (Clock.Mode == ClockMode.Realtime)
             new TickTocker("Server", (int)Frequency.Second, PollServerProcessId);
 
+        // Before the strategies, which subscribe to it; in a backtest after the simulator, which empties the rings
+        CalendarFeed = new CalendarFeed(ContextManager.ServerContext);
         BuildStrategies();
+
+        // Why after the strategies: their constructors build the clients, and the first one's workspace shows its folder's alerts
+        AlertManager = new AlertManager(Clients[0].Context);
+        Clock.Exception += AlertManager.OnException;
 
 
         if (Clock.Mode == ClockMode.Realtime)
@@ -198,8 +127,8 @@ public class Scenario
         }
     }
 
-    /// Builds one more algo client on this scenario's server, for a strategy that keeps its positions, fills, statistics and
-    /// workspace apart from the scenario's own client's; its rejected orders alert through the scenario's alert manager. Call from BuildStrategies. Startup.
+    /// Builds a strategy's algo client on this scenario's server, holding that strategy's positions, fills, statistics and
+    /// workspace; its rejected orders alert through the scenario's alert manager. The strategy's constructor calls it. Startup.
     public Client NewClient(FileSystemPath clientName)
     {
         AlgoClient client = new AlgoClient(clientName, ServerName);
@@ -253,8 +182,9 @@ public class Scenario
     
     public void AddProductSearch(string exchange, string root)
     {
+        // Why: live, the server already holds the catalog; only the simulator loads products
         if (Clock.Mode == ClockMode.Realtime)
-            throw new InvalidOperationException("Cannot add product in realtime mode");
+            return;
 
         string product = $"{exchange} {root}";
         ServerSimulator!.ExchangeSimulator.DataSimulator.AddSearch(new TickHistorySearch()
@@ -267,7 +197,7 @@ public class Scenario
             DirectoryPath = $"{DefaultInstrumentDetailsDirectoryPath}\\{product}",
         };
 
-        using ArrayList<InstrumentDetails> found = InstrumentDetailsSearch.Search(search);
+        List<InstrumentDetails> found = InstrumentDetailsSearch.Search(search);
         foreach (InstrumentDetails details in found)
         {
             ServerSimulator!.OnInstrumentDetails(details);

@@ -137,16 +137,10 @@ public sealed class InstrumentFeed
                 OnTrade(instrumentId, in trade, bytes);
                 break;
             }
-            case (byte)TickType.Settlement:
+            case (byte)TickType.GenericTick:
             {
-                ref readonly Settlement settlement = ref MemoryMarshal.AsRef<Settlement>(bytes);
-                _instruments[instrumentId]!.OnSettlement(in settlement);
-                break;
-            }
-            case (byte)TickType.TradingStatus:
-            {
-                ref readonly TradingStatusUpdate tradingStatusUpdate = ref MemoryMarshal.AsRef<TradingStatusUpdate>(bytes);
-                _instruments[instrumentId]!.OnTradingStatusUpdate(in tradingStatusUpdate);
+                ref readonly Tick tick = ref MemoryMarshal.AsRef<Tick>(bytes);
+                _instruments[instrumentId]!.OnGenericTick(in tick);
                 break;
             }
             default:

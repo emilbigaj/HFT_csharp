@@ -171,7 +171,7 @@ public static class Program
             TickType = TickType.MarketByPrice,
         };
 
-        ArrayList<TickHistory> found = TickHistorySearch.Search(search);
+        List<TickHistory> found = TickHistorySearch.Search(search);
         TickHistory source = found[0];
 
         Symbology symbology = Symbology.FromString(source.Symbology.Symbol.Replace("6E", "6ETest"));
@@ -223,7 +223,7 @@ public static class Program
 
     public static void Verify()
     {
-        HashMap<Timestamp, int> daily = new HashMap<Timestamp, int>();
+        Dictionary<Timestamp, int> daily = new Dictionary<Timestamp, int>();
 
 
         TickHistorySearch search = new TickHistorySearch
@@ -235,7 +235,7 @@ public static class Program
             TickType = TickType.MarketByPrice,
         };
 
-        ArrayList<TickHistory> found = TickHistorySearch.Search(search);
+        List<TickHistory> found = TickHistorySearch.Search(search);
 
         int _count = 20;
         Span<byte> dst = stackalloc byte[512];
@@ -272,9 +272,7 @@ public static class Program
                         throw new Exception("Invalid ask level");
                 }
 
-                int d = daily.GetOrAdd(mbp.TickHeader.ExchangeTimestamp.Date, 0);
-                d++;
-                daily[mbp.TickHeader.ExchangeTimestamp.Date] = d;
+                daily[mbp.TickHeader.ExchangeTimestamp.Date] = daily.GetValueOrDefault(mbp.TickHeader.ExchangeTimestamp.Date) + 1;
 
 
                 if (mbp.TickHeader.ExchangeTimestamp.EndOfMonth > month.EndOfMonth)
@@ -293,8 +291,8 @@ public static class Program
                 }
             }
 
-            ArrayList<Timestamp> keys = daily.CopyKeys();
-            keys.AsSpan().Sort();
+            List<Timestamp> keys = new List<Timestamp>(daily.Keys);
+            keys.Sort();
             foreach(Timestamp key in keys)
             {
                 Console.WriteLine($"{key.ToDateString()} : {daily[key]}");
@@ -317,7 +315,7 @@ public static class Program
             TickType = TickType.MarketByPrice,
         };
 
-        ArrayList<TickHistory> found = TickHistorySearch.Search(search);
+        List<TickHistory> found = TickHistorySearch.Search(search);
 
         Span<byte> buf = stackalloc byte[512];
 

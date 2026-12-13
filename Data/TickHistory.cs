@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -66,7 +67,9 @@ public class TickHistorySearch
     }
 
 
-    public static ArrayList<TickHistory> Search(TickHistorySearch search)
+    /// Every tick history file in the search's folder that matches its filters, by file name; none when the folder is missing.
+    /// Throws on a file that does not parse. Cold path: startup only.
+    public static List<TickHistory> Search(TickHistorySearch search)
     {
         if (search is null)
             throw new ArgumentNullException(nameof(search));
@@ -74,10 +77,10 @@ public class TickHistorySearch
         Console.WriteLine($"TickHistorySearch::Search({Json.SerializeToLine(search)})");
 
 
-        ArrayList<TickHistory> results = new ArrayList<TickHistory>(16);
+        List<TickHistory> _results = new List<TickHistory>(16);
 
         if (string.IsNullOrWhiteSpace(search.DirectoryPath) || !Directory.Exists(search.DirectoryPath))
-            return results;
+            return _results;
 
 
         // Bound concurrency: IO-bound, so > CPU count helps, but cap to avoid storage saturation
@@ -88,71 +91,67 @@ public class TickHistorySearch
 
         string[] filePaths = Directory.GetFiles(search.DirectoryPath, "*.zstd");
 
-        object gate = new object();
+        object resultsLock = new object();
 
-        // Thread-local aggregation → no shared writes inside the hot loop
-        Parallel.ForEach<string, ArrayList<TickHistory>>(filePaths, parallelOptions, () => new ArrayList<TickHistory>(64), (string filePath, ParallelLoopState loopState, ArrayList<TickHistory> local) =>
+        // Each thread gathers its own matches and takes the lock once, at its end
+        Parallel.ForEach<string, List<TickHistory>>(filePaths, parallelOptions, () => new List<TickHistory>(64), (string filePath, ParallelLoopState loopState, List<TickHistory> threadResults) =>
         {
             TickHistory tickHistory;
             try
             {
                 tickHistory = TickHistory.FromFilePath(filePath);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
                 Console.WriteLine($"TickHistorySearch.Search() Failed to parse: {filePath}");
-                Console.WriteLine(ex.ToString());
+                Console.WriteLine(exception.ToString());
                 throw;
             }
 
             // --- Apply filters (only when specified) ---
             // InstrumentType
             if (search.InstrumentType.HasValue && tickHistory.Symbology.InstrumentType != search.InstrumentType.Value)
-                return local;
+                return threadResults;
 
             if (search.TickType.HasValue && tickHistory.TickType != search.TickType.Value)
-                return local;
+                return threadResults;
 
-            // Exchange (case-insensitive)
+            // Ticker (case-insensitive)
             if (!string.IsNullOrWhiteSpace(search.Ticker) &&
                 !tickHistory.Symbology.Ticker.Equals(search.Ticker, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
             // Exchange (case-insensitive)
             if (!string.IsNullOrWhiteSpace(search.Exchange) &&
                 !tickHistory.Symbology.Exchange.Equals(search.Exchange, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
             // RootSymbol (maps to Symbology.Root) (case-insensitive)
             if (!string.IsNullOrWhiteSpace(search.Root) &&
                 !tickHistory.Symbology.Root.Equals(search.Root, StringComparison.OrdinalIgnoreCase))
-                return local;
+                return threadResults;
 
             // Frequency
             if (search.Frequency.HasValue && tickHistory.Frequency != search.Frequency.Value)
-                return local;
+                return threadResults;
 
             // Format
             if (search.Format.HasValue && tickHistory.Format != search.Format.Value)
-                return local;
+                return threadResults;
 
-            local.Add(tickHistory);
+            threadResults.Add(tickHistory);
 
-            return local;
+            return threadResults;
         },
-        (ArrayList<TickHistory> local) =>
+        (List<TickHistory> threadResults) =>
         {
-            if (local.Count == 0) return;
-            lock (gate)
-            {
-                foreach (TickHistory tickHistory in local)
-                    results.Add(tickHistory);
-            }
+            lock (resultsLock)
+                _results.AddRange(threadResults);
         });
 
-        results.Sort((a, b) => string.CompareOrdinal(a.FileName, b.FileName));
+        _results.Sort((TickHistory left, TickHistory right) => string.CompareOrdinal(left.FileName, right.FileName));
 
-        return results;
+        return _results;
     }
 }
 
@@ -247,15 +246,9 @@ public class TickHistoryWriter : IDisposable
     {
         Tick copy = tick;
         EnsureHeader(copy.TickHeader.ExchangeTimestamp);
-        switch (copy.TickHeader.TickType)
-        {
-            case TickType.Settlement:
-            case TickType.TradingStatus:
-                TickHistory.DeltaHeader(ref _tomorrow, ref copy.TickHeader);   // header-only: their other fields are stored as they are
-                break;
-            default:
-                throw new NotSupportedException($"WriteTick does not support TickType {copy.TickHeader.TickType}");
-        }
+        if (copy.TickHeader.TickType != TickType.GenericTick)
+            throw new NotSupportedException($"WriteTick does not support TickType {copy.TickHeader.TickType}");
+        TickHistory.DeltaHeader(ref _tomorrow, ref copy.TickHeader);   // header-only: their other fields are stored as they are
         _compressionStream.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref copy, 1)));
         Count++;
     }
@@ -724,7 +717,7 @@ public class TickHistory
     internal ref Tick ReadTick(ref TickHistoryHeader dayHeader, Span<byte> dst)
     {
         ref Tick tick = ref MemoryMarshal.AsRef<Tick>(dst);
-        if (tick.TickHeader.TickType == TickType.Settlement || tick.TickHeader.TickType == TickType.TradingStatus)
+        if (tick.TickHeader.TickType == TickType.GenericTick)
         {
             RestoreTickHeader(ref dayHeader, ref tick.TickHeader);   // header-only, as WriteTick stored them
         }
@@ -855,7 +848,7 @@ public class TickHistory
         ref TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(dst);
         tickType = tickHeader.TickType;
         // Every Tick-shaped (64-byte) record shares one decode path.
-        if (tickHeader.TickType.IsTick())
+        if (tickHeader.TickType == TickType.GenericTick)
         {
             int sizeOfTick = Unsafe.SizeOf<Tick>();
             bytesRead = ReadExact(decompressionStream, dst.Slice(sizeOfTickHeader, sizeOfTick - sizeOfTickHeader));

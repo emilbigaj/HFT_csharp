@@ -36,6 +36,8 @@ public static class Widgets
         nameof(RateLimitWidget) => new RateLimitWidget(workspaceContext),
         nameof(CalendarWidget) => new CalendarWidget(workspaceContext),
         nameof(MarkoutsWidget) => new MarkoutsWidget(workspaceContext.Primary),
+        nameof(AlertsWidget) => new AlertsWidget(workspaceContext),
+        nameof(AlgoWidget) => new AlgoWidget(workspaceContext),
         _ => null
     };
 

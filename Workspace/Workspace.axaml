@@ -43,6 +43,7 @@
 						<MenuItem Header="Markouts" Tag="MarkoutsWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Positions" Tag="PositionsWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Orders" Tag="OrdersWidget" Click="OnAddWidgetClick"/>
+						<MenuItem Header="Algos" Tag="AlgoWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Ladder" Tag="LadderWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Send Order" Tag="SendOrderWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Audit Trail" Tag="AuditTrailWidget" Click="OnAddWidgetClick"/>
@@ -51,6 +52,7 @@
 						<MenuItem Header="Message Efficiency" Tag="MessageEfficiencyWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Rate Limits" Tag="RateLimitWidget" Click="OnAddWidgetClick"/>
 						<MenuItem Header="Calendar" Tag="CalendarWidget" Click="OnAddWidgetClick"/>
+						<MenuItem Header="Alerts" Tag="AlertsWidget" Click="OnAddWidgetClick"/>
 					</MenuItem>
 				</Menu>
 				<TextBlock x:Name="TimestampText"
