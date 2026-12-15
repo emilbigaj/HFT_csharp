@@ -1993,6 +1993,9 @@ The user's design, replacing our six coarse states and Databento's action beside
   feed, so it is not a state here.
 - **Hot path.** `MaySend` is one array load and one shift and test where it was a switch; `IsClosed` and `IsAuction` one shift and
   test. Nothing allocates. Not benchmarked.
+- **A state byte above 63 is out of contract** (2026-12-15, asked by the C++ port). Every producer maps a state it does not
+  know to `Unknown` (0), so none is ever written. C#'s 64-bit shift keeps the count's low six bits, so such a byte would read
+  as state `n & 63`. The C++ masks with `& 63` to match, since shifting by 64 or more is undefined in C++. No check is added.
 
 An instrument whose first status has not arrived yet (Unknown) cannot trade; a live server must
 publish status from the snapshot at startup. A refusal is `NotInSession` (or `NotInSessionInFlight`,

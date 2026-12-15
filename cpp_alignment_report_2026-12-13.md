@@ -38,7 +38,9 @@ P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P7
   file staged weekly. A side is sent only when it differs from the last one sent; repeats and older snapshots are
   dropped. The server row starts unbounded and lives in the same process, so it always matches. C# needs nothing more.
   A price too large for an int32 tick count is sent as no bound. The server half writes the bounds at P83's @140/@144.
-  The CME side is CME commit 17312af on master (local, not deployed), with P79 status and implied matching.
+  The CME side is CME commit 17312af on master (local, not deployed), with P79 status and implied matching. The HFT C++
+  port of 94a8148 (P83, P84, P81's clip, the roll reasons) is 5ec1136 on the C++ main (not deployed). CME on 5ec1136,
+  building P83 rows from the CME definition, is CME commit aff9fa7 (local, not deployed). These three deploy together (L20).
 - **P73/P79, the status record.** The 2026-12-09 version's `IsTrading`, `IsQuoting` and action bytes @33-@37 were deleted on
   2026-12-12. Your status message must keep bytes 33-63 zero; the reason @38 may stay zero (none).
 - **P75, reasons.** `EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; `SessionOpen` and
