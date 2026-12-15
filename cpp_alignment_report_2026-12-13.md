@@ -32,6 +32,13 @@ P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P7
 - **P73, price limits.** A side CME sends with no price is no bound: send that side's `PriceLimitUpdate` with `INT32_MAX`
   (upper) or `INT32_MIN` (lower), never skip it (decided 2026-12-13). Live never restates limits, and neither do backtests
   now (the 00:00 UTC restatement was declined on 2026-12-13), so nothing changes for the C++ there.
+- **P73, where live limits come from (agreed with the CME session, 2026-12-15).** CmeServer builds the records from
+  MDP3 limits banding (template 50; exchange time TransactTime, TradingDate 0) and from the instrument's join or recovery
+  snapshot (template 52; TradingDate from TradeDate). It does not use the definition's tags 1149/1148, which come from a
+  file staged weekly. A side is sent only when it differs from the last one sent; repeats and older snapshots are
+  dropped. The server row starts unbounded and lives in the same process, so it always matches. C# needs nothing more.
+  A price too large for an int32 tick count is sent as no bound. The server half writes the bounds at P83's @140/@144.
+  The CME side is CME commit 17312af on master (local, not deployed), with P79 status and implied matching.
 - **P73/P79, the status record.** The 2026-12-09 version's `IsTrading`, `IsQuoting` and action bytes @33-@37 were deleted on
   2026-12-12. Your status message must keep bytes 33-63 zero; the reason @38 may stay zero (none).
 - **P75, reasons.** `EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; `SessionOpen` and
