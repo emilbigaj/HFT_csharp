@@ -82,13 +82,27 @@ public class Strategy
         WorkspaceRunner.RunOnBackgroundThread(Client.ServerName, Client.ClientName, Clock.Mode, workspaceFilePath);
     }
 
+    /// A backtest's limits on this strategy's own row for the instrument, so TryTarget clips to them: without it the row is
+    /// GetMaxLimits and nothing is clipped. Live it does nothing, the row being read from <strategy>/RiskLimits at allocation.
+    /// Call it after the instrument's position is got, whose allocation seeds the row. Startup.
+    public void SetRiskLimit(Instrument instrument, int maxOrderQuantity, int maxPositionQuantity)
+    {
+        // Step 1: live limits are the operator's, never the strategy's (see Spec.md "A backtest strategy sets its own limits")
+        if (Clock.Mode == ClockMode.Realtime)
+            return;
+
+        // Step 2: the strategy's row, written in place before the clock starts, as the server's allocation wrote it
+        ref SharedArrayEntry<RiskLimit> riskLimitEntry = ref Scenario.ServerSimulator!.ServerContext.GetRiskLimit(Client.Context.ClientId, instrument.InstrumentId);
+        RiskLimit riskLimit = riskLimitEntry.GetReadonlyRef();
+        riskLimit.MaxOrderQuantity = maxOrderQuantity;
+        riskLimit.MaxPositionQuantity = maxPositionQuantity;
+        riskLimit.Timestamp = Clock.Now;
+        riskLimitEntry.Write(in riskLimit);
+    }
+
     public static FileSystemPath GetFactorFilePath<T>(FileSystemPath factorsDirectoryPath, string factorName)
     {
         return Path.Combine(factorsDirectoryPath, factorName + "." + typeof(T).Name.ToLower());
-    }
-    public static FileSystemPath GetSeriesFilePath<T>(FileSystemPath seriesDirectoryPath, string seriesName)
-    {
-        return Path.Combine(seriesDirectoryPath, seriesName + "." + typeof(T).Name.ToLower());
     }
 
 
@@ -149,7 +163,7 @@ public class Strategy
 
     public virtual Series<T> NewSeries<T>(string name) where T : unmanaged
     {
-        FileSystemPath filePath = GetSeriesFilePath<T>(SeriesDirectoryPath, name);
+        FileSystemPath filePath = Client.Context.GetSeriesFilePath<T>(name);
         Series<T> series = new Series<T>(filePath, Client.Context.LoggingServerName);
         if (File.Exists(filePath) && Mode == ClockMode.Realtime)
         {
@@ -188,7 +202,7 @@ public class Strategy
     {
         // Why skip its own row: a root lists one future per contract, so the first other row from its contract on is the next one
         foreach (int instrumentHeaderId in GetFutureHeaderIds(future.Exchange, future.Root, future.Contract, months: null))
-            if (instrumentHeaderId != future.Header.InstrumentHeaderId)
+            if (instrumentHeaderId != future.Header.State.InstrumentHeaderId)
                 return (Client.GetInstrument(instrumentHeaderId) as Future)!;
         return default!;
     }
@@ -213,12 +227,12 @@ public class Strategy
 
         String8 exchangeString8 = new String8(exchange);
         String8 rootString8 = new String8(root);
-        foreach (InstrumentHeader256 header256 in context.EnumerateInstrumentHeaders())
+        foreach (InstrumentHeader instrumentHeader in context.EnumerateInstrumentHeaders())
         {
-            if (header256.AsInstrumentHeader().Definition.InstrumentType != InstrumentType.Spread)
+            if (instrumentHeader.Definition.InstrumentType != InstrumentType.Spread)
                 continue;
-            ref LeggedHeader leggedHeader = ref header256.AsLegged();
-            if (leggedHeader.InstrumentHeader.Definition.Exchange == exchangeString8 && leggedHeader.InstrumentHeader.Definition.Root == rootString8)
+            ref LeggedHeader leggedHeader = ref instrumentHeader.AsLegged();
+            if (leggedHeader.Definition.Exchange == exchangeString8 && leggedHeader.Definition.Root == rootString8)
             {
                 LegHeader _longLegHeader = default;
                 LegHeader _shortLegHeader = default;
@@ -234,7 +248,7 @@ public class Strategy
                 ref readonly FutureHeader shortFutureHeader = ref context.GetInstrumentHeader(_shortLegHeader.InstrumentHeaderId).GetReadonlyRef().AsFuture();
                 if (longFutureHeader.Future.LastTradeTimestamp >= longMaturity && shortFutureHeader.Future.LastTradeTimestamp >= shortMaturity)
                 {
-                    return (Client.GetInstrument(leggedHeader.InstrumentHeader.InstrumentHeaderId) as Spread)!;
+                    return (Client.GetInstrument(leggedHeader.State.InstrumentHeaderId) as Spread)!;
                 }
             }
         }
@@ -245,23 +259,23 @@ public class Strategy
     // null), nearest first. Why the period: a root may list weeklies or dailies beside its monthlies, and a chain must not mix them
     private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, ContractPeriod contract, int[]? months)
     {
-        // Step 1: the product, loaded into the simulator first
-        Scenario.AddProductSearch(exchange, root);
+        // Step 1: the product's futures, loaded into the simulator first. Why not its spreads: a root's are hundreds (see Spec.md "Loading a product")
+        Scenario.AddProductSearch(exchange, root, InstrumentType.Future);
 
         // Step 2: every wanted row, keyed by its contract so they come out nearest first, not in row order
         String8 exchangeString8 = new String8(exchange);
         String8 rootString8 = new String8(root);
         SortedDictionary<ContractPeriod, int> futureHeaderIdsByContract = new SortedDictionary<ContractPeriod, int>();
-        foreach (InstrumentHeader256 header256 in ContextManager.ServerContext.EnumerateInstrumentHeaders())
+        foreach (InstrumentHeader instrumentHeader in ContextManager.ServerContext.EnumerateInstrumentHeaders())
         {
-            ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
+            ref readonly InstrumentDefinition definition = ref instrumentHeader.Definition;
             if (definition.InstrumentType != InstrumentType.Future || definition.Exchange != exchangeString8 || definition.Root != rootString8)
                 continue;
-            ref readonly FutureDefinition future = ref header256.AsFuture().Future;
+            ref readonly FutureDefinition future = ref instrumentHeader.AsFuture().Future;
             bool isWantedContract = future.Contract.PeriodType == contract.PeriodType && future.Contract.CompareTo(contract) >= 0;
             bool isWantedMonth = months == null || months.Contains(future.Contract.Month);
             if (isWantedContract && isWantedMonth)
-                futureHeaderIdsByContract.Add(future.Contract, header256.AsInstrumentHeader().InstrumentHeaderId);
+                futureHeaderIdsByContract.Add(future.Contract, instrumentHeader.State.InstrumentHeaderId);
         }
         return futureHeaderIdsByContract.Values;
     }

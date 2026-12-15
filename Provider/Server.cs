@@ -196,7 +196,7 @@ public class Server : IDisposable
     public void EnqueueOrderTarget(in OrderTarget orderTarget)
     {
         Instrument instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId);
-        int coreGroupId = instrument.Header.CoreGroupId;
+        int coreGroupId = instrument.Header.State.CoreGroupId;
         ByteQueue queue = _orderTargetQueues[coreGroupId]!;
 
         using RAIISpinLock spinLock = new(ref _sendToExchangeLocks[coreGroupId].Flag);
@@ -385,7 +385,7 @@ public class Server : IDisposable
         riskLimitEntry.ReleaseLock();
 
         // Step 3: on record, where its file is read back at allocation
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.CoreGroupId, in riskLimit);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId, in riskLimit);
     }
 
     // Puts a server-owned row on record: strategy 0's (the server's) on the audit channel, Logging keeping it under <server>; any
@@ -415,7 +415,7 @@ public class Server : IDisposable
         positionEntry.Write(in positionHeader);
 
         // Step 3: on record as a fill's rows are
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.CoreGroupId, in positionHeader);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId, in positionHeader);
     }
 
     // CoreGroup thread only: the position rows' sole writer, as OnFill. Moves part of one book's position into another as two Transfer
@@ -457,7 +457,7 @@ public class Server : IDisposable
     {
         int strategyId = fill.OrderHeader.OrderId.StrategyId;
         int instrumentId = fill.OrderHeader.OrderId.InstrumentId;
-        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.CoreGroupId;
+        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId;
         WriteToExecution(strategyId, coreGroupId, in fill);
         WriteToExecution(strategyId, coreGroupId, in _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef());
         WriteToAudit(coreGroupId, in fill);
@@ -483,7 +483,7 @@ public class Server : IDisposable
 
         // Step 3: the row, then on record as a switch's row is
         positionOrderTargetEntry.Write(in acceptedPositionOrderTarget);
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.CoreGroupId, in acceptedPositionOrderTarget);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId, in acceptedPositionOrderTarget);
     }
 
     // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy's
@@ -567,9 +567,9 @@ public class Server : IDisposable
         return true;
     }
 
-    public void OnInstrumentHeader(in InstrumentHeader256 instrumentHeader256)
+    public void OnInstrumentHeader(in InstrumentHeader instrumentHeader)
     {
-        _serverContext.OnInstrumentHeader(in instrumentHeader256);
+        _serverContext.OnInstrumentHeader(in instrumentHeader);
     }
 
     public void OnQuantityAhead(OrderId clientOrderId, int quantityAhead, int quantityBehind)
@@ -701,9 +701,9 @@ public class Server : IDisposable
         int instrumentId = _serverContext.AllocateInstrument(allocateInstrument.InstrumentHeaderId);
         allocateInstrument.InstrumentId = instrumentId;
 
-        ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
-        allocateInstrument.Symbol = header256.Symbology.Symbol;
-        allocateInstrument.ExchangeInstrumentId = header256.AsInstrumentHeader().Definition.ExchangeInstrumentId;
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
+        allocateInstrument.Symbol = instrumentHeader.Symbology.Symbol;
+        allocateInstrument.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
 
         if (_instrumentData[instrumentId] != null)
             return instrumentId; // already attached + seeded
@@ -728,11 +728,11 @@ public class Server : IDisposable
         // them and throws otherwise. Each leg is fully client-allocated too (the client tracks leg
         // positions and fills), but only the SPREAD — the instrument the client asked for — echoes
         // an admin reply: the client's GetInstrument handshake reads exactly one. See Spec.md.
-        ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
-        if (header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
+        if (instrumentHeader.Definition.InstrumentType == InstrumentType.Spread)
         {
             AllocateInstrument allocateLegInstrument = allocateInstrument;
-            ref LeggedHeader leggedHeader = ref header256.AsLegged();
+            ref LeggedHeader leggedHeader = ref instrumentHeader.AsLegged();
             foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
             {
                 allocateLegInstrument.InstrumentHeaderId = legHeader.InstrumentHeaderId;
@@ -769,11 +769,11 @@ public class Server : IDisposable
         int instrumentId = allocatePosition.InstrumentId;
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
         int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-        ref InstrumentHeader256 header256 = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
-        if (header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        if (instrumentHeader.Definition.InstrumentType == InstrumentType.Spread)
         {
-            foreach (ref readonly LegHeader legHeader in header256.AsLegged().Legs)
-                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+            foreach (ref readonly LegHeader legHeader in instrumentHeader.AsLegged().Legs)
+                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
         }
 
         OnAllocatePosition(clientId, instrumentId);
@@ -793,7 +793,7 @@ public class Server : IDisposable
             _serverContext.AllocatePosition(OrderIdAllocator.ServerStrategyId, instrumentId);
 
         // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
-        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.CoreGroupId;
+        int coreGroupId = _serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId;
         _clientIdsByCoreGroupId[coreGroupId].AtomicSet(clientId);
     }
 
@@ -858,7 +858,7 @@ public class Server : IDisposable
             _serverContext.GetPositionHeader(instrumentId).ReleaseLock();
         }
 
-        int coreGroupId = _serverContext.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId).Header.CoreGroupId;
+        int coreGroupId = _serverContext.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId;
         WriteToExecution(in existingOrderState.OrderHeader, in existingOrderState);
         foreach (ref readonly Fill fill in fills)
         {
@@ -912,39 +912,39 @@ public class Server : IDisposable
     }
 
     // Moves the instrument's status; the exchange closing it ends its session: its product group's message-efficiency day and its fills count (see Spec.md)
-    private void OnTradingStatusUpdate(ref InstrumentHeader instrumentHeader, in TradingStatusUpdate tradingStatusUpdate)
+    private void OnTradingStatusUpdate(ref InstrumentState instrumentState, in TradingStatusUpdate tradingStatusUpdate)
     {
-        if (instrumentHeader.TradingStatus != tradingStatusUpdate.TradingStatus)
+        if (instrumentState.TradingStatus != tradingStatusUpdate.TradingStatus)
         {
             // Why: the time before the status, so a reader that sees the new status sees its time (see Spec.md)
-            instrumentHeader.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
-            Volatile.Write(ref Unsafe.As<TradingStatus, byte>(ref instrumentHeader.TradingStatus), (byte)tradingStatusUpdate.TradingStatus);
+            instrumentState.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
+            Volatile.Write(ref Unsafe.As<TradingStatus, byte>(ref instrumentState.TradingStatus), (byte)tradingStatusUpdate.TradingStatus);
         }
         if (tradingStatusUpdate.TradingStatus.IsClosed())
         {
-            EndMessageEfficiencyDay(in instrumentHeader, in tradingStatusUpdate);
+            EndMessageEfficiencyDay(in instrumentState, in tradingStatusUpdate);
             _riskLayer.OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
         }
     }
 
     // Moves one side of the price band; a deleted limit leaves that side unbounded
-    private static void OnPriceLimitUpdate(ref InstrumentHeader instrumentHeader, in PriceLimitUpdate priceLimitUpdate)
+    private static void OnPriceLimitUpdate(ref InstrumentState instrumentState, in PriceLimitUpdate priceLimitUpdate)
     {
         bool isUpperPriceLimit = priceLimitUpdate.Side == Side.Buy;
-        ref int ticksBound = ref isUpperPriceLimit ? ref instrumentHeader.UpperTicksBound : ref instrumentHeader.LowerTicksBound;
+        ref int ticksBound = ref isUpperPriceLimit ? ref instrumentState.UpperTicksBound : ref instrumentState.LowerTicksBound;
         int unboundedTicks = isUpperPriceLimit ? int.MaxValue : int.MinValue;
         Volatile.Write(ref ticksBound, priceLimitUpdate.StatisticHeader.IsDeleted ? unboundedTicks : priceLimitUpdate.Ticks);
     }
 
     // Moves the price grid when the tick says a new one; a day's restatement of the same grid changes nothing
-    private static void OnTickSizeUpdate(ref InstrumentHeader256 instrumentHeader256, in TickSizeUpdate tickSizeUpdate)
+    private static void OnTickSizeUpdate(ref InstrumentHeader instrumentHeader, in TickSizeUpdate tickSizeUpdate)
     {
-        if (instrumentHeader256.AsInstrumentHeader().TickSize == tickSizeUpdate.TickSize)
+        if (instrumentHeader.State.TickSize == tickSizeUpdate.TickSize)
             return;
-        // Why refused: a variable-tick instrument's grid is its rule's finest step and its bands are counted in it (see Spec.md "Tick bands")
-        if (!instrumentHeader256.TickBands.IsEmpty)
-            throw new InvalidDataException($"Server.OnTickSizeUpdate: tick size {tickSizeUpdate.TickSize} for instrument {tickSizeUpdate.TickHeader.InstrumentId}, which has tick bands, must not happen; the converter must not write one");
-        instrumentHeader256.AsInstrumentHeader().SetTickSize(tickSizeUpdate.TickSize);
+        // Why refused: a variable-tick instrument's grid is its rule's finest step and its rule's bands are counted in it (see Spec.md "Tick bands")
+        if (instrumentHeader.Definition.TickRuleType != TickRuleType.None)
+            throw new InvalidDataException($"Server.OnTickSizeUpdate: tick size {tickSizeUpdate.TickSize} for instrument {tickSizeUpdate.TickHeader.InstrumentId}, which is on tick rule {instrumentHeader.Definition.TickRuleType}, must not happen; the converter must not write one");
+        instrumentHeader.State.SetTickSize(tickSizeUpdate.TickSize);
     }
 
     /// Publishes a generic tick; one that changes the instrument's header changes it first, so a reader that sees the tick sees
@@ -953,26 +953,25 @@ public class Server : IDisposable
     {
         // Step 1: the instrument's header
         int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tick.TickHeader.InstrumentId).GetReadonlyRef();
-        ref InstrumentHeader256 instrumentHeader256 = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
-        ref InstrumentHeader instrumentHeader = ref instrumentHeader256.AsInstrumentHeader();
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
 
         // Step 2: what the tick changes in it
         switch (tick.TickHeader.GenericTickType)
         {
             case GenericTickType.TradingStatus:
-                OnTradingStatusUpdate(ref instrumentHeader, in tick.As<TradingStatusUpdate>());
+                OnTradingStatusUpdate(ref instrumentHeader.State, in tick.As<TradingStatusUpdate>());
                 break;
             case GenericTickType.PriceLimit:
-                OnPriceLimitUpdate(ref instrumentHeader, in tick.As<PriceLimitUpdate>());
+                OnPriceLimitUpdate(ref instrumentHeader.State, in tick.As<PriceLimitUpdate>());
                 break;
             case GenericTickType.ImpliedMatchingStatus:
-                Volatile.Write(ref instrumentHeader.IsImpliedMatching, tick.As<ImpliedMatchingStatusUpdate>().IsImpliedMatching);
+                Volatile.Write(ref instrumentHeader.State.IsImpliedMatching, tick.As<ImpliedMatchingStatusUpdate>().IsImpliedMatching);
                 break;
             case GenericTickType.ShortSaleStatus:
-                Volatile.Write(ref Unsafe.As<ShortSaleStatus, byte>(ref instrumentHeader256.AsStock().ShortSaleStatus), (byte)tick.As<ShortSaleStatusUpdate>().ShortSaleStatus);
+                Volatile.Write(ref Unsafe.As<ShortSaleStatus, byte>(ref instrumentHeader.AsStock().ShortSaleStatus), (byte)tick.As<ShortSaleStatusUpdate>().ShortSaleStatus);
                 break;
             case GenericTickType.TickSize:
-                OnTickSizeUpdate(ref instrumentHeader256, in tick.As<TickSizeUpdate>());
+                OnTickSizeUpdate(ref instrumentHeader, in tick.As<TickSizeUpdate>());
                 break;
         }
 
@@ -982,14 +981,14 @@ public class Server : IDisposable
 
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the
     // audit channel and Logging appends it to the group's file. CoreGroup thread: no I/O.
-    private void EndMessageEfficiencyDay(in InstrumentHeader instrumentHeader, in TradingStatusUpdate tradingStatusUpdate)
+    private void EndMessageEfficiencyDay(in InstrumentState instrumentState, in TradingStatusUpdate tradingStatusUpdate)
     {
-        ref MessageEfficiency messageEfficiency = ref _serverContext.GetMessageEfficiency(instrumentHeader.ProductGroupId).GetRef();
+        ref MessageEfficiency messageEfficiency = ref _serverContext.GetMessageEfficiency(instrumentState.ProductGroupId).GetRef();
         MessageEfficiency endedMessageEfficiency = messageEfficiency;
         DateTime local = Session.CME.ConvertToLocal(tradingStatusUpdate.TickHeader.ExchangeTimestamp);
         // Why only on a change: every instrument of the group closes; the first ends the day, the rest find it already ended
         if (messageEfficiency.Reset(local) && Clock.Mode == ClockMode.Realtime)
-            WriteToAudit(instrumentHeader.CoreGroupId, in endedMessageEfficiency);
+            WriteToAudit(instrumentState.CoreGroupId, in endedMessageEfficiency);
     }
 
     // Posts every product group's message-efficiency row on the audit channel at shutdown; Logging appends each to its group's file,
@@ -1071,7 +1070,7 @@ public class Server : IDisposable
     // off the template parameter; C# cannot, so the caller passes it.
     public void WriteToExecution<T>(in OrderHeader orderHeader, in T value) where T : unmanaged
     {
-        int coreGroupId = _serverContext.GetInstrument(orderHeader.OrderId.InstrumentId).Header.CoreGroupId;
+        int coreGroupId = _serverContext.GetInstrument(orderHeader.OrderId.InstrumentId).Header.State.CoreGroupId;
         WriteToExecution(orderHeader.OrderId.ClientId, coreGroupId, in value);
     }
 
@@ -1288,7 +1287,7 @@ public class Server : IDisposable
         Console.WriteLine("OnClientOpened: clientId " + clientId);
         foreach (int instrumentId in _serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef())
         {
-            _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header.CoreGroupId].AtomicSet(clientId);
+            _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId].AtomicSet(clientId);
             Console.WriteLine($"Trades instrumentId {instrumentId} ({_serverContext.GetInstrument(instrumentId).Symbol})");
         }
             

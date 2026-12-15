@@ -94,7 +94,7 @@ public class RiskLayer
 
         Instrument instrument = _context.GetInstrument(instrumentId);
 
-        if (!MaySend(instrument.Header.TradingStatus, venue, OrderTargetAction.Create))
+        if (!MaySend(instrument.Header.State.TradingStatus, venue, OrderTargetAction.Create))
         {
             orderRejectedReasons.Set((int)GetNotInSessionReason(in instrument.Header));
         }
@@ -122,7 +122,7 @@ public class RiskLayer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static OrderRejectedReason GetNotInSessionReason(in InstrumentHeader instrumentHeader)
     {
-        bool isWithinWindow = Clock.Now - instrumentHeader.TradingStatusTimestamp <= NotInSessionInFlightWindow;
+        bool isWithinWindow = Clock.Now - instrumentHeader.State.TradingStatusTimestamp <= NotInSessionInFlightWindow;
         return isWithinWindow ? OrderRejectedReason.NotInSessionInFlight : OrderRejectedReason.NotInSession;
     }
 
@@ -493,7 +493,7 @@ public class RiskLayer
 
             if (_orderRejectedSource == OrderRejectedSource.Server)
             {
-                ref RollingRateLimit rollingRateLimit = ref _context.GetRateLimit(instrument.Header.CoreGroupId).GetRef();
+                ref RollingRateLimit rollingRateLimit = ref _context.GetRateLimit(instrument.Header.State.CoreGroupId).GetRef();
 
                 // A cancel, or a reduce that really is one against the order's current state, is counted but never refused:
                 // both only take risk off. A reduce that can't be verified (one behind an unacked replace) is throttled like any amend.

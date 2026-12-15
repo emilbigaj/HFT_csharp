@@ -9,6 +9,9 @@
 	</UserControl.Styles>
 
 	<DataGrid x:Name="CalendarGrid"
+			  ScrollViewer.VerticalScrollBarVisibility="Visible"
+			  ScrollViewer.HorizontalScrollBarVisibility="Visible"
+			  ScrollViewer.AllowAutoHide="False"
 			  Background="Transparent"
 			  AutoGenerateColumns="False"
 			  IsReadOnly="True"
@@ -41,7 +44,7 @@
 			<DataGridTextColumn Header="Type" Binding="{Binding Type}" SortMemberPath="Type" Width="Auto"/>
 			<DataGridTextColumn Header="SubType" Binding="{Binding SubType}" SortMemberPath="SubType" Width="Auto"/>
 			<DataGridTextColumn Header="Impact" Binding="{Binding Impact}" SortMemberPath="Impact" Width="Auto"/>
-			<DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="*"/>
+			<DataGridTextColumn Header="Name" Binding="{Binding Name}" SortMemberPath="Name" Width="Auto"/>
 			<DataGridTextColumn Header="Subject" Binding="{Binding Subject}" SortMemberPath="Subject" Width="Auto"/>
 			<DataGridTextColumn Header="Details" Binding="{Binding Details}" SortMemberPath="Details" Width="Auto"/>
 			<DataGridTextColumn Header="Updated (UTC)" Binding="{Binding Updated}" SortMemberPath="Updated" Width="Auto"/>

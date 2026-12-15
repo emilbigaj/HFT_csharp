@@ -50,7 +50,7 @@ public struct MessageEfficiency()
     public MessageEfficiencyTier Tier1;
     public MessageEfficiencyTier Tier2;
     public MessageEfficiencyTier Tier3;
-    public String4 ProductGroupRoot;
+    public String8 ProductGroupRoot;   // the CME group these counts are for (tag 1151): ZC, SNVDA
     public int ProductGroupId = -1;
     public int RawMessages = 0;
     public double WeightedMessages = 0;
@@ -67,7 +67,7 @@ public struct MessageEfficiency()
     }
 
     // Permissive default (simulation): tiers so high CanSend always falls through to "allowed".
-    public static MessageEfficiency GetMaxLimits(String4 productGroupRoot) => new MessageEfficiency()
+    public static MessageEfficiency GetMaxLimits(String8 productGroupRoot) => new MessageEfficiency()
     {
         ProductGroupRoot = productGroupRoot,
         TierEMT = new MessageEfficiencyTier { DailyRawMessages = int.MaxValue, Benchmark = int.MaxValue },
@@ -77,7 +77,7 @@ public struct MessageEfficiency()
     };
 
     // Realtime default for a group with no file: no MEP program (tiers of 0), and CME's EMT, which applies to every group.
-    public static MessageEfficiency GetMinLimits(String4 productGroupRoot) => new MessageEfficiency()
+    public static MessageEfficiency GetMinLimits(String8 productGroupRoot) => new MessageEfficiency()
     {
         ProductGroupRoot = productGroupRoot,
         TierEMT = new MessageEfficiencyTier { DailyRawMessages = 1_000_000, Benchmark = 500 },

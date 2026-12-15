@@ -234,7 +234,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             AddPriceRows(writeCache, in marketByPrice, ticks);
 
         // Step 4: the exchange's status for the instrument, and my position, PnL and floating PnL on it, for the header
-        TradingStatus tradingStatus = Instrument.Header.TradingStatus;
+        TradingStatus tradingStatus = Instrument.Header.State.TradingStatus;
         IBrush tradingStatusBrush = GetTradingStatusBrush(tradingStatus);
         Profit profit = Position.Profit;
         int positionQuantity = profit.Quantity;

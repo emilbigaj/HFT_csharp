@@ -27,6 +27,53 @@
 			<Setter Property="Background" Value="#606060"/>
 			<Setter Property="Foreground" Value="#E0E0E0"/>
 		</Style>
+		<!-- The ▲ / box / ▼ stepper every number input shares: Create's and Amend's price and quantity, and the Position tab -->
+		<Style Selector="Button.StepUp, Button.StepDown">
+			<Setter Property="HorizontalAlignment" Value="Stretch"/>
+			<Setter Property="VerticalAlignment" Value="Stretch"/>
+			<Setter Property="HorizontalContentAlignment" Value="Center"/>
+			<Setter Property="VerticalContentAlignment" Value="Center"/>
+			<Setter Property="Background" Value="#AAAAAA"/>
+			<Setter Property="Foreground" Value="White"/>
+			<Setter Property="Padding" Value="0"/>
+			<Setter Property="BorderThickness" Value="0"/>
+		</Style>
+		<Style Selector="Button.StepUp">
+			<Setter Property="Content" Value="▲"/>
+			<Setter Property="CornerRadius" Value="3,3,0,0"/>
+		</Style>
+		<Style Selector="Button.StepDown">
+			<Setter Property="Content" Value="▼"/>
+			<Setter Property="CornerRadius" Value="0,0,3,3"/>
+		</Style>
+		<Style Selector="TextBox.StepValue">
+			<Setter Property="HorizontalAlignment" Value="Stretch"/>
+			<Setter Property="VerticalAlignment" Value="Stretch"/>
+			<Setter Property="HorizontalContentAlignment" Value="Center"/>
+			<Setter Property="VerticalContentAlignment" Value="Center"/>
+			<Setter Property="CornerRadius" Value="0"/>
+			<Setter Property="BorderThickness" Value="1,0,1,0"/>
+			<Setter Property="FontSize" Value="16"/>
+			<Setter Property="FontWeight" Value="SemiBold"/>
+		</Style>
+		<Style Selector="TextBlock.StepName">
+			<Setter Property="VerticalAlignment" Value="Center"/>
+			<Setter Property="Foreground" Value="#505050"/>
+		</Style>
+		<!-- The Position tab's compact stepper: the box, with ▲ over ▼ to its right -->
+		<Style Selector="Grid.SideStepper > TextBox.StepValue">
+			<Setter Property="CornerRadius" Value="3,0,0,3"/>
+			<Setter Property="BorderThickness" Value="1,1,0,1"/>
+		</Style>
+		<Style Selector="Grid.SideStepper > Button.StepUp">
+			<Setter Property="CornerRadius" Value="0,3,0,0"/>
+			<Setter Property="FontSize" Value="11"/>
+		</Style>
+		<Style Selector="Grid.SideStepper > Button.StepDown">
+			<Setter Property="CornerRadius" Value="0,0,3,0"/>
+			<Setter Property="Margin" Value="0,1,0,0"/>
+			<Setter Property="FontSize" Value="11"/>
+		</Style>
 	</UserControl.Styles>
 
 	<Grid ColumnDefinitions="*, 170">
@@ -102,51 +149,47 @@
 
 				<Grid Grid.Row="2" IsVisible="{Binding !IsPositionMode}" ColumnDefinitions="*, 15, *">
 					<Grid Grid.Column="0" RowDefinitions="25, 35, 25">
-						<Button Grid.Row="0" Click="OnPriceUp" Content="▲"
-                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                Background="#AAAAAA" Foreground="White" CornerRadius="3,3,0,0" Padding="0" BorderThickness="0"/>
-						<TextBox Grid.Row="1" x:Name="PriceTextBox" Text="{Binding TicksInputAsString, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Price"
-                                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                 HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                 CornerRadius="0" BorderThickness="1,0,1,0" FontSize="16" FontWeight="SemiBold"/>
-						<Button Grid.Row="2" Click="OnPriceDown" Content="▼"
-                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                Background="#AAAAAA" Foreground="White" CornerRadius="0,0,3,3" Padding="0" BorderThickness="0"/>
+						<Button Grid.Row="0" Classes="StepUp" Click="OnPriceUp"/>
+						<TextBox Grid.Row="1" Classes="StepValue" x:Name="PriceTextBox" Text="{Binding TicksInputAsString, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Price"/>
+						<Button Grid.Row="2" Classes="StepDown" Click="OnPriceDown"/>
 					</Grid>
 
 					<Grid Grid.Column="2" RowDefinitions="25, 35, 25">
-						<Button Grid.Row="0" Click="OnQtyUp" Content="▲"
-                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                Background="#AAAAAA" Foreground="White" CornerRadius="3,3,0,0" Padding="0" BorderThickness="0"/>
-						<TextBox Grid.Row="1" x:Name="QtyTextBox" Text="{Binding QuantityInputAsString, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Quantity"
-                                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                 HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                 CornerRadius="0" BorderThickness="1,0,1,0" FontSize="16" FontWeight="SemiBold"/>
-						<Button Grid.Row="2" Click="OnQtyDown" Content="▼"
-                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                                Background="#AAAAAA" Foreground="White" CornerRadius="0,0,3,3" Padding="0" BorderThickness="0"/>
+						<Button Grid.Row="0" Classes="StepUp" Click="OnQtyUp"/>
+						<TextBox Grid.Row="1" Classes="StepValue" x:Name="QtyTextBox" Text="{Binding QuantityInputAsString, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Quantity"/>
+						<Button Grid.Row="2" Classes="StepDown" Click="OnQtyDown"/>
 					</Grid>
 				</Grid>
 
 				<Grid Grid.Row="2" IsVisible="{Binding IsPositionMode}"
-                      ColumnDefinitions="Auto, 5, *, 10, Auto, 5, *" RowDefinitions="Auto, 5, Auto, 5, Auto, 5, Auto">
-					<TextBlock Grid.Row="0" Grid.Column="0" Text="Target" VerticalAlignment="Center"/>
-					<TextBox Grid.Row="0" Grid.Column="2" Text="{Binding TargetPositionQuantity}" HorizontalContentAlignment="Center"/>
-					<TextBlock Grid.Row="0" Grid.Column="4" Text="Per Level" VerticalAlignment="Center"/>
-					<TextBox Grid.Row="0" Grid.Column="6" Text="{Binding QuantityPerLevel}" HorizontalContentAlignment="Center"/>
-					<TextBlock Grid.Row="2" Grid.Column="0" Text="Ticks From" VerticalAlignment="Center"/>
-					<TextBox Grid.Row="2" Grid.Column="2" Text="{Binding TicksFrom}" HorizontalContentAlignment="Center"/>
-					<TextBlock Grid.Row="2" Grid.Column="4" Text="Creep (s)" VerticalAlignment="Center"/>
-					<TextBox Grid.Row="2" Grid.Column="6" Text="{Binding CreepIntervalSeconds}" HorizontalContentAlignment="Center"/>
-					<TextBlock Grid.Row="4" Grid.Column="0" Text="Reference" VerticalAlignment="Center"/>
-					<ComboBox Grid.Row="4" Grid.Column="2" HorizontalAlignment="Stretch"
-                              ItemsSource="{Binding ReferencePriceTypes}" SelectedItem="{Binding ReferencePriceType}"/>
-					<TextBlock Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="7" Text="{Binding PositionOrderStatusText}"
-                               TextWrapping="Wrap" Foreground="#505050"/>
+                      ColumnDefinitions="Auto, 8, *, 20, Auto, 8, *" RowDefinitions="36, 6, 36, 8, 32">
+					<TextBlock Grid.Row="0" Grid.Column="0" Classes="StepName" Text="Target"/>
+					<Grid Grid.Row="0" Grid.Column="2" Classes="SideStepper" ColumnDefinitions="*, 40" RowDefinitions="*, *">
+						<TextBox Grid.RowSpan="2" Classes="StepValue" Text="{Binding TargetPositionQuantity}"/>
+						<Button Grid.Column="1" Grid.Row="0" Classes="StepUp" Click="OnTargetPositionQuantityUp"/>
+						<Button Grid.Column="1" Grid.Row="1" Classes="StepDown" Click="OnTargetPositionQuantityDown"/>
+					</Grid>
+					<TextBlock Grid.Row="0" Grid.Column="4" Classes="StepName" Text="Per Level"/>
+					<Grid Grid.Row="0" Grid.Column="6" Classes="SideStepper" ColumnDefinitions="*, 40" RowDefinitions="*, *">
+						<TextBox Grid.RowSpan="2" Classes="StepValue" Text="{Binding QuantityPerLevel}"/>
+						<Button Grid.Column="1" Grid.Row="0" Classes="StepUp" Click="OnQuantityPerLevelUp"/>
+						<Button Grid.Column="1" Grid.Row="1" Classes="StepDown" Click="OnQuantityPerLevelDown"/>
+					</Grid>
+					<TextBlock Grid.Row="2" Grid.Column="0" Classes="StepName" Text="Ticks From"/>
+					<Grid Grid.Row="2" Grid.Column="2" Classes="SideStepper" ColumnDefinitions="*, 40" RowDefinitions="*, *">
+						<TextBox Grid.RowSpan="2" Classes="StepValue" Text="{Binding TicksFrom}"/>
+						<Button Grid.Column="1" Grid.Row="0" Classes="StepUp" Click="OnTicksFromUp"/>
+						<Button Grid.Column="1" Grid.Row="1" Classes="StepDown" Click="OnTicksFromDown"/>
+					</Grid>
+					<TextBlock Grid.Row="2" Grid.Column="4" Classes="StepName" Text="Creep (s)"/>
+					<Grid Grid.Row="2" Grid.Column="6" Classes="SideStepper" ColumnDefinitions="*, 40" RowDefinitions="*, *">
+						<TextBox Grid.RowSpan="2" Classes="StepValue" Text="{Binding CreepIntervalSeconds}"/>
+						<Button Grid.Column="1" Grid.Row="0" Classes="StepUp" Click="OnCreepIntervalSecondsUp"/>
+						<Button Grid.Column="1" Grid.Row="1" Classes="StepDown" Click="OnCreepIntervalSecondsDown"/>
+					</Grid>
+					<TextBlock Grid.Row="4" Grid.Column="0" Classes="StepName" Text="Reference"/>
+					<ComboBox Grid.Row="4" Grid.Column="2" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" ItemsSource="{Binding ReferencePriceTypes}" SelectedItem="{Binding ReferencePriceType}"/>
+					<TextBlock Grid.Row="4" Grid.Column="4" Grid.ColumnSpan="3" Text="{Binding PositionOrderStatusText}" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#505050"/>
 				</Grid>
 
 				<Panel Grid.Row="3"/>

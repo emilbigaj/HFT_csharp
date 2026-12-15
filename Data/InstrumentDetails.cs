@@ -161,7 +161,6 @@ public sealed class InstrumentDetails
     // --------- The header's facts ---------
     [JsonPropertyOrder(-2)] public InstrumentDefinition Definition;   // every type's
     [JsonPropertyOrder(-2)] public double TickSize { get; set; }       // the price grid at listing; a later change is a TickSize generic tick
-    [JsonPropertyOrder(-2)] public TickBand[] TickBands { get; set; } = [];   // a variable tick rule's bands, in grid ticks; empty for a fixed grid (only options have one)
     [JsonPropertyOrder(-1)] public FutureDefinition? Future;          // a future's own; null for every other type
     [JsonPropertyOrder(-1)] public OptionDefinition? Option;
     [JsonPropertyOrder(-1)] public StockDefinition? Stock;
@@ -265,48 +264,49 @@ public sealed class InstrumentDetails
     private TDefinition GetSection<TDefinition>(TDefinition? section) where TDefinition : struct =>
         section ?? throw new InvalidDataException($"InstrumentDetails.GetSection: {FilePath} is a {Definition.InstrumentType} with no {typeof(TDefinition).Name}; rebuild it from the raw download");
 
-    /// The header row this record publishes: its definitions copied whole, the grid at listing, the rest of the run-time
-    /// fields unstamped, and a spread's legs and an option's underlying resolved to rows by name. Throws on a missing section.
-    public InstrumentHeader256 NewInstrumentHeader256(int instrumentHeaderId, byte coreGroupId, Func<string, int> getInstrumentHeaderId)
+    /// The row this record publishes: its definitions copied whole, the grid at listing, the rest of the state unstamped, and a
+    /// spread's legs and an option's underlying resolved to rows by name. Throws on a missing section.
+    public InstrumentHeader NewInstrumentHeader(int instrumentHeaderId, byte coreGroupId, Func<string, int> getInstrumentHeaderId)
     {
         // Step 1: what every type has
-        InstrumentHeader256 header256 = default;
-        header256.AsInstrumentHeader() = new InstrumentHeader()
+        InstrumentHeader instrumentHeader = new()
         {
             Definition = Definition,
-            InstrumentHeaderId = instrumentHeaderId,
-            InstrumentId = -1,
-            CoreGroupId = coreGroupId,
+            State = new InstrumentState()
+            {
+                InstrumentHeaderId = instrumentHeaderId,
+                InstrumentId = -1,
+                CoreGroupId = coreGroupId,
+            },
         };
-        header256.AsInstrumentHeader().SetTickSize(TickSize);
-        header256.TickBands = Data.TickBands.FromBands(TickBands);
+        instrumentHeader.State.SetTickSize(TickSize);
 
         // Step 2: the type's own section
         switch (Definition.InstrumentType)
         {
             case InstrumentType.Future:
-                header256.AsFuture().Future = GetSection(Future);
+                instrumentHeader.AsFuture().Future = GetSection(Future);
                 break;
             case InstrumentType.Option:
-                header256.AsOption().Option = GetSection(Option);
-                header256.AsOption().UnderlyingInstrumentHeaderId = UnderlyingSymbol == null ? -1 : getInstrumentHeaderId(UnderlyingSymbol);
+                instrumentHeader.AsOption().Option = GetSection(Option);
+                instrumentHeader.AsOption().UnderlyingInstrumentHeaderId = UnderlyingSymbol == null ? -1 : getInstrumentHeaderId(UnderlyingSymbol);
                 break;
             case InstrumentType.Stock:
-                header256.AsStock().Stock = GetSection(Stock);
+                instrumentHeader.AsStock().Stock = GetSection(Stock);
                 break;
             case InstrumentType.Perpetual:
-                header256.AsPerpetual().Perpetual = GetSection(Perpetual);
+                instrumentHeader.AsPerpetual().Perpetual = GetSection(Perpetual);
                 break;
             case InstrumentType.Spread:
-                SetLegs(ref header256.AsLegged(), getInstrumentHeaderId);
+                SetLegs(ref instrumentHeader.AsLegged(), getInstrumentHeaderId);
                 break;
             case InstrumentType.Forex:
             case InstrumentType.Index:
                 break;
             default:
-                throw new NotSupportedException($"InstrumentDetails.NewInstrumentHeader256: type {Definition.InstrumentType} in {FilePath}, has no header");
+                throw new NotSupportedException($"InstrumentDetails.NewInstrumentHeader: type {Definition.InstrumentType} in {FilePath}, has no header");
         }
-        return header256;
+        return instrumentHeader;
     }
 
     // A spread's legs, in the name's order; it pays in what its first leg pays in, so its own file need not say
@@ -318,7 +318,7 @@ public sealed class InstrumentDetails
             throw new NotSupportedException($"InstrumentDetails.SetLegs: {Symbol} has {legDetailsList.Count} legs, must be 6 or fewer; LeggedHeader holds six");
 
         // Step 2: the currency
-        leggedHeader.InstrumentHeader.Definition.Currency = legDetailsList[0].Details.Definition.Currency;
+        leggedHeader.Definition.Currency = legDetailsList[0].Details.Definition.Currency;
 
         // Step 3: each leg's row
         leggedHeader.LegCount = legDetailsList.Count;

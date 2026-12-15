@@ -92,54 +92,60 @@ public enum TickRuleType : byte
     Rule18 = 18,   // NQ options (35,778)
 }
 
-/// The facts every instrument has, owned by the catalog: the catalog record holds this struct and the header holds the same
-/// struct, so each is defined once, and nothing that changes after listing, nothing the server stamps and nothing derived is in
-/// it (see Spec.md "Instrument definitions"). 52 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// The facts every instrument has, owned by the catalog: the catalog record holds this struct and the row holds the same struct
+/// as its first 64 bytes, so each is defined once, and nothing that changes after listing, nothing the server stamps and nothing
+/// derived is in it (see Spec.md "Instrument definitions"). Its first byte is the row's type. 64 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct InstrumentDefinition()
 {
-    public InstrumentType InstrumentType;   // @0
-    public Currency Currency;               // @1: what the contract is valued and paid in: a pair's quote, an inverse perpetual's base; USD when unstamped
-    public TickRuleType TickRuleType;       // @2: CME's variable tick rule; None for a fixed grid
-    private byte _reserved0;                // @3
-    public String8 Exchange;                // @4: the MIC (XCME, XNYM), or a fixed code where there is none (EQUS, BINANCE)
-    public String8 Root;                    // @12: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
-    public String4 ProductGroupRoot;        // @20: the group CME counts message efficiency under (MDP3 SecurityGroup)
-    public int ExchangeInstrumentId;        // @24: the venue's own id; reused across years, never a catalog key. int like AllocateInstrument's (-1 none); Databento's is a uint32
-    public double PointValue;               // @28: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
-    public double Multiplier;               // @36: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
-    public double DisplayFactor;            // @44: CME's display factor (tag 9787), which the C++ CME server reads
+    [JsonIgnore] public Header<InstrumentType> Header = new Header<InstrumentType>(InstrumentType.Instrument);   // @0: the type; the file's "InstrumentType"
+    public Currency Currency;               // @4: what the contract is valued and paid in: a pair's quote, an inverse perpetual's base; USD when unstamped
+    public TickRuleType TickRuleType;       // @5: CME's variable tick rule, whose bands the server's TickBands holds; None for a fixed grid
+    private byte _reserved0;                // @6
+    private byte _reserved1;                // @7
+    public String8 Exchange;                // @8: the MIC (XCME, XNYM), or a fixed code where there is none (EQUS, BINANCE)
+    public String8 Root;                    // @16: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
+    public String8 ProductGroupRoot;        // @24: the group CME counts message efficiency under (MDP3 SecurityGroup, tag 1151): ZC, SNVDA
+    public int ExchangeInstrumentId;        // @32: the venue's own id; reused across years, never a catalog key. int like AllocateInstrument's (-1 none); Databento's is a uint32
+    private byte _reserved2;                // @36
+    private byte _reserved3;
+    private byte _reserved4;
+    private byte _reserved5;                // @39
+    public double PointValue;               // @40: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
+    public double Multiplier;               // @48: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
+    public double DisplayFactor;            // @56: CME's display factor (tag 9787), which the C++ CME server reads; ends @63
+
+    [JsonPropertyOrder(-1)]   // Why: the catalog files name the type first, as they did when it was a field
+    public InstrumentType InstrumentType { readonly get => Header.Type; set => Header.Type = value; }
 
     // The names a type with no definition of its own takes: an index's, and a pair's from its Root ("BTC-USDT")
     public readonly IndexSymbology NewIndexSymbology() => new IndexSymbology(Exchange.ToString(), Root.ToString());
     public readonly ForexSymbology NewForexSymbology() => new ForexSymbology(Exchange.ToString(), AssetPair.FromString(Root.ToString()));
 }
 
-/// What every published header starts with: the catalog's definition, then the run time: what the server stamps (ids, CoreGroup,
-/// trading status, fees) and the price grid now. A value that changes over a contract's life holds its current value here: the
-/// tick size from a TickSize generic tick (the catalog has the listing value), a future's front month from last-trade dates in a
-/// backtest; live, the C++ server sets both from CME (see Spec.md "Instrument definitions").
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]
+/// What the server allocates or the feed moves on every row, @128: its ids, CoreGroup, trading status and price band, the price
+/// grid now and the fees. A value that changes over a contract's life holds its current value here: the tick size from a TickSize
+/// generic tick (the catalog has the listing value); live, the C++ server sets it from CME. Each type's own run-time fields follow
+/// it @200 (see Spec.md "Instrument rows"). 72 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 72)]
 [RegisterJson]
-public struct InstrumentHeader()
+public struct InstrumentState()
 {
-    public Header<InstrumentType> Header = new Header<InstrumentType>(InstrumentType.Instrument);   // @0
-    public InstrumentDefinition Definition;      // @4: the catalog's, copied whole when the header is built
-    public int InstrumentHeaderId;               // @56: its row; the server's
-    public int InstrumentId;                     // @60: -1 until a client allocates it
-    public byte CoreGroupId;                     // @64
-    public TradingStatus TradingStatus;          // @65
-    public sbyte ProductGroupId;                 // @66: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-    public bool IsImpliedMatching;               // @67: the exchange makes implied prices in this book now; false until the feed says. Server only
-    public int UpperTicksBound = int.MaxValue;   // @68: the exchange's daily price band now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
-    public int LowerTicksBound = int.MinValue;   // @72: nothing trades below it; MinValue none. Server only
-    public Timestamp TradingStatusTimestamp;     // @76: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
-    public double TickSize;                      // @84: the price grid now: the catalog's listing value, moved by its schedule (see Spec.md "Prices and ticks")
-    public double InverseTickSize;               // @92: 1 / TickSize, written with it by SetTickSize only
-    public Fee ExchangeMakerFee;                 // @100: the exchange's fee when our order was the passive one. The server's Fees file
-    public Fee ExchangeTakerFee;                 // @109: the exchange's fee when our order took liquidity
-    public Fee ClearingFee;                      // @118: the clearing fee; ends @127
+    public int InstrumentHeaderId;               // @0 (row @128): its row; the server's
+    public int InstrumentId;                     // @4: -1 until a client allocates it
+    public byte CoreGroupId;                     // @8
+    public TradingStatus TradingStatus;          // @9
+    public sbyte ProductGroupId;                 // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
+    public bool IsImpliedMatching;               // @11: the exchange makes implied prices in this book now; false until the feed says. Server only
+    public int UpperTicksBound = int.MaxValue;   // @12: the exchange's daily price band now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
+    public int LowerTicksBound = int.MinValue;   // @16: nothing trades below it; MinValue none. Server only
+    public Timestamp TradingStatusTimestamp;     // @20: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
+    public double TickSize;                      // @28: the price grid now: the catalog's listing value, moved by a TickSize generic tick (see Spec.md "No schedule")
+    public double InverseTickSize;               // @36: 1 / TickSize, written with it by SetTickSize only
+    public Fee ExchangeMakerFee;                 // @44: the exchange's fee when our order was the passive one. The server's Fees file
+    public Fee ExchangeTakerFee;                 // @53: the exchange's fee when our order took liquidity
+    public Fee ClearingFee;                      // @62: the clearing fee; ends @70, @71 reserved
 
     /// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
     public void SetTickSize(double tickSize)
@@ -151,13 +157,10 @@ public struct InstrumentHeader()
     /// The grid tick nearest this price.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly int RoundToTicks(double price) => (price * InverseTickSize).RoundToInt();
-
-    [JsonIgnore]   // derived: PointValue and TickSize are the facts
-    public readonly double TickValue => Definition.PointValue * TickSize;   // what one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50)
 }
 
-/// A future's own facts, owned by the catalog. 32 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// A future's own facts, owned by the catalog. 64 bytes: every type's own definition takes the row's @64-@127.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct FutureDefinition()
 {
@@ -165,13 +168,7 @@ public struct FutureDefinition()
     public Timestamp FirstPositionTimestamp;     // @8: the open of its first position (intention) day; MinValue when there is none (cash-settled)
     public ContractPeriod Contract;              // @16: its own period (CME tag 200): a month, or the day of a daily or weekly; the name's contract part; 8 bytes
     public SettlementType SettlementType;        // @24
-    public AssetClass AssetClass;                // @25: what it trades in (CME tag 462)
-    private byte _reserved1;                     // @26
-    private byte _reserved2;
-    private byte _reserved3;
-    private byte _reserved4;
-    private byte _reserved5;
-    private byte _reserved6;                     // @31
+    public AssetClass AssetClass;                // @25: what it trades in (CME tag 462); @26-@63 reserved
 
     // The last moment a market maker who never takes delivery may hold it: the first position day's open for a physical contract
     // (a long can be assigned delivery from then), else its last trade (see Spec.md "Flat by")
@@ -180,8 +177,8 @@ public struct FutureDefinition()
     public readonly FutureSymbology NewSymbology(in InstrumentDefinition definition) => new FutureSymbology(definition.Exchange.ToString(), definition.Root.ToString(), Contract);
 }
 
-/// An option's own facts, owned by the catalog. 32 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// An option's own facts, owned by the catalog. 64 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct OptionDefinition()
 {
@@ -191,47 +188,32 @@ public struct OptionDefinition()
     public OptionType OptionType;                // @24
     public ExerciseType ExerciseType;            // @25
     public SettlementType SettlementType;        // @26
-    public AssetClass AssetClass;                // @27: CME tag 462, or its underlying's where CME gives none
-    private byte _reserved1;                     // @28
-    private byte _reserved2;
-    private byte _reserved3;
-    private byte _reserved4;                     // @31
+    public AssetClass AssetClass;                // @27: CME tag 462, or its underlying's where CME gives none; @28-@63 reserved
 
     public readonly OptionSymbology NewSymbology(in InstrumentDefinition definition) =>
         new OptionSymbology(definition.Exchange.ToString(), definition.Root.ToString(), Contract, OptionType, StrikePrice);
 }
 
-/// A stock's own facts, owned by the catalog. 40 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// A stock's own facts, owned by the catalog. 64 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct StockDefinition()
 {
     public String16 Isin;                        // @0: survives a ticker change; empty when the source has none
     public String8 PrimaryExchange;              // @16: the MIC of its primary exchange (XNAS, XNYS)
     public Timestamp ListingDate;                // @24: set only on a ticker reused by a later company, and then part of its name; MinValue otherwise
-    public int RoundLotSize;                     // @32
-    private byte _reserved0;                     // @36
-    private byte _reserved1;
-    private byte _reserved2;
-    private byte _reserved3;                     // @39
+    public int RoundLotSize;                     // @32; @36-@63 reserved
 
     public readonly StockSymbology NewSymbology(in InstrumentDefinition definition) => new StockSymbology(definition.Exchange.ToString(), definition.Root.ToString(), ListingDate);
 }
 
-/// A perpetual swap's own facts, owned by the catalog: its pair is its Root, what it pays in its Currency. 16 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// A perpetual swap's own facts, owned by the catalog: its pair is its Root, what it pays in its Currency. 64 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct PerpetualDefinition()
 {
     public Duration FundingInterval;             // @0: how often funding is paid (8 hours)
-    public bool IsInverse;                       // @8: profit paid in the base asset, which is then Definition.Currency; not supported yet
-    private byte _reserved0;                     // @9
-    private byte _reserved1;
-    private byte _reserved2;
-    private byte _reserved3;
-    private byte _reserved4;
-    private byte _reserved5;
-    private byte _reserved6;                     // @15
+    public bool IsInverse;                       // @8: profit paid in the base asset, which is then Definition.Currency; not supported yet; @9-@63 reserved
 
     public readonly PerpetualSymbology NewSymbology(in InstrumentDefinition definition) =>
         new PerpetualSymbology(definition.Exchange.ToString(), AssetPair.FromString(definition.Root.ToString()));
@@ -247,15 +229,24 @@ public struct TickBand
     public int StepTicks;    // @4: the tradable step in grid ticks; 0 marks an unused slot
 }
 
-/// The current bands of an instrument's variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can
-/// mirror around zero (CME rules 17 and 18 have four levels a side from 2026-06-28). Only options have a rule, and options are not
-/// replayed, so the catalog's TickBands are copied in when the header is built (see Spec.md "Tick bands"). Empty for a fixed grid. The last 64
-/// bytes of every type's 256-byte row, after the longest type header (LeggedHeader, 184). Read on the hot path.
+/// One variable tick rule's bands as its file states them: <server>/TickRules/<rule>.tickrule, static JSON the server loads at
+/// startup (see Spec.md "Tick bands"). Cold path.
+[RegisterJson]
+public sealed class TickRule
+{
+    public const int s_capacity = byte.MaxValue + 1;   // the server's TickBands rows: one per TickRuleType value
+
+    public TickRuleType TickRuleType { get; set; }
+    public TickBand[] TickBands { get; set; } = [];   // lowest first, in grid ticks of the rule's finest step
+}
+
+/// The bands of a variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can mirror around zero (CME
+/// rules 17 and 18 have four levels a side from 2026-06-28). One per rule, shared by every instrument on it: the server's
+/// TickBands, indexed by TickRuleType (see Spec.md "Tick bands"). Empty for a fixed grid. Read on the hot path.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 public struct TickBands
 {
     public const int s_capacity = 8;
-    public const int s_offset = 192;   // where every row holds them
 
     private TickBand _band0;
     private TickBand _band1;
@@ -286,17 +277,17 @@ public struct TickBands
         return _stepTicks;
     }
 
-    /// The bands as the catalog states them, checked: at most eight, ascending, every step at least one grid tick. Throws otherwise.
+    /// The bands as a rule's file states them, checked: at most eight, ascending, every step at least one grid tick. Throws otherwise.
     public static TickBands FromBands(TickBand[] tickBands)
     {
-        // Step 1: the catalog's bands must fit and make sense
+        // Step 1: the file's bands must fit and make sense
         if (tickBands.Length > s_capacity)
             throw new InvalidDataException($"TickBands.FromBands: {tickBands.Length} bands, must be {s_capacity} or fewer; widen TickBands");
         for (int bandIndex = 0; bandIndex < tickBands.Length; bandIndex++)
         {
             bool isAscending = bandIndex == 0 || tickBands[bandIndex].FromTicks > tickBands[bandIndex - 1].FromTicks;
             if (!isAscending || tickBands[bandIndex].StepTicks < 1)
-                throw new InvalidDataException($"TickBands.FromBands: band {bandIndex} from {tickBands[bandIndex].FromTicks} step {tickBands[bandIndex].StepTicks}, must start above the band before it with a step of 1 or more ticks; correct the catalog's TickBands entry");
+                throw new InvalidDataException($"TickBands.FromBands: band {bandIndex} from {tickBands[bandIndex].FromTicks} step {tickBands[bandIndex].StepTicks}, must start above the band before it with a step of 1 or more ticks; correct the rule's .tickrule file");
         }
 
         // Step 2: copy them in, the rest of the slots left empty
@@ -306,18 +297,25 @@ public struct TickBands
     }
 }
 
+/// One instrument's row in <server>/InstrumentHeaders, 256 bytes: its first half is what the catalog fixes (the definition @0,
+/// its type's own @64), its second what the server allocates or the feed moves (InstrumentState @128, its type's own @200), so a
+/// reader knows from where a field sits whether it can change (see Spec.md "Instrument rows"). Its type's fields are read through
+/// the As* views.
 // Why every member is readonly: rows are read through ref readonly, where a non-readonly call copies the row and its As* ref points into the dead copy
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
-public struct InstrumentHeader256
+[StructLayout(LayoutKind.Explicit, Pack = 1, Size = 256)]
+[RegisterJson]
+public struct InstrumentHeader
 {
-    private unsafe fixed byte _raw[256];
+    [FieldOffset(0)] public InstrumentDefinition Definition;   // @0: the catalog's, copied whole when the row is built; @64-@127 the type's own
+    [FieldOffset(128)] public InstrumentState State;           // @128: @200-@255 the type's own
 
     /// The name its type's header writes; an Instrument has none.
+    [JsonIgnore]
     public readonly Symbology Symbology
     {
         get
         {
-            InstrumentType instrumentType = AsInstrumentHeader().Definition.InstrumentType;
+            InstrumentType instrumentType = Definition.InstrumentType;
             return instrumentType switch
             {
                 InstrumentType.Future => AsFuture().Symbology,
@@ -325,15 +323,15 @@ public struct InstrumentHeader256
                 InstrumentType.Spread => AsLegged().Symbology,
                 InstrumentType.Stock => AsStock().Symbology,
                 InstrumentType.Perpetual => AsPerpetual().Symbology,
-                InstrumentType.Forex => AsInstrumentHeader().Definition.NewForexSymbology(),
-                InstrumentType.Index => AsInstrumentHeader().Definition.NewIndexSymbology(),
-                _ => throw new NotSupportedException($"InstrumentHeader256.Symbology: type {instrumentType} has no name"),
+                InstrumentType.Forex => Definition.NewForexSymbology(),
+                InstrumentType.Index => Definition.NewIndexSymbology(),
+                _ => throw new NotSupportedException($"InstrumentHeader.Symbology: type {instrumentType} has no name"),
             };
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly ref InstrumentHeader AsInstrumentHeader() => ref Unsafe.As<InstrumentHeader256, InstrumentHeader>(ref Unsafe.AsRef(in this));
+    [JsonIgnore]   // derived: PointValue and TickSize are the facts
+    public readonly double TickValue => Definition.PointValue * State.TickSize;   // what one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50)
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly ref FutureHeader AsFuture() => ref As<FutureHeader>(InstrumentType.Future);
@@ -354,79 +352,76 @@ public struct InstrumentHeader256
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private readonly ref THeader As<THeader>(InstrumentType instrumentType) where THeader : unmanaged
     {
-        if (AsInstrumentHeader().Definition.InstrumentType != instrumentType)
+        if (Definition.InstrumentType != instrumentType)
             ThrowIsNotType(instrumentType);
-        return ref Unsafe.As<InstrumentHeader256, THeader>(ref Unsafe.AsRef(in this));
+        return ref Unsafe.As<InstrumentHeader, THeader>(ref Unsafe.AsRef(in this));
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private readonly void ThrowIsNotType(InstrumentType instrumentType) =>
-        throw new NotSupportedException($"InstrumentHeader256.As: the row is a {AsInstrumentHeader().Definition.InstrumentType}, must be a {instrumentType}");
+        throw new NotSupportedException($"InstrumentHeader.As: the row is a {Definition.InstrumentType}, must be a {instrumentType}");
 
     // CME charges message efficiency's full weight only for a lead-month outright, a tenth for a back month and for every
     // spread (see Spec.md). Why not AsFuture: it throws for a spread, which is the common answer here, not an error.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool IsFrontMonthOutright() =>
-        AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Future
-        && Unsafe.As<InstrumentHeader256, FutureHeader>(ref Unsafe.AsRef(in this)).IsFrontMonth;
-
-    // The row's variable tick bands, the same 64 bytes for every type (see TickBands)
-    public readonly ref TickBands TickBands
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => ref Unsafe.As<byte, TickBands>(ref Unsafe.Add(ref Unsafe.As<InstrumentHeader256, byte>(ref Unsafe.AsRef(in this)), TickBands.s_offset));
-    }
+        Definition.InstrumentType == InstrumentType.Future
+        && Unsafe.As<InstrumentHeader, FutureHeader>(ref Unsafe.AsRef(in this)).IsFrontMonth;
 }
 
-/// A future's row: 161 bytes.
+/// A future's row: 201 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct FutureHeader
 {
-    public InstrumentHeader InstrumentHeader;    // @0
-    public FutureDefinition Future;              // @128: the catalog's
-    public bool IsFrontMonth;                    // @160: live from CME's lead-month list; in a backtest from last-trade dates (ServerSimulator.SetFrontMonths)
+    public InstrumentDefinition Definition;      // @0
+    public FutureDefinition Future;              // @64: the catalog's
+    public InstrumentState State;                // @128
+    public bool IsFrontMonth;                    // @200: live from CME's lead-month list; in a backtest from last-trade dates (ServerSimulator.SetFrontMonths)
 
-    public readonly FutureSymbology Symbology => Future.NewSymbology(in InstrumentHeader.Definition);
+    public readonly FutureSymbology Symbology => Future.NewSymbology(in Definition);
 }
 
-/// An option's row: 164 bytes.
+/// An option's row: 204 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct OptionHeader
 {
-    public InstrumentHeader InstrumentHeader;    // @0
-    public OptionDefinition Option;              // @128: the catalog's
-    public int UnderlyingInstrumentHeaderId;     // @160: the underlying's row (a future, a stock or an index), resolved by name when the header is built; -1 none
+    public InstrumentDefinition Definition;      // @0
+    public OptionDefinition Option;              // @64: the catalog's
+    public InstrumentState State;                // @128
+    public int UnderlyingInstrumentHeaderId;     // @200: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
 
-    public readonly OptionSymbology Symbology => Option.NewSymbology(in InstrumentHeader.Definition);
+    public readonly OptionSymbology Symbology => Option.NewSymbology(in Definition);
 }
 
-/// A stock's row: 169 bytes.
+/// A stock's row: 201 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct StockHeader
 {
-    public InstrumentHeader InstrumentHeader;    // @0
-    public StockDefinition Stock;                // @128: the catalog's
-    public ShortSaleStatus ShortSaleStatus;      // @168: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
+    public InstrumentDefinition Definition;      // @0
+    public StockDefinition Stock;                // @64: the catalog's
+    public InstrumentState State;                // @128
+    public ShortSaleStatus ShortSaleStatus;      // @200: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
 
-    public readonly StockSymbology Symbology => Stock.NewSymbology(in InstrumentHeader.Definition);
+    public readonly StockSymbology Symbology => Stock.NewSymbology(in Definition);
 }
 
-/// A perpetual swap's row: 176 bytes.
+/// A perpetual swap's row: 232 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct PerpetualHeader
 {
-    public InstrumentHeader InstrumentHeader;    // @0
-    public PerpetualDefinition Perpetual;        // @128: the catalog's
-    public double FundingRate;                   // @144: the current period's rate, from the feed
-    public Timestamp NextFundingTimestamp;       // @152: from the feed
-    public double MarkPrice;                     // @160: from the feed
-    public double IndexPrice;                    // @168: from the feed
+    public InstrumentDefinition Definition;      // @0
+    public PerpetualDefinition Perpetual;        // @64: the catalog's
+    public InstrumentState State;                // @128
+    public double FundingRate;                   // @200: the current period's rate, from the feed
+    public Timestamp NextFundingTimestamp;       // @208: from the feed
+    public double MarkPrice;                     // @216: from the feed
+    public double IndexPrice;                    // @224: from the feed
 
-    public readonly PerpetualSymbology Symbology => Perpetual.NewSymbology(in InstrumentHeader.Definition);
+    public readonly PerpetualSymbology Symbology => Perpetual.NewSymbology(in Definition);
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -441,24 +436,33 @@ public struct LegHeader
 // view fits in one cache line; ids not Instrument refs — the risk loops only need the id.
 public readonly record struct InstrumentLeg(int InstrumentId, int Weight);
 
-/// A spread's row: 184 bytes. Legs may be on other roots, in ratios, and up to six; the catalog names them, the builder resolves
-/// them to rows.
+/// A spread's row: 200 bytes of the 256. Legs may be on other roots, in ratios, and up to six; the catalog names them, the
+/// builder resolves them to rows, and they are the spread's own definition @64.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct LeggedHeader
 {
-    public InstrumentHeader InstrumentHeader;    // @0
-    public int LegCount;                         // @128
-    private byte _reserved0;                     // @132
+    public InstrumentDefinition Definition;      // @0
+    public int LegCount;                         // @64
+    private byte _reserved0;                     // @68
     private byte _reserved1;
     private byte _reserved2;
-    private byte _reserved3;                     // @135
-    public LegHeader Leg0;                       // @136
+    private byte _reserved3;                     // @71
+    public LegHeader Leg0;                       // @72
     public LegHeader Leg1;
     public LegHeader Leg2;
     public LegHeader Leg3;
     public LegHeader Leg4;
-    public LegHeader Leg5;                       // @176 → 184
+    public LegHeader Leg5;                       // @112
+    private byte _reserved4;                     // @120
+    private byte _reserved5;
+    private byte _reserved6;
+    private byte _reserved7;
+    private byte _reserved8;
+    private byte _reserved9;
+    private byte _reserved10;
+    private byte _reserved11;                    // @127
+    public InstrumentState State;                // @128
 
     // Live legs, in the name's order. Clamped: LegCount comes from shared memory, and CreateSpan does no validation.
     [UnscopedRef]
@@ -466,7 +470,7 @@ public struct LeggedHeader
     public Span<LegHeader> Legs => MemoryMarshal.CreateSpan(ref Leg0, Math.Clamp(LegCount, 0, 6));
 
     // Legs reference sibling headers by id; the context hooks this.
-    public static Func<int, InstrumentHeader256>? GetLegHeader;
+    public static Func<int, InstrumentHeader>? GetLegHeader;
 
     public SpreadSymbology Symbology
     {
@@ -479,7 +483,7 @@ public struct LeggedHeader
                 symbologies.Add(GetLegHeader!(legHeader.InstrumentHeaderId).Symbology);
                 weights.Add(legHeader.Weight);
             }
-            return new SpreadSymbology(InstrumentHeader.Definition.Exchange.ToString(), InstrumentHeader.Definition.Root.ToString(), symbologies, weights);
+            return new SpreadSymbology(Definition.Exchange.ToString(), Definition.Root.ToString(), symbologies, weights);
         }
     }
 }
@@ -492,12 +496,12 @@ public delegate void TradingStatusUpdateEvent(in TradingStatusUpdate tradingStat
 
 public abstract class Instrument
 {
-    public int ProductGroupId => Header.ProductGroupId;
-    // What CME's message-efficiency weight turns on: false for a spread and for a back month (see InstrumentHeader256).
+    public int ProductGroupId => Header.State.ProductGroupId;
+    // What CME's message-efficiency weight turns on: false for a spread and for a back month (see InstrumentHeader).
     public bool IsFrontMonthOutright => _headerEntry.GetReadonlyRef().IsFrontMonthOutright();
 
-    protected SharedArrayEntry<InstrumentHeader256> _headerEntry;
-    public ref readonly InstrumentHeader Header => ref _headerEntry.GetReadonlyRef().AsInstrumentHeader();
+    protected SharedArrayEntry<InstrumentHeader> _headerEntry;
+    public ref readonly InstrumentHeader Header => ref _headerEntry.GetReadonlyRef();
 
     // This instrument's currency's row in the server's ExchangeRates, handed over at construction: Data cannot reach the context.
     protected SharedArrayEntry<double> _exchangeRateEntry;
@@ -582,7 +586,7 @@ public abstract class Instrument
     // snapshot). False while the instrument is not open or either side is empty. Feed thread only.
     public bool TryGetQuote(out Quote quote)
     {
-        if (_isQuoteValid && Header.TradingStatus == TradingStatus.Open)
+        if (_isQuoteValid && Header.State.TradingStatus == TradingStatus.Open)
         {
             quote = _quote;
             return true;
@@ -593,7 +597,7 @@ public abstract class Instrument
     // The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.
     public bool TryGetQuote(in MarketByPrice64 marketByPrice, out Quote quote)
     {
-        bool isQuotable = Header.TradingStatus == TradingStatus.Open && marketByPrice.BidsCount > 0 && marketByPrice.AsksCount > 0;
+        bool isQuotable = Header.State.TradingStatus == TradingStatus.Open && marketByPrice.BidsCount > 0 && marketByPrice.AsksCount > 0;
         quote = isQuotable ? new Quote(marketByPrice.BestBid, marketByPrice.BestAsk, TickSize) : default;
         return isQuotable;
     }
@@ -605,12 +609,12 @@ public abstract class Instrument
     public string Exchange => Symbology.Exchange;
     public string Root => Symbology.Root;
 
-    public int InstrumentId => Header.InstrumentId;
+    public int InstrumentId => Header.State.InstrumentId;
 
     public ref readonly InstrumentDefinition Definition => ref Header.Definition;
     public InstrumentType InstrumentType => Header.Definition.InstrumentType;
-    public double InverseTickSize => Header.InverseTickSize;
-    public double TickSize => Header.TickSize;
+    public double InverseTickSize => Header.State.InverseTickSize;
+    public double TickSize => Header.State.TickSize;
     public int TickDecimals { get; }
     public string PriceFormat { get; }   // "N<TickDecimals>": a price to the tick's decimals, with thousands separators
     public double Multiplier { get; }   // one contract in its unit: 5,000 bushels for ZC, 50 for ES, 0.00001 BTC
@@ -623,7 +627,7 @@ public abstract class Instrument
     // > 1: every instrument is its own single leg (base ctor); legged means legs BEYOND itself.
     public bool IsLegged => _legs.Length > 1;
 
-    protected Instrument(SharedArrayEntry<InstrumentHeader256> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
+    protected Instrument(SharedArrayEntry<InstrumentHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
     {
         _headerEntry = headerEntry;
         _exchangeRateEntry = exchangeRateEntry;
@@ -644,11 +648,7 @@ public abstract class Instrument
     // The exchange fee for a fill of this type: the maker's for a passive fill, the taker's for every other (an auction fill pays
     // the taker's). Negative is a rebate.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ref readonly Fee GetExchangeFee(FillType fillType) => ref fillType == FillType.Maker ? ref Header.ExchangeMakerFee : ref Header.ExchangeTakerFee;
-
-    // The tradable step at this price, in grid ticks: 1 on a fixed grid, the variable tick rule's band otherwise (see TickBands)
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int GetStepTicks(int priceTicks) => _headerEntry.GetReadonlyRef().TickBands.GetStepTicks(priceTicks);
+    public ref readonly Fee GetExchangeFee(FillType fillType) => ref fillType == FillType.Maker ? ref Header.State.ExchangeMakerFee : ref Header.State.ExchangeTakerFee;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double GetProfit(double buyPrice, double sellPrice, int quantity) => quantity == 0 ? 0 : GetValue(sellPrice - buyPrice) * quantity;
@@ -699,7 +699,7 @@ public sealed class Future : Instrument
     public Timestamp FlatByTimestamp => FutureHeader.Future.FlatByTimestamp;
 
     public Future(SharedArrayEntry<FutureHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
-        : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
+        : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
     }
 }
@@ -737,7 +737,7 @@ public sealed class Option : Instrument
     public Timestamp LastTradeTimestamp => OptionHeader.Option.LastTradeTimestamp;
 
     public Option(SharedArrayEntry<OptionHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
-        : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
+        : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
     }
 }
@@ -749,7 +749,7 @@ public sealed class Stock : Instrument
     public ref readonly StockHeader StockHeader => ref _headerEntry.GetReadonlyRef().AsStock();
 
     public Stock(SharedArrayEntry<StockHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
-        : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
+        : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
     }
 }
@@ -758,7 +758,7 @@ public sealed class Stock : Instrument
 /// An index: prices only, never traded, so it has no point value. Cold to build.
 public sealed class Index : Instrument
 {
-    public Index(SharedArrayEntry<InstrumentHeader256> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
+    public Index(SharedArrayEntry<InstrumentHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
         : base(headerEntry, exchangeRateEntry)
     {
     }
@@ -768,7 +768,7 @@ public sealed class Index : Instrument
 /// A currency pair, fiat or crypto spot: its pair is its Root ("BTC-USDT"), its quote its Currency. Cold to build.
 public sealed class Forex : Instrument
 {
-    public Forex(SharedArrayEntry<InstrumentHeader256> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
+    public Forex(SharedArrayEntry<InstrumentHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
         : base(headerEntry, exchangeRateEntry)
     {
     }
@@ -781,7 +781,7 @@ public sealed class Perpetual : Instrument
     public ref readonly PerpetualHeader PerpetualHeader => ref _headerEntry.GetReadonlyRef().AsPerpetual();
 
     public Perpetual(SharedArrayEntry<PerpetualHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
-        : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
+        : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
     }
 }
@@ -797,7 +797,7 @@ public sealed class Spread : Instrument
     public Instrument Short => LegInstruments[Array.FindIndex(_legs, leg => leg.Weight < 0)];   // its sold leg
 
     public Spread(SharedArrayEntry<LeggedHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry, Instrument[] legInstruments)
-        : base(headerEntry.Cast<InstrumentHeader256>(), exchangeRateEntry)
+        : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
         LegInstruments = legInstruments;
 

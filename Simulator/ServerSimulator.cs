@@ -26,6 +26,10 @@ public class InstrumentSimulator
     protected OrderManager Sells { get; }
 
     public InstrumentDetails InstrumentDetails { get; }
+    private readonly Instrument _instrument;   // the server's instrument: its header's TickSize is the grid in force, moved by a TickSize generic tick
+
+    // The price grid in force now, from the instrument header, not the catalog's listing value (see Spec.md "No schedule")
+    public double TickSize => _instrument.TickSize;
 
     // The one status every fill and every target is judged by. The exchange's recorded status once the contract's .GenericTick
     // history has spoken; for a contract with none (a data source without status), the exchange's SessionManager in ServerSimulator,
@@ -57,7 +61,7 @@ public class InstrumentSimulator
     {
         if (_marketByPrice64.BidsCount < 0 || _marketByPrice64.AsksCount < 0)
             throw new InvalidOperationException("Invalid market state: negative bid or ask count.");
-        Quote quote = new(_marketByPrice64.BestBid, _marketByPrice64.BestAsk, InstrumentDetails.TickSize);
+        Quote quote = new(_marketByPrice64.BestBid, _marketByPrice64.BestAsk, TickSize);
         return quote;
     }
 
@@ -76,6 +80,7 @@ public class InstrumentSimulator
         ExchangeSimulator = exchangeSimulator;
         InstrumentDetails = instrumentDetails;
         InstrumentId = instrumentId;
+        _instrument = exchangeSimulator.ServerSimulator.ServerContext.GetInstrument(instrumentId);
         _orderStates = new OrderState[ExchangeSimulator.ServerSimulator.ServerHeader.OrdersCapacity];
         _minClientOrderId = new ulong[ExchangeSimulator.ServerSimulator.ServerHeader.ClientIds.Length];
         Buys = new OrderManager(this, Side.Buy);
@@ -714,7 +719,7 @@ public class InstrumentSimulator
             return;
 
         // Step 2: the prices the taker sells down to and buys up to; at a recorded price the recorded trades already say what came
-        double fairValueTicks = PickOffFairValuePrice / InstrumentDetails.TickSize;
+        double fairValueTicks = PickOffFairValuePrice / TickSize;
         int sellTicks = (int)Math.Ceiling(fairValueTicks + PickOffEdgeTicks);
         int buyTicks = (int)Math.Floor(fairValueTicks - PickOffEdgeTicks);
         if (_marketByPrice64.BidsCount > 0)
@@ -741,7 +746,7 @@ public class InstrumentSimulator
         bool isTwoSided = _marketByPrice64.BidsCount > 0 && _marketByPrice64.AsksCount > 0;
         if (!isTwoSided || (_exchangeQuote.Bid == _marketByPrice64.BestBid && _exchangeQuote.Ask == _marketByPrice64.BestAsk))
             return;
-        _exchangeQuote = new Quote(_marketByPrice64.BestBid, _marketByPrice64.BestAsk, InstrumentDetails.TickSize);
+        _exchangeQuote = new Quote(_marketByPrice64.BestBid, _marketByPrice64.BestAsk, TickSize);
         ExchangeQuote?.Invoke(in _exchangeQuote);
     }
 
@@ -1754,8 +1759,8 @@ public class ServerSimulator
             _instrumentDetailsByInstrumentHeaderId.TryAdd(instrumentHeaderId, instrumentDetails);
             _instrumentHeaderIdBySymbol.TryAdd(instrumentDetails.Symbology.Symbol, instrumentHeaderId);
 
-            InstrumentHeader256 header256 = instrumentDetails.NewInstrumentHeader256(instrumentHeaderId, ServerCoreGroupId, symbol => _instrumentHeaderIdBySymbol[symbol]);
-            _server.OnInstrumentHeader(in header256);
+            InstrumentHeader instrumentHeader = instrumentDetails.NewInstrumentHeader(instrumentHeaderId, ServerCoreGroupId, symbol => _instrumentHeaderIdBySymbol[symbol]);
+            _server.OnInstrumentHeader(in instrumentHeader);
         }
     }
 
@@ -1812,10 +1817,10 @@ public class ServerSimulator
     // Publishes one future's front month, as every header change is written: read the row, change the copy, write it back.
     private void SetFrontMonth(int instrumentHeaderId, bool isFrontMonth)
     {
-        ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
-        InstrumentHeader256 changedHeader256 = header256Entry.Read();
-        changedHeader256.AsFuture().IsFrontMonth = isFrontMonth;
-        header256Entry.Write(changedHeader256);
+        ref SharedArrayEntry<InstrumentHeader> instrumentHeaderEntry = ref ServerContext.GetInstrumentHeader(instrumentHeaderId);
+        InstrumentHeader changedInstrumentHeader = instrumentHeaderEntry.Read();
+        changedInstrumentHeader.AsFuture().IsFrontMonth = isFrontMonth;
+        instrumentHeaderEntry.Write(changedInstrumentHeader);
     }
 
     public void Init()

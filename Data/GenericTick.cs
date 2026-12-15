@@ -9,8 +9,8 @@ namespace Data;
 // What a GenericTick holds, in TickHeader.GenericTickType (@2); its record is the struct named after it with "Update". 0 is
 // TradingStatus, so every status record written before GenericTick (TickType 20, byte 2 zero) reads as one. 1 to 26 are
 // Databento's StatType, so a converter casts, except that its upper (17) and lower (18) price limits are one PriceLimit; the
-// StatTypes not listed are not kept and their numbers are never reused. HFT's own types start at 200. A file and wire value:
-// never renumber (see Spec.md "Generic ticks").
+// StatTypes not listed are not kept and their numbers are never reused. HFT's own types start at 100 (moved from 200 on
+// 2026-12-13, before any file or live message held one). A file and wire value: never renumber (see Spec.md "Generic ticks").
 [RegisterJson]
 public enum GenericTickType : byte
 {
@@ -24,12 +24,12 @@ public enum GenericTickType : byte
     ClosePrice = 11,
     UncrossingPrice = 16,
     PriceLimit = 17,                         // Databento's 17 and 18: PriceLimitUpdate.Side says which; 18 is never written
-    // Not kept (2026-12-11): 4, 5, 7, 8 (computed from our own book and trades), 12, 13, 19, 21-23, 101, 102; (2026-12-12): 14, 15,
-    // 20, 24-26, which no CME or stock data we hold carries (see Spec.md "Generic ticks")
-    ImpliedMatchingStatus = 200,             // Databento's status trading_event 3 and 4
-    ShortSaleStatus = 201,                   // Databento's status is_short_sell_restricted: Y AboveBestBidOnly, N Allowed, ~ Unknown
-    TradingSessionChange = 202,              // Databento's status trading_event 2
-    TickSize = 203,                          // Databento's definition min_price_increment, on a change and restated each day
+    // Not kept (2026-12-11): 4, 5, 7, 8 (computed from our own book and trades), 12, 13, 19, 21-23, Databento's 10001 and 10002;
+    // (2026-12-12): 14, 15, 20, 24-26, which no CME or stock data we hold carries (see Spec.md "Generic ticks")
+    ImpliedMatchingStatus = 100,             // Databento's status trading_event 3 and 4
+    ShortSaleStatus = 101,                   // Databento's status is_short_sell_restricted: Y AboveBestBidOnly, N Allowed, ~ Unknown
+    TradingSessionChange = 102,              // Databento's status trading_event 2
+    TickSize = 103,                          // Databento's definition min_price_increment, on a change and restated each day
 }
 
 // An instrument's trading state: every state CME, the stock exchanges and options venues send, as they send it. What a state allows
@@ -208,7 +208,7 @@ public struct TradingStatusUpdate
 }
 
 /// Whether the exchange makes implied prices in this instrument's book now; the server copies it to
-/// InstrumentHeader.IsImpliedMatching. 64 bytes; a file and wire record.
+/// InstrumentState.IsImpliedMatching. 64 bytes; a file and wire record.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 public struct ImpliedMatchingStatusUpdate
@@ -237,7 +237,7 @@ public struct ShortSaleStatusUpdate
     public override readonly string ToString() => Json.Serialize(this);
 }
 
-/// The instrument's price grid from now on; the server moves InstrumentHeader.TickSize when it differs. Restated in each day's
+/// The instrument's price grid from now on; the server moves InstrumentState.TickSize when it differs. Restated in each day's
 /// 00:00 UTC block, so a backtest starting on any day has the grid in force (see Spec.md "Generic ticks"). 64 bytes; a file and
 /// wire record.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
@@ -358,7 +358,7 @@ public struct UncrossingPriceUpdate
     public override readonly string ToString() => Json.Serialize(this);
 }
 
-/// One side of the exchange's daily price band; the server copies it to InstrumentHeader.UpperTicksBound or LowerTicksBound,
+/// One side of the exchange's daily price band; the server copies it to InstrumentState.UpperTicksBound or LowerTicksBound,
 /// and a deleted limit leaves that side unbounded. 64 bytes; a file and wire record.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]

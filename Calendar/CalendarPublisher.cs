@@ -124,6 +124,9 @@ public sealed class CalendarPublisher
 {
     public static Duration PublishLead { get; set; } = Duration.FromDays(7);
 
+    /// Where a backtest reads its economic events: Forex Factory's history as JSON day files, one folder for every server (see Spec.md "Calendar").
+    public static FileSystemPath EconomicEventDirectoryPath { get; set; } = @"Z:\EconomicEvent";
+
     private readonly ServerContext _serverContext;
     private readonly CalendarEventWriter<EconomicEvent> _economicEventWriter;
     private readonly CalendarEventWriter<ReportEvent> _reportEventWriter;
@@ -135,7 +138,7 @@ public sealed class CalendarPublisher
     private readonly CalendarSource<HolidayEvent> _holidayEventSource;
     private readonly ContractEventSource _contractEventSource;
     private readonly WeatherEventSource _weatherEventSource = new();
-    private readonly List<String4> _productGroupRoots = new();          // the server's product groups, set at the clock's start
+    private readonly List<String8> _productGroupRoots = new();          // the server's product groups, set at the clock's start
     private readonly List<HolidayEvent> _serverHolidayEvents = new();   // reused by ScheduleServerHolidays
     private readonly Action<Timestamp> _onHour;                         // OnHour, made once so each hour's reminder allocates no delegate
 
@@ -159,16 +162,19 @@ public sealed class CalendarPublisher
     private void OnClockStarted(Timestamp now)
     {
         // Step 1: the server's product groups, whose holidays are published
-        foreach (InstrumentHeader256 header256 in _serverContext.EnumerateInstrumentHeaders())
+        foreach (InstrumentHeader instrumentHeader in _serverContext.EnumerateInstrumentHeaders())
         {
-            String4 productGroupRoot = header256.AsInstrumentHeader().Definition.ProductGroupRoot;
+            String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
             if (!_productGroupRoots.Contains(productGroupRoot))
                 _productGroupRoots.Add(productGroupRoot);
         }
 
-        // Step 2: the filed versions from the start of today; in a backtest up to the day after its end and the lead
+        // Step 2: the filed versions from the start of today; in a backtest up to the day after its end and the lead, economic events from the history folder
         Timestamp endDay = Clock.End == Timestamp.MaxValue ? Timestamp.MaxValue : (Clock.End + PublishLead).Date.AddDays(1);
-        _economicEventWriter.Schedule(CalendarEventFiles.ReadVersions<EconomicEvent>(_serverContext.DirectoryPath, now.Date, endDay), now);
+        List<EconomicEvent> economicEvents = Clock.Mode == ClockMode.Realtime
+            ? CalendarEventFiles.ReadVersions<EconomicEvent>(_serverContext.DirectoryPath, now.Date, endDay)
+            : CalendarEventFiles.ReadJsonDayFiles<EconomicEvent>(EconomicEventDirectoryPath, now.Date, endDay);
+        _economicEventWriter.Schedule(economicEvents, now);
         _reportEventWriter.Schedule(CalendarEventFiles.ReadVersions<ReportEvent>(_serverContext.DirectoryPath, now.Date, endDay), now);
         ScheduleServerHolidays(CalendarEventFiles.ReadVersions<HolidayEvent>(_serverContext.DirectoryPath, now.Date, endDay), now);
 

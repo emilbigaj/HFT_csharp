@@ -232,6 +232,14 @@ public static class WidgetMenus
         return menuItem;
     }
 
+    /// Open Ladder: the instrument's ladder, opened beside control.
+    public static MenuItem NewOpenLadderMenuItem(Control control, WorkspaceContext workspaceContext, int instrumentId, bool isEnabled = true) =>
+        NewMenuItem("Open Ladder", "🪜", () => control.AddToHost(LadderWidget.NewLadder(workspaceContext, instrumentId)), isEnabled);
+
+    /// Position Order: the Send Order widget on its Position tab for the instrument, opened beside control.
+    public static MenuItem NewPositionOrderMenuItem(Control control, WorkspaceContext workspaceContext, Data.Instrument instrument) =>
+        NewMenuItem("Position Order", "🎯", () => control.AddToHost(SendOrderWidget.NewPositionOrder(workspaceContext, instrument)));
+
     /// A menu's bold, unclickable first line naming what was right-clicked.
     public static MenuItem NewTitleMenuItem(string header) => new() { Header = header, FontWeight = FontWeight.Bold, IsEnabled = false };
 

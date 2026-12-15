@@ -161,7 +161,7 @@ public unsafe abstract class Algo
     private ulong _positionOrderTargetSeq;                       // the row's seq when _positionOrderTarget was copied; 0 before the first copy
     private PositionOrderState _positionOrderState = new();     // this algo's copy of its row
 
-    // A working PositionOrderTarget replaces the strategy's targets until it is cancelled (see Spec.md "Position orders").
+    // A working PositionOrderTarget replaces the strategy's targets until the position first reaches it, or it is cancelled (see Spec.md "Position orders").
     // Why the seq first: with no change the cost is one read of a line the server rarely writes, not a 64-byte copy.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Target(ref StackList<Target> targets, bool isBestEffort)
@@ -174,26 +174,32 @@ public unsafe abstract class Algo
             _positionOrderTargetSeq = positionOrderTargetSeq;
         }
 
-        // Step 2: a working target trades the position to it; otherwise its acknowledgement says Done and the strategy trades
-        if (_positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active)
+        // Step 2: a working target trades the position until it first stands there; ended, cancelled or none, its state says Done and the strategy trades
+        bool isPositionOrderEnded = _positionOrderTarget.PositionOrderTargetStatus != OrderStateStatus.Active
+            || (_positionOrderTarget.IsConfirmedBy(in _positionOrderState) && _positionOrderState.PositionOrderStateStatus == OrderStateStatus.Done)
+            || _positionOrderTarget.IsReached(GetPositionQuantity(), GetMaxPositionQuantity());
+        if (!isPositionOrderEnded)
             return TargetPositionOrderTarget();
         UpdatePositionOrderState(OrderStateStatus.Done);
         return TargetCore(ref targets, isBestEffort);
     }
 
-    // Trades the position toward the target best effort (risk clips the ladder, never a reject); at the target it sends nothing, which
-    // cancels every order, and holds there until the target is cancelled.
+    // Trades the position toward the target within the strategy's position limit, best effort (risk clips the ladder, never a reject), until Target sees it reached.
     private bool TargetPositionOrderTarget()
     {
-        // Step 1: the state: Active until the position stands at the target
+        // Step 1: the state: Active while the position is short of the target
         int positionQuantity = GetPositionQuantity();
-        UpdatePositionOrderState(_positionOrderTarget.IsReached(positionQuantity) ? OrderStateStatus.Done : OrderStateStatus.Active);
+        UpdatePositionOrderState(OrderStateStatus.Active);
 
         // Step 2: the ladder, through the path a strategy's targets take
         StackList<Target> ladderTargets = new(stackalloc Target[s_maxOrders]);
-        _positionOrderTarget.NewTargets(positionQuantity, in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
+        _positionOrderTarget.NewTargets(positionQuantity, GetMaxPositionQuantity(), in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
         return TargetCore(ref ladderTargets, isBestEffort: true);
     }
+
+    // The strategy's own position limit on this instrument, which a position order's target is clipped to.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int GetMaxPositionQuantity() => Client.Context.GetRiskLimit(Instrument.InstrumentId).GetReadonlyRef().MaxPositionQuantity;
 
     // Writes this algo's state row when the revision it saw or its status changed; otherwise nothing.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -639,8 +645,8 @@ public unsafe abstract class Algo
         {
             OrderHeader = new OrderHeader
             {
-                // template: instrument only — Client.Create stamps ClientId/StrategyId
-                OrderId = new OrderId { InstrumentId = Instrument.InstrumentId },
+                // Why the ids: TryClipToRiskLimit reads the strategy's reduce-only switch from them before Client.Create stamps them again
+                OrderId = new OrderId { ClientId = Client.Context.ClientId, StrategyId = Client.Context.StrategyId, InstrumentId = Instrument.InstrumentId },
                 Seq = 1
             },
             OrderProfile = new OrderProfile
@@ -658,7 +664,7 @@ public unsafe abstract class Algo
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Send(ref OrderTarget orderTarget)
     {
-        if (!RiskLayer.MaySend(Instrument.Header.TradingStatus, orderTarget.Venue, orderTarget.OrderTargetAction))
+        if (!RiskLayer.MaySend(Instrument.Header.State.TradingStatus, orderTarget.Venue, orderTarget.OrderTargetAction))
         {
             _isTargetAchieved = false;
             return;

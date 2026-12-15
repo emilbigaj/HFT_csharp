@@ -4,6 +4,236 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-15 — Every backtest server starts from the CME_Template server
+
+- `Strategy/Scenario.cs`: `TemplateServerName` (default `"CME_Template"`). In simulation, before `BuildSimulation`,
+  `CopyTemplateServer` copies each file of `S:\Servers\Simulation\<TemplateServerName>` that the server lacks. A server's
+  own file is kept. A missing template throws.
+- `S:\Servers\Simulation\CME_Template` (data, not in the repo):
+  - 495 fee files from `S:\CME\Fees`: member Globex rate, maker = taker; clearing 0.03 for micros, nanos and spot-quoted,
+    0.15 for the rest. Mapping in `S:\CME\Fees\CME_Template fee mapping 2026-12-15.tsv`.
+  - 21 exchange rates (G20 and every fiat `Currency`; ECB 2026-12-14).
+  - 244 message-efficiency files from `S:\CME\MessageEfficiency`.
+  - An empty RateLimits folder.
+- `Data/Currency.cs`: INR 19 to TRY 26 appended (the rest of the G20). C++ P84 (PORT, no lockstep); C41.
+- Why: a new backtest server traded with zero fees and refused yen contracts until someone copied files in by hand.
+- Verified: a new server got every file and kept its own MES fees; ES, 6E, NIY and MES paid exactly contracts × their
+  file's rates over one day. A missing template refused to start. Spec.md "Template server".
+
+## 2026-12-15 — Profit series for a group of roots or contracts
+
+- `Strategy/ProfitSeries.cs`: `AddGroup(groupName, params memberNames)` records "Profit <groupName>", a running total of
+  the changes of the roots ("M6E") and contracts ("M6E Dec26") it names. A group of roots is continuous across expiries.
+  No position series. The same group again is a no-op; other members under the same name, or a root with one of its
+  own contracts, throws. Spec.md "Profit series", "Groups".
+- Cold path: nothing allocates after the group is added; the pass scans the groups' member arrays.
+- Breaks nothing: existing series are unchanged. Nothing for C++ (strategy library only).
+- Verified: Release build of Build. A scratch backtest of ES and MES on 2026-12-10 checked a root group, a contract group,
+  a one-member group and a typo: every group equalled the sum of its members at all 1,363 minutes; the typo wrote
+  nothing; the same group again was a no-op; other members under one name, and a root with its own contract, were refused.
+
+## 2026-12-15 — Backtests read economic events from Z:\EconomicEvent
+
+- `Calendar/CalendarPublisher.cs`: new `EconomicEventDirectoryPath` (default `Z:\EconomicEvent`). At the clock's start
+  a backtest schedules its economic events from there; live still reads `<server>/CalendarEvents/Economic`.
+- `Calendar/CalendarEventFiles.cs`: `ReadJsonDayFiles<TEvent>` reads `<yyyy-MM-dd>.<type>event` files, each a JSON
+  array. The day-file listing that `ReadVersions` had inline is now `GetDayFilePaths`, shared by both.
+- Data: 941 files, 2024-01-02 to 2026-12-14, 14,484 Forex Factory events, converted from Codex's archive CSVs. The CSVs
+  and the converter are in `Z:\EconomicEvent\Source`; the rules are in Spec.md "Calendar", "Economic history".
+- Breaks: a backtest no longer reads economic events filed in its own server's folder (none existed). Nothing for C++
+  (cpp_alignment_report_2026-10-12.md C40).
+- Verified: Release build of Build. All 941 files read back identical to what was written. A scratch backtest of ES
+  quoted around mid and pulled from a minute before to a minute after each high-impact USD event: on 2026-12-10 (CPI)
+  and 2026-12-09 (FOMC, two windows) every event arrived from the folder, no orders rested in any window, and on
+  2026-12-09 none of 10,493 fills fell inside one.
+
+## 2026-12-15 — Backtests: one reading thread per tick file, the merge an array scan
+
+- `Data/TickQueue.cs` `TickQueueManager`: one thread per file queue, which fills its ring and sleeps 1 ms while the ring
+  is full. It replaces the pool of up to 16 workers sharing a semaphore and a locked list, which spun on full rings
+  (about 4 cores per backtest). Spec.md "Backtest file reading and merge".
+- `TickMerge`: the earliest front is found by scanning a small array of (queue, front key, enqueue order) instead of the
+  locked heap `LockedPriorityQueue` (still used by `Clock`). Same order: `TickMergeKey`, and at an equal key the queue
+  keyed first goes first, as the heap did.
+- `Tools/Collections/LockedArrayList.cs` deleted (no other user).
+- Hot path (clock thread): no allocation after load; the threads and the entry array are made while files open.
+- Breaks nothing: same public API (`Add`, `Stop`, `TryPeek`, `Dequeue`), same event order; C# simulator only, nothing for
+  C++ (cpp_alignment_report_2026-10-12.md C39).
+- Verified: Release build of Build (all projects); the merged stream of the ES/NQ/MES/MNQ day 2026-12-10 is identical
+  byte for byte, old heap against new scan (199,461,254 events, one SHA-256); the full one-day backtest went from 236.5 and
+  258.5 s to 141.1 and 137.8 s, run back to back, 179,630,058 book changes in each; BenchmarkDotNet merge 92.1 -> 28.8 ns
+  an event, no allocation.
+
+## 2026-12-14 — Instrument rows split into what is fixed and what changes; tick bands once per rule
+
+- `Data/Instrument.cs`: the user's layout. A row is one 256-byte `InstrumentHeader`: `InstrumentDefinition` @0 (64 bytes,
+  now holding the row's `Header<InstrumentType>`, so byte 0 is the real type), the type's definition @64 (64 bytes each),
+  `InstrumentState` @128 (72 bytes: ids, CoreGroup, status, price band, tick size, fees), the type's state @200.
+  `InstrumentHeader256` and the old 128-byte common header are gone; access is `row.Definition.X` / `row.State.X` on every
+  typed view. `ProductGroupRoot` is a `String8` (CME groups reach 8 characters). Spec.md "Instrument rows".
+- Tick bands are no longer copied into every row: one 64-byte table per `TickRuleType` in the new `<server>/TickBands` shared
+  array, loaded by `ServerContext` (write mode) from `<server>/TickRules/*.tickrule` (static JSON `TickRule`);
+  `Context.GetTickBands`. The catalog's `TickBands` property is removed (ignored on read); `Instrument.GetStepTicks` had no
+  caller and is deleted. `Server.OnTickSizeUpdate` refuses a grid change for any instrument with a rule. Spec.md "Tick bands".
+- `Execution/RateLimit.cs`: `MessageEfficiency.ProductGroupRoot` is a `String8` @52; the fields after it move 4 bytes and the
+  row is 96 bytes. `Calendar/Holiday.cs`: `HolidayEvent.ProductGroupRoot` is a `String8` @88 in its former reserved bytes
+  (still 104 bytes), and the holiday parser accepts groups of up to 8 characters.
+- `ServerContext.OnInstrumentHeader` stamps a copy of the row instead of writing through its `in` parameter.
+- Mechanical: every `instrument.Header.X` run-time read is `instrument.Header.State.X` (Client, Position, RiskLayer, Server,
+  Context, Mirror, ServerSimulator, Algo, widgets); `NewInstrumentHeader256` renamed `NewInstrumentHeader`.
+- Hot path: no change in work. The same fields are read at a fixed offset (one more constant in the address); no allocation.
+- Breaks: every process that maps `InstrumentHeaders`, `MessageEfficiency` or a holiday ring must be rebuilt together, the
+  C++ server included (cpp_alignment_report_2026-10-12.md P83). Strategy code outside the library must rename as above.
+- Verified: Debug builds of Build, Testing, Debug, Mirror, Workspace and Logging (0 errors); a scratch layout program, 76
+  checks on sizes, in-memory offsets, raw row bytes and catalog JSON (old `"ZC"` groups and an old file with `TickBands`
+  still load); the template group's scratch day 2026-12-10 runs identical to before (172 futures, TemplateStrategy0 521
+  traded, position −3).
+
+## 2026-12-14 — A backtest can load a product's futures without its spreads
+
+- `Strategy/Scenario.cs`: `AddProductSearch` takes an optional `InstrumentType` and passes it to the catalog search; null
+  loads the whole folder, as before. Asked for by the Forex/Grains/Livestock session: PRODUCTION_Grains' 13 roots loaded
+  about 5,000 instruments, most of them spreads, over the server's 4,096, and the simulator died at startup.
+- `Strategy/Strategy.cs`: `GetFuture` and `GetFutureChain` load the root's futures only. A strategy that picks its contract
+  through them no longer has the root's spreads in a backtest unless it calls `GetSpread`, which still loads the whole folder.
+- `Strategy/CMECoreGroupScenario.cs`: the default window ends 2026-12-12 (was 2026-11-28), where the staging books now end.
+- Spec.md "Loading a product". C#-only: nothing for the C++ port.
+
+## 2026-12-14 — Algo behaviour reasons: RollIn, RollOut
+
+- `Execution/Order.cs`: `AlgoBehaviourReason` gains `RollIn` 16 (the contract being rolled into) and `RollOut` 17 (the
+  contract being rolled out of), in a new group after risk. Appended, not renumbered into the calendar group, so rows
+  written before keep their meaning and an old reader only leaves the two bits unnamed. Spec.md "Algo behaviours" and the
+  C++ handoff (P75, 2026-12-13 cover) list them.
+
+## 2026-12-14 — A core group's scenario is composed of its strategies' scenarios
+
+- `Strategy/CMECoreGroupScenario.cs`: the constructor takes the scenarios it is composed of (`params`); new
+  `BuildStrategies(CMECoreGroupScenario scenario)` builds a scenario's strategies into the process it is given (a composed
+  one builds each part's), and `BuildStrategies()` is `BuildStrategies(this)`; new `PrepareSimulation(serverName)`, called
+  first by `BuildSimulation`, readies the simulated server's folder for each part. The constructor's comment no longer
+  promises command-line dates (declined).
+- `Strategy/TemplateStrategy0Scenario.cs`, `TemplateStrategy1Scenario.cs` (new): each template strategy's own scenario.
+  `TemplateCMECoreGroupScenario` is now only the two of them composed, plus its window.
+- Why: the user, 2026-12-14: one master scenario composed of the strategies' scenarios. Checked in a scratch backtest (see
+  Spec.md "A scenario composed of scenarios"). Overrides of `BuildStrategies()` still compile; they become parts once moved
+  to `BuildStrategies(scenario)`. C# strategy library only.
+
+## 2026-12-14 — A backtest strategy sets its own risk limit
+
+- `Strategy/Strategy.cs`: `SetRiskLimit(instrument, maxOrderQuantity, maxPositionQuantity)` writes the strategy's own row
+  in a simulation (after the position is got) and does nothing live. `TryTarget` clips to it.
+- `Strategy/Scenario.cs`: `SetRiskLimit` deleted. It wrote the firm's row, so the strategy's clip never saw the limit
+  and only the server's refusals did (which stop the algo).
+- `Strategy/TemplateStrategy0.cs`, `TemplateStrategy1.cs`: each sets 1 lot an order and its maximum position on the month
+  it quotes; `TemplateScenario` no longer sets the firm's limit.
+- Why: the user, 2026-12-14: strategies set it in a backtest so they can use `TryTarget`. Checked in a scratch backtest
+  (see Spec.md "A backtest strategy sets its own limits"). C# strategy library only; nothing for the C++ server.
+
+## 2026-12-14 — Calendar widget scrolls sideways
+
+- `Widget/CalendarWidget.axaml`: the grid shows both scrollbars always, as Positions, Orders, Fills and Alerts do, and the
+  Name column is `Auto` instead of `*`. A star column squeezed every column into the visible width, so nothing could scroll
+  and the last column (Updated) was cut off.
+- Why: the user, 2026-12-14. GUI only; seen working in the mock realtime demo.
+
+## 2026-12-14 — Algos widget: a row's menu opens a position order or the ladder
+
+- `Widget/AlgoWidget.axaml.cs`: right-clicking a row gives its title, Position Order (the Send Order widget on its Position
+  tab) and Open Ladder, as the Positions widget's row menu does. A header still toggles columns. `WidgetAlgo.Instrument` added.
+- `Widget/Widget.cs`: `WidgetMenus.NewOpenLadderMenuItem` and `NewPositionOrderMenuItem` build those two items; the Positions,
+  Algos and Instrument Headers widgets call them instead of each writing the item out. "Position Order…" lost its "…".
+- Why: the user, 2026-12-14. GUI only; built, not clicked.
+
+## 2026-12-14 — Reduce-only: an algo's new orders are clipped to the room again
+
+- `Strategy/Algo.cs` (`NewOrder`): a new order carries the strategy's ClientId and StrategyId from the start (`Client.Create`
+  still stamps them, with the same values). Before, the template carried the instrument only, so `TryClipToRiskLimit` read the
+  reduce-only switch of strategy 0 (ids 0/0), found it off, and left the order at full size; `Client.Create` then stamped the
+  real ids and the client refused it `PositionNotReduced`, discarded, so nothing reached the audit and the algo did not stop.
+  Amends carried real ids and clipped correctly, but the switch cancels every working order, so after it the algo sent nothing.
+- Found in a scratch PRODUCTION_Equity SecondStrategy run (2026-11-02, MNQ Mar27 short 1, ReduceOnly at 16:00): before, a
+  2-lot buy every pass and 0 sent; after, a 1-lot buy works from 16:00:00.001 and is repriced with the market.
+- Why: the user, 2026-12-14: "when i turn it on all order are cancelled", "trytarget is supposed to clip it to size".
+- Hot path: two more field writes per new order; no allocation. C++: P82.
+
+## 2026-12-14 — Send Order widget: the Position tab's inputs get steppers
+
+- `Widget/SendOrderWidget.axaml`: Target, Per Level, Ticks From and Creep (s) are in two rows, each name on the left of its box,
+  with ▲ over ▼ on the box's right (step 1, no floor: Send Target greys out on a value the algo cannot work); Reference sits
+  under them with the status line beside it. The ▲ / box / ▼ look is one set of styles (`StepUp`, `StepDown`, `StepValue`)
+  that Create's and Amend's price and quantity now use too, unchanged on screen; `SideStepper` turns it sideways.
+- `Widget/SendOrderWidget.axaml.cs`: eight one-line arrow handlers beside `OnQtyUp`.
+- `Provider/Context.cs` (`NewPositionOrderStatusText`): a working target reads "#N: buys K to position T" ("sells" when the
+  position is above it), K the lots still to trade (was "#N: working, position P to T").
+- Why: the user, 2026-12-14. GUI only; checked in an offline render, not yet in the live app.
+
+## 2026-12-14 — A position order hands back to the strategy once reached
+
+- `Strategy/Algo.cs` (`Target`, step 2): the position order ends the first time the position equals its target, and from
+  that pass the strategy's own targets run, as after a cancel. Before, the algo sent an empty ladder at the target, cancelling
+  every order, and held there until someone cancelled the target. A later fill does not restart it; a new target does.
+- `Provider/Context.cs`: the status line reads "#N: done at T, the strategy trades" (was "at T, holding until cancelled").
+- Why: the user, 2026-12-14: "after a position order ends control is given back to the strategy simple as that".
+- The target is clipped to the strategy's own `MaxPositionQuantity` (`PositionOrderTarget.GetTargetPositionQuantity`, read each
+  pass): MNQ's 10 against a limit of 3 trades to 3 and ends there. `IsReached` and `NewTargets` take the limit; the status line
+  shows the clipped target. Before, such a target clipped every order to nothing and worked forever, freezing the strategy.
+- C++: P81. Strategy builds; not run in a sim yet.
+
+## 2026-12-14 — Positions widget: Open Equity Curve
+
+- `Widget/PositionsWidget.axaml.cs`: "Open Equity Curve" (📈) under "Open Ladder" opens a chart (`ChartWidget.NewChart`) of
+  the position's profit series, `<workspace Series>\Profit ES Dec26.point`. It is greyed when the file does not exist: a server
+  workspace, or a position no strategy has got.
+- The GUI cannot see the Strategy project, so the names and the file path moved down: `Position.ProfitSeriesName` /
+  `PositionSeriesName` and the words `Profit` / `Position` (were `ProfitSeries`' private constants), and
+  `Context.GetSeriesFilePath<T>(name)` (was the static `Strategy.GetSeriesFilePath`, which nothing outside HFT calls). The
+  file names are unchanged.
+- Verified: Strategy, Testing, Workspace and Mirror build; the path the menu builds matches the running Equity_SecondStrategy
+  sim's `Series\Profit MNQ Mar27.point`. Not clicked in a running GUI yet.
+
+## 2026-12-14 — Backtests read the Databento staging data: labelled trades and generic ticks
+
+- `Strategy/Scenario.cs`: `DefaultTickHistoryDirectoryPath` is `D:\Cold0\TickHistoryStaging\Backtest-NoSchedule-20261213` and
+  `DefaultInstrumentDetailsDirectoryPath` is `D:\Cold1\InstrumentDetailsStaging\Databento-NoSchedule` (were `Z:\...\Databento`).
+  `Strategy/CMECoreGroupScenario.cs` and `Testing/Scenario.cs` lose their overrides, which repeated the old `Z:` value.
+  `CMECoreGroupScenario`'s default window ends 2026-11-28 (was 2026-12-24), where the staging books end.
+- Why: the Databento session (2026-12-14): `Z:` has neither trade labels nor `.GenericTick` files. Staging books run
+  2024-09-01 to 2026-11-28, generic ticks to 2026-12-12. Both folders are read-only for HFT; report reader or catalog errors to
+  the Databento session. Production solutions get the new defaults only with the next Staging rebuild.
+- Verified in scratch: TemplateScenario, ZC Dec26/Mar27, 2026-11-02 to 11-04. Every generic tick reached the simulated
+  exchange and the server: status 56 recorded (54 changes, 2 same-status restatements) plus 4 the session schedule made at
+  2026-11-02 00:00 before the first recorded status (Open then PreOpen, per contract) = 58 at the server. Equal at both
+  ends: OpeningPrice 4, IndicativeOpeningPrice 260, Settlement 10, ClearedVolume 6, OpenInterest 6, PriceLimit 12,
+  ImpliedMatchingStatus 20, TradingSessionChange 4, TickSize 4. The strategy filled 3,378 lots on ZC Mar27.
+
+## 2026-12-13 — The simulator reads the tick size from the instrument header
+
+- `Simulator/ServerSimulator.cs`: `InstrumentSimulator` keeps the server's `Instrument` and exposes `TickSize` from its header;
+  `GetQuote`, `RaiseExchangeQuote` and `PickOff` use it. `Simulator/DataSimulator.cs`: the own-order filter does too.
+  `Data/Instrument.cs`: the header's `TickSize` comment no longer says a schedule moves it.
+- Why: the user's fix. A `TickSizeUpdate` moves the header's grid, but the simulator read `InstrumentDetails.TickSize`, the
+  catalog's listing value, so after an SR3 halving (0.005 to 0.0025) it would have priced its quotes on the old grid while
+  the clients priced on the new one. The schedule had the same gap.
+- Cost: a header read per quote built (two references, no allocation). Identical results while the grid does not change.
+- No rescale needed: the tick files are on the grid in force, and at a change the file cancels and re-adds every carried
+  order on the new grid (Databento session, checked on SR3's 2026-11-15 halving). Simulator, Strategy, Testing and Widget
+  build; not run.
+
+---
+
+## 2026-12-13 — HFT's own generic tick types start at 100
+
+- `Data/GenericTick.cs`: `ImpliedMatchingStatus` 200→100, `ShortSaleStatus` 201→101, `TradingSessionChange` 202→102,
+  `TickSize` 203→103. 101 and 102 were Databento's venue-specific statistics in an earlier version; no file held them, so
+  reusing them costs nothing (Spec.md "Generic ticks" amended).
+- Why: the user's choice of numbers.
+- Breaks nothing written: no `.GenericTick` file exists yet (0 on Z: and D:), the status files hold only type 0, and the C++
+  server has not ported generic ticks (P73). The Databento converter and the C++ must use the new numbers (handoff P73,
+  P80 and the 2026-12-13 cover report updated).
+
+---
+
 ## 2026-12-13 — Algo behaviour reasons: SessionClose, WeekClose, SessionOpen, DailyStopLoss
 
 - `Execution/Order.cs`: `AlgoBehaviourReason.EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; new

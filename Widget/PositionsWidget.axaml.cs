@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -21,6 +22,7 @@ public sealed class WidgetPosition : INotifyPropertyChanged
     public string Symbol => _position.Instrument.Symbol;
     public string ShortSymbol => _position.Instrument.ShortSymbol;
     public int InstrumentId => _position.Instrument.InstrumentId;
+    public string ProfitSeriesName => _position.ProfitSeriesName;   // its equity curve's series
 
     public int StrategyId => _position.PositionHeader.GetReadonlyRef().OrderHeader.OrderId.StrategyId;
     public AlgoStatus AlgoStatus => _position.AlgoStatus;
@@ -145,15 +147,17 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Close Order", "❌", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, widgetPosition.Instrument, quantity: -widgetPosition.Quantity))));
         // Why only a strategy workspace: a position order is worked by the strategy's algo, and the ServerStrategy has none
         if (_context.Primary is ClientContext)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Position Order…", "🎯", () => this.AddToHost(SendOrderWidget.NewPositionOrder(_context, widgetPosition.Instrument))));
+            contextMenu.Items.Add(WidgetMenus.NewPositionOrderMenuItem(this, _context, widgetPosition.Instrument));
 
         // Step 3: a transfer between books, which only a server workspace sees
         if (_context.Primary is ServerContext serverContext)
             contextMenu.Items.Add(WidgetMenus.NewMenuItem("Transfer Position…", "⇄", () => _ = TransferPosition(serverContext, widgetPosition)));
 
-        // Step 4: the ladder
+        // Step 4: the ladder, and the equity curve the strategy records (greyed in a server workspace, which records none)
         contextMenu.Items.Add(new Separator());
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Open Ladder", "🪜", () => this.AddToHost(LadderWidget.NewLadder(_context, widgetPosition.InstrumentId))));
+        contextMenu.Items.Add(WidgetMenus.NewOpenLadderMenuItem(this, _context, widgetPosition.InstrumentId));
+        string equityCurveFilePath = _context.Primary.GetSeriesFilePath<Data.Point>(widgetPosition.ProfitSeriesName);
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Open Equity Curve", "📈", () => this.AddToHost(ChartWidget.NewChart(_context.Primary, equityCurveFilePath)), isEnabled: File.Exists(equityCurveFilePath)));
     }
 
     /// Sends the control that sets the workspace's switch on this position's instrument (the master switch from a server workspace).

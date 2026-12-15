@@ -72,12 +72,12 @@ public sealed class ContractEventSource
         {
             // Step 1: the instrument's header, if a future; one being written now is taken at the next pass
             int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-            bool isFuture = _serverContext.GetInstrumentHeader(instrumentHeaderId).TryCopy(out InstrumentHeader256 header256) && header256.AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Future;
+            bool isFuture = _serverContext.GetInstrumentHeader(instrumentHeaderId).TryCopy(out InstrumentHeader instrumentHeader) && instrumentHeader.Definition.InstrumentType == InstrumentType.Future;
             if (!isFuture)
                 continue;
 
             // Step 2: its dates; a cash-settled future has no first position day
-            ref readonly FutureHeader futureHeader = ref header256.AsFuture();
+            ref readonly FutureHeader futureHeader = ref instrumentHeader.AsFuture();
             foreach (ContractEventType contractEventType in s_contractEventTypes)
             {
                 Timestamp timestamp = contractEventType switch
@@ -94,7 +94,7 @@ public sealed class ContractEventSource
                 ContractEvent contractEvent = new() { ContractEventType = contractEventType, InstrumentId = instrumentId };
                 contractEvent.CalendarEventHeader.Timestamp = timestamp;
                 contractEvent.CalendarEventHeader.NicTimestamp = derivedTimestamp == Timestamp.MinValue ? Timestamp.MinValue : now;
-                contractEvent.CalendarEventHeader.Name = $"{futureHeader.InstrumentHeader.Definition.Root} {futureHeader.Future.Contract} {contractEventType}";
+                contractEvent.CalendarEventHeader.Name = $"{futureHeader.Definition.Root} {futureHeader.Future.Contract} {contractEventType}";
                 _changedContractEvents.Add(contractEvent);
                 derivedTimestamp = timestamp;
             }

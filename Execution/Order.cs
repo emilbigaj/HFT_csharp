@@ -82,6 +82,9 @@ public enum AlgoBehaviourReason : byte   // explicit values: bit positions in th
     WeatherEvent = 14,
     // Risk
     DailyStopLoss = 15,    // the strategy's loss today has reached its daily stop
+    // The roll. Why after risk: appended, not renumbered into the calendar group, so rows written before keep their meaning
+    RollIn = 16,           // the contract is the one being rolled into: the position is moving onto it
+    RollOut = 17,          // the contract is the one being rolled out of: the position is moving off it
 }
 
 [RegisterJson]
@@ -688,9 +691,13 @@ public struct PositionOrderTarget()
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool IsConfirmedBy(in PositionOrderState positionOrderState) => positionOrderState.OrderHeader.Seq >= OrderHeader.Seq;
 
-    /// True once the position stands at the target: the algo's state turns Done and the ladder is empty.
+    /// The target within the strategy's position limit: one past it trades to the limit and ends there (see Spec.md "Position orders").
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly bool IsReached(int positionQuantity) => positionQuantity == TargetPositionQuantity;
+    public readonly int GetTargetPositionQuantity(int maxPositionQuantity) => Math.Clamp(TargetPositionQuantity, -maxPositionQuantity, maxPositionQuantity);
+
+    /// True once the position stands at the target within the limit: the order ends and the strategy trades again.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool IsReached(int positionQuantity, int maxPositionQuantity) => positionQuantity == GetTargetPositionQuantity(maxPositionQuantity);
 
     /// The algo's state for this revision, with this status, written at this time.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -706,21 +713,21 @@ public struct PositionOrderTarget()
     /// The orders that trade the position toward the target now, by this order's type; none at the target. Zero allocation: fills the
     /// caller's list, never past its capacity. Called by Algo (hot), the order widget's preview (cold), and later the server.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly void NewTargets(int positionQuantity, in MarketByPrice64 marketByPrice64, Timestamp now, ref StackList<Target> targets)
+    public readonly void NewTargets(int positionQuantity, int maxPositionQuantity, in MarketByPrice64 marketByPrice64, Timestamp now, ref StackList<Target> targets)
     {
         switch (PositionOrderType)
         {
             case PositionOrderType.Pegged:
-                NewPeggedTargets(positionQuantity, in marketByPrice64, now, ref targets);
+                NewPeggedTargets(positionQuantity, maxPositionQuantity, in marketByPrice64, now, ref targets);
                 break;
         }
     }
 
     // A ladder pegged to the reference: nothing at the target or while the reference side is empty.
-    private readonly void NewPeggedTargets(int positionQuantity, in MarketByPrice64 marketByPrice64, Timestamp now, ref StackList<Target> targets)
+    private readonly void NewPeggedTargets(int positionQuantity, int maxPositionQuantity, in MarketByPrice64 marketByPrice64, Timestamp now, ref StackList<Target> targets)
     {
-        // Step 1: the side and size still to trade
-        int remainingQuantity = TargetPositionQuantity - positionQuantity;
+        // Step 1: the side and size still to trade, to the target within the limit
+        int remainingQuantity = GetTargetPositionQuantity(maxPositionQuantity) - positionQuantity;
         if (remainingQuantity == 0)
             return;
         int sign = Math.Sign(remainingQuantity);
@@ -868,7 +875,7 @@ public struct PositionHeader()
         {
             double contractValue = instrument.GetValue(price);   // one contract's dollar value at the fill price: what a basis-point fee is charged on
             double exchangeFee = Math.Abs(quantity) * instrument.GetExchangeFee(fill.FillType).GetCost(contractValue);
-            double clearingFee = Math.Abs(quantity) * instrument.Header.ClearingFee.GetCost(contractValue);
+            double clearingFee = Math.Abs(quantity) * instrument.Header.State.ClearingFee.GetCost(contractValue);
             ExchangeFees += exchangeFee;
             ClearingFees += clearingFee;
             RealizedProfit -= exchangeFee + clearingFee;

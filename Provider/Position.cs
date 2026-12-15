@@ -46,6 +46,11 @@ public sealed class Position
     // Context reference removed.
     public Instrument Instrument { get; }
 
+    public const string s_profitSeriesName = "Profit";       // a book's profit series; a root's and a contract's put their own name after it
+    public const string s_positionSeriesName = "Position";   // a root's and a contract's quantity series, followed by its name
+    public string ProfitSeriesName => $"{s_profitSeriesName} {Instrument.ShortSymbol}";       // its profit series, "Profit ES Dec26": its equity curve
+    public string PositionSeriesName => $"{s_positionSeriesName} {Instrument.ShortSymbol}";   // its quantity series, "Position ES Dec26"
+
     // Direct access to the specific header entry for this position
     private readonly SharedArrayEntry<PositionHeader> _headerEntry;
     public ref readonly SharedArrayEntry<PositionHeader> PositionHeader => ref _headerEntry;
@@ -140,7 +145,7 @@ public sealed class Position
 
         // Step 1: no quote while the instrument is not open, and none held across a close
         ref readonly MarketByPrice64 marketByPrice = ref Instrument.MarketByPrice;
-        if (Instrument.Header.TradingStatus != TradingStatus.Open)
+        if (Instrument.Header.State.TradingStatus != TradingStatus.Open)
         {
             _isReconciledQuoteValid = false;
             quote = default;

@@ -224,8 +224,11 @@ public abstract class Context
     public FileSystemPath CoreGroupsDirectoryPath { get; }
     public FileSystemPath ExchangeRatesDirectoryPath { get; }
     public FileSystemPath FeesDirectoryPath { get; }
+    public FileSystemPath TickRulesDirectoryPath { get; }
     public FileSystemPath AuditDirectoryPath { get; }
     public FileSystemPath SeriesDirectoryPath { get; }
+    /// The file a series of this name and item type is written to, in the Series directory: "Profit ES Dec26.point".
+    public FileSystemPath GetSeriesFilePath<T>(string seriesName) => Path.Combine(SeriesDirectoryPath, $"{seriesName}.{typeof(T).Name.ToLower()}");
     public FileSystemPath WorkspaceDirectoryPath { get; }
 
 
@@ -234,7 +237,7 @@ public abstract class Context
     protected readonly SharedArray<SocketHeader> _clientSocketHeaders;
 
     // instruments
-    protected readonly SharedArray<InstrumentHeader256> _instrumentHeaders;
+    protected readonly SharedArray<InstrumentHeader> _instrumentHeaders;
     protected readonly SharedArray<int> _instrumentHeaderIdByInstrumentId;
 
     // subscriptions
@@ -265,6 +268,7 @@ public abstract class Context
     protected readonly SharedArray<CoreGroup> _coreGroups;
     protected readonly SharedArray<Duration> _latencies;   // per CoreGroup's link; below 0: disconnected
     protected readonly SharedArray<double> _exchangeRates;   // per Currency; dollars for one of its units, server-written at startup
+    protected readonly SharedArray<TickBands> _tickBands;     // per TickRuleType; a rule's bands, shared by every instrument on it, server-written at startup
 
     protected readonly Instrument[] _instruments;
     protected readonly Position[] _positions;
@@ -299,6 +303,8 @@ public abstract class Context
         Directory.CreateDirectory(ExchangeRatesDirectoryPath);
         FeesDirectoryPath = Path.Combine(DirectoryPath, "Fees");
         Directory.CreateDirectory(FeesDirectoryPath);
+        TickRulesDirectoryPath = Path.Combine(DirectoryPath, "TickRules");
+        Directory.CreateDirectory(TickRulesDirectoryPath);
         AlertsDirectoryPath = Path.Combine(DirectoryPath, "Alerts");
         Directory.CreateDirectory(AlertsDirectoryPath);
         AuditDirectoryPath = GetAuditDirectoryPath(DirectoryPath);
@@ -322,7 +328,7 @@ public abstract class Context
         // Creation order is each array's id in the Mirror; both ends must agree (GetLayoutHash), so they deploy together
         _clientSocketHeaders = NewSharedArray<SocketHeader>(serverName / "ClientHeaders", serverHeader.ClientIds.Length, ServerAccess);
 
-        _instrumentHeaders = NewSharedArray<InstrumentHeader256>(serverName / "InstrumentHeaders", serverHeader.InstrumentsCapacity, ServerAccess);
+        _instrumentHeaders = NewSharedArray<InstrumentHeader>(serverName / "InstrumentHeaders", serverHeader.InstrumentsCapacity, ServerAccess);
         _instrumentHeaderIdByInstrumentId = NewSharedArray<int>(serverName / "InstrumentHeaderIdByInstrumentId", serverHeader.InstrumentIds.Length, ServerAccess);
 
         _instrumentIdsByClientId = NewSharedArray<Bitset64>(serverName / "InstrumentIdsByClientId", serverHeader.ClientIds.Length, ServerAccess);
@@ -359,6 +365,8 @@ public abstract class Context
         // Dollars for one unit of each currency, by Currency value. The server loads it at startup; the Mirror copies it to
         // every desk like any other array.
         _exchangeRates = NewSharedArray<double>(serverName / "ExchangeRates", Currencies.s_capacity, ServerAccess);
+        // One row per tick rule, by TickRuleType: every instrument on a rule reads its bands here (see Spec.md "Tick bands")
+        _tickBands = NewSharedArray<TickBands>(serverName / "TickBands", TickRule.s_capacity, ServerAccess);
 
         _instruments = new Instrument[serverHeader.InstrumentIds.Length];
         _positions = new Position[serverHeader.InstrumentIds.Length];
@@ -562,9 +570,11 @@ public abstract class Context
         // Step 3: what the algo does about it
         if (!isActive)
             return $"#{seq}: cancelled, the strategy trades";
-        return positionOrderState.PositionOrderStateStatus == OrderStateStatus.Active
-            ? $"#{seq}: working, position {GetPosition(instrumentId).PositionHeader.GetReadonlyRef().Quantity} to {positionOrderTarget.TargetPositionQuantity}"
-            : $"#{seq}: at {positionOrderTarget.TargetPositionQuantity}, holding until cancelled";
+        int targetPositionQuantity = positionOrderTarget.GetTargetPositionQuantity(GetRiskLimit(instrumentId).GetReadonlyRef().MaxPositionQuantity);   // within the strategy's limit, as the algo trades it
+        if (positionOrderState.PositionOrderStateStatus != OrderStateStatus.Active)
+            return $"#{seq}: done at {targetPositionQuantity}, the strategy trades";
+        int remainingQuantity = targetPositionQuantity - GetPosition(instrumentId).PositionHeader.GetReadonlyRef().Quantity;
+        return $"#{seq}: {(remainingQuantity > 0 ? "buys" : "sells")} {Math.Abs(remainingQuantity)} to position {targetPositionQuantity}";
     }
 
     // This context's own exposure, the one its RiskLayer moves and checks: the firm's on the server, the strategy's on a client.
@@ -602,6 +612,10 @@ public abstract class Context
     {
         return ref _exchangeRates.GetEntry((int)currency);
     }
+
+    // One per tick rule, server-written at startup: the bands every instrument on the rule trades on; empty for a fixed grid.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ref SharedArrayEntry<TickBands> GetTickBands(TickRuleType tickRuleType) => ref _tickBands.GetEntry((int)tickRuleType);
 
     // Throws when no loaded CoreGroup has that name: a client asking for a group the server does not have is a setup error.
     public int GetCoreGroupId(String16 coreGroupName)
@@ -666,7 +680,7 @@ public abstract class Context
 
     // Common shared memory accessors
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ref SharedArrayEntry<InstrumentHeader256> GetInstrumentHeader(int instrumentHeaderId)
+    public ref SharedArrayEntry<InstrumentHeader> GetInstrumentHeader(int instrumentHeaderId)
     {
         ThrowIfInstrumentHeaderIdOutOfRange(instrumentHeaderId);
         return ref _instrumentHeaders.GetEntry(instrumentHeaderId);
@@ -680,7 +694,7 @@ public abstract class Context
         int instrumentsCount = ServerHeader.GetReadonlyRef().InstrumentsCount;
         for (int instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
         {
-            if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().AsInstrumentHeader().Definition.ExchangeInstrumentId == exchangeInstrumentId)
+            if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().Definition.ExchangeInstrumentId == exchangeInstrumentId)
                 return instrumentHeaderId;
         }
         return -1;
@@ -791,7 +805,7 @@ public abstract class Context
         // Materialize a spread's legs BEFORE taking the non-reentrant lock: the Spread branch below
         // resolves them via GetInstrument, which must hit the cache, not re-enter CreateInstrument.
         int instrumentHeaderId = GetInstrumentHeaderIdByInstrumentId(instrumentId).Read();
-        if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
+        if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().Definition.InstrumentType == InstrumentType.Spread)
         {
             // Value copy via GetReadonlyRef: clients open headers read-only, GetRef would throw.
             LeggedHeader leggedHeader = GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsLegged();
@@ -804,20 +818,20 @@ public abstract class Context
         {
             return;
         }
-        ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref GetInstrumentHeader(instrumentHeaderId);
-        InstrumentHeader instrHeader = header256Entry.GetReadonlyRef().AsInstrumentHeader();
-        SharedArrayEntry<double> exchangeRateEntry = GetExchangeRate(instrHeader.Definition.Currency);
+        ref SharedArrayEntry<InstrumentHeader> instrumentHeaderEntry = ref GetInstrumentHeader(instrumentHeaderId);
+        InstrumentDefinition definition = instrumentHeaderEntry.GetReadonlyRef().Definition;
+        SharedArrayEntry<double> exchangeRateEntry = GetExchangeRate(definition.Currency);
 
-        _instruments[instrumentId] = instrHeader.Definition.InstrumentType switch
+        _instruments[instrumentId] = definition.InstrumentType switch
         {
-            InstrumentType.Future => new Future(header256Entry.Cast<FutureHeader>(), exchangeRateEntry),
-            InstrumentType.Option => new Option(header256Entry.Cast<OptionHeader>(), exchangeRateEntry),
-            InstrumentType.Stock => new Stock(header256Entry.Cast<StockHeader>(), exchangeRateEntry),
-            InstrumentType.Index => new Data.Index(header256Entry, exchangeRateEntry),
-            InstrumentType.Forex => new Forex(header256Entry, exchangeRateEntry),
-            InstrumentType.Perpetual => new Perpetual(header256Entry.Cast<PerpetualHeader>(), exchangeRateEntry),
-            InstrumentType.Spread => new Spread(header256Entry.Cast<LeggedHeader>(), exchangeRateEntry, GetLegInstruments(header256Entry.GetReadonlyRef().AsLegged())),
-            _ => throw new InvalidOperationException($"{GetType()}.CreateInstrument({instrumentId}), Unknown instrument type: {(int)instrHeader.Definition.InstrumentType}"),
+            InstrumentType.Future => new Future(instrumentHeaderEntry.Cast<FutureHeader>(), exchangeRateEntry),
+            InstrumentType.Option => new Option(instrumentHeaderEntry.Cast<OptionHeader>(), exchangeRateEntry),
+            InstrumentType.Stock => new Stock(instrumentHeaderEntry.Cast<StockHeader>(), exchangeRateEntry),
+            InstrumentType.Index => new Data.Index(instrumentHeaderEntry, exchangeRateEntry),
+            InstrumentType.Forex => new Forex(instrumentHeaderEntry, exchangeRateEntry),
+            InstrumentType.Perpetual => new Perpetual(instrumentHeaderEntry.Cast<PerpetualHeader>(), exchangeRateEntry),
+            InstrumentType.Spread => new Spread(instrumentHeaderEntry.Cast<LeggedHeader>(), exchangeRateEntry, GetLegInstruments(instrumentHeaderEntry.GetReadonlyRef().AsLegged())),
+            _ => throw new InvalidOperationException($"{GetType()}.CreateInstrument({instrumentId}), Unknown instrument type: {(int)definition.InstrumentType}"),
         };
     }
 
@@ -848,9 +862,9 @@ public abstract class Context
     {
         ThrowIfInstrumentHeaderIdOutOfRange(instrumentHeaderId);
 
-        ref readonly InstrumentHeader256 header256 = ref _instrumentHeaders[instrumentHeaderId].GetReadonlyRef();
+        ref readonly InstrumentHeader instrumentHeader = ref _instrumentHeaders[instrumentHeaderId].GetReadonlyRef();
 
-        return header256.AsInstrumentHeader().InstrumentId;
+        return instrumentHeader.State.InstrumentId;
     }
 
     // Every client's orders, or only those booked to strategyId (from whichever client sent them); -1 means any.
@@ -1075,6 +1089,13 @@ public sealed class ServerContext : Context
                 ThrowIfExchangeRateIsNotValid(currency, usdRate);
                 _exchangeRates.GetEntry((int)currency).Write(in usdRate);
             }
+
+            // Every tick rule that has a file, one static JSON TickRule each; a rule with none is a fixed grid (see Spec.md "Tick bands")
+            foreach (string tickRulePath in Directory.GetFiles(TickRulesDirectoryPath, "*.tickrule"))
+            {
+                TickRule tickRule = Json.Deserialize<TickRule>(File.ReadAllText(tickRulePath));
+                _tickBands.GetEntry((int)tickRule.TickRuleType).Write(TickBands.FromBands(tickRule.TickBands));
+            }
         }
     }
 
@@ -1089,13 +1110,13 @@ public sealed class ServerContext : Context
 
     // What the server can price: a point value above 0 for every traded type (0 means its catalog file predates PointValue), and
     // a linear perpetual only. Why not a spread or an index: a spread's fills post to its legs, and an index is never traded.
-    private static void ThrowIfNotPriceable(in InstrumentHeader256 header256)
+    private static void ThrowIfNotPriceable(in InstrumentHeader instrumentHeader)
     {
-        ref readonly InstrumentDefinition definition = ref header256.AsInstrumentHeader().Definition;
+        ref readonly InstrumentDefinition definition = ref instrumentHeader.Definition;
         bool isPriced = definition.InstrumentType != InstrumentType.Spread && definition.InstrumentType != InstrumentType.Index;
         if (isPriced && !(definition.PointValue > 0))
             throw new InvalidOperationException($"ServerContext.ThrowIfNotPriceable({definition.Root}): PointValue is {definition.PointValue}, must be greater than 0; rebuild its InstrumentDetails with a PointValue.");
-        if (definition.InstrumentType == InstrumentType.Perpetual && header256.AsPerpetual().Perpetual.IsInverse)
+        if (definition.InstrumentType == InstrumentType.Perpetual && instrumentHeader.AsPerpetual().Perpetual.IsInverse)
             throw new NotSupportedException($"ServerContext.ThrowIfNotPriceable({definition.Root}): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
     }
 
@@ -1252,7 +1273,7 @@ public sealed class ServerContext : Context
     private void ThrowInstrumentIdOutOfRange(int instrumentId)
         => throw new ArgumentOutOfRangeException(nameof(instrumentId), $"{GetType()}.ThrowIfInstrumentIdOutOfRange({instrumentId}), instrumentId has not been allocated.");
 
-    public void OnInstrumentHeader(in InstrumentHeader256 header256)
+    public void OnInstrumentHeader(in InstrumentHeader instrumentHeader)
     {
         ref SharedArrayEntry<ServerHeader> serverHeaderEntry = ref ServerHeader;
         ref ServerHeader serverHeader = ref serverHeaderEntry.GetRef();
@@ -1260,17 +1281,17 @@ public sealed class ServerContext : Context
         if (serverHeader.InstrumentsCount >= serverHeader.InstrumentsCapacity)
             throw new ArgumentOutOfRangeException(nameof(serverHeader.InstrumentsCount), $"ServerContext.OnInstrumentHeader: InstrumentsCount({serverHeader.InstrumentsCount}) >= InstrumentsCapacity({serverHeader.InstrumentsCapacity})");
         
-        ref InstrumentHeader header = ref header256.AsInstrumentHeader();
-        header.InstrumentId = -1;
-        header.ProductGroupId = -1;
-        header.InstrumentHeaderId = serverHeader.InstrumentsCount;
-        Fees fees = GetFees(header.Definition.Exchange, header.Definition.Root);
-        header.ExchangeMakerFee = fees.ExchangeMakerFee;
-        header.ExchangeTakerFee = fees.ExchangeTakerFee;
-        header.ClearingFee = fees.ClearingFee;
+        InstrumentHeader publishedInstrumentHeader = instrumentHeader;   // Why a copy: the caller's row is read-only here
+        publishedInstrumentHeader.State.InstrumentId = -1;
+        publishedInstrumentHeader.State.ProductGroupId = -1;
+        publishedInstrumentHeader.State.InstrumentHeaderId = serverHeader.InstrumentsCount;
+        Fees fees = GetFees(publishedInstrumentHeader.Definition.Exchange, publishedInstrumentHeader.Definition.Root);
+        publishedInstrumentHeader.State.ExchangeMakerFee = fees.ExchangeMakerFee;
+        publishedInstrumentHeader.State.ExchangeTakerFee = fees.ExchangeTakerFee;
+        publishedInstrumentHeader.State.ClearingFee = fees.ClearingFee;
 
-        ref SharedArrayEntry<InstrumentHeader256> header256Entry = ref _instrumentHeaders[header.InstrumentHeaderId];
-        header256Entry.Write(header256);
+        ref SharedArrayEntry<InstrumentHeader> instrumentHeaderEntry = ref _instrumentHeaders[publishedInstrumentHeader.State.InstrumentHeaderId];
+        instrumentHeaderEntry.Write(publishedInstrumentHeader);
 
         serverHeaderEntry.AcquireLock();
         serverHeader.InstrumentsCount++;
@@ -1298,10 +1319,9 @@ public sealed class ServerContext : Context
     {
         ref SharedArrayEntry<ServerHeader> serverHeaderEntry = ref ServerHeader;
         ref ServerHeader serverHeader = ref serverHeaderEntry.GetRef();
-        ref InstrumentHeader256 header256 = ref GetInstrumentHeader(instrumentHeaderId).GetRef();
-        ref InstrumentHeader header = ref header256.AsInstrumentHeader();
+        ref InstrumentHeader instrumentHeader = ref GetInstrumentHeader(instrumentHeaderId).GetRef();
 
-        int instrumentId = header.InstrumentId;
+        int instrumentId = instrumentHeader.State.InstrumentId;
         if (instrumentId >= 0 && GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef() == instrumentHeaderId)
         {
             return instrumentId;
@@ -1312,8 +1332,8 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"{GetType()}.AllocateInstrument({instrumentHeaderId}), InstrumentIds is Full. InstrumentIds.Length: {serverHeader.InstrumentIds.Length}");
         }
         // The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
-        ThrowIfExchangeRateIsNotValid(header.Definition.Currency, GetExchangeRate(header.Definition.Currency).GetReadonlyRef());
-        ThrowIfNotPriceable(in header256);
+        ThrowIfExchangeRateIsNotValid(instrumentHeader.Definition.Currency, GetExchangeRate(instrumentHeader.Definition.Currency).GetReadonlyRef());
+        ThrowIfNotPriceable(in instrumentHeader);
         instrumentId = serverHeader.InstrumentIds.LowestClear;
 
         serverHeaderEntry.AcquireLock();
@@ -1322,8 +1342,8 @@ public sealed class ServerContext : Context
         _clientIdsByInstrumentId[instrumentId].Write(new Bitset64());
         _instrumentHeaderIdByInstrumentId[instrumentId].Write(instrumentHeaderId);
 
-        header.ProductGroupId = (sbyte)AllocateProductGroupId(in header);   // Why a byte fits: one row per instrument id, at most 64
-        header.InstrumentId = instrumentId;
+        instrumentHeader.State.ProductGroupId = (sbyte)AllocateProductGroupId(in instrumentHeader);   // Why a byte fits: one row per instrument id, at most 64
+        instrumentHeader.State.InstrumentId = instrumentId;
         serverHeader.InstrumentIds.Set(instrumentId);
 
         serverHeaderEntry.ReleaseLock();
@@ -1333,12 +1353,12 @@ public sealed class ServerContext : Context
 
     // Returns the message-efficiency row of this instrument's product group, claiming the first empty row and loading the group's
     // file into it on the group's first instrument. Admin thread, at allocation only.
-    private int AllocateProductGroupId(in InstrumentHeader header)
+    private int AllocateProductGroupId(in InstrumentHeader instrumentHeader)
     {
         // Step 1: an instrument of a group already claimed shares its row
-        String4 productGroupRoot = header.Definition.ProductGroupRoot;
+        String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
         if (productGroupRoot == "")
-            throw new InvalidOperationException($"ServerContext.AllocateProductGroupId: instrument header {header.InstrumentHeaderId} ({header.Definition.Root}) has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
+            throw new InvalidOperationException($"ServerContext.AllocateProductGroupId: instrument header {instrumentHeader.State.InstrumentHeaderId} ({instrumentHeader.Definition.Root}) has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
         int productGroupCount = ServerHeader.GetReadonlyRef().InstrumentIds.Length;
         int productGroupId = 0;
         for (; productGroupId < productGroupCount && !_messageEfficiency[productGroupId].IsEmpty(); productGroupId++)
@@ -1400,8 +1420,7 @@ public sealed class ServerContext : Context
         // Why first: a position is never allocated before its instrument, so holding the position implies holding the instrument (see Spec.md)
         AllocateInstrument(clientId, instrumentId);
 
-        ref InstrumentHeader256 header256 = ref GetInstrumentHeader(instrumentHeaderId).GetRef();
-        Symbology symbology = header256.Symbology;
+        Symbology symbology = GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().Symbology;
 
         string clientName = GetClientName(clientId);
         string positionPath = GetPositionFilePath(clientName, symbology.Symbol).ToString();
@@ -1472,17 +1491,16 @@ public sealed class ServerContext : Context
         PrintSharedArray(_clientIdsByInstrumentId, "ClientIdsByInstrumentId [instrumentId]");
         PrintSharedArray(_instrumentHeaderIdByInstrumentId, "InstrumentHeaderIdByInstrumentId [instrumentId]");
 
-        // Custom loop: InstrumentHeader256 has no JSON ToString, and Symbology throws on anything
+        // Custom loop: InstrumentHeader has no JSON ToString, and Symbology throws on anything
         // but Future/Spread (Forex symbology is not implemented), so print raw fields + guarded symbol.
         Console.WriteLine();
         Console.WriteLine($"--- InstrumentHeaders [instrumentHeaderId] x {_instrumentHeaders.Capacity} ---");
         for (int i = 0; i < _instrumentHeaders.Capacity; i++)
         {
-            ref SharedArrayEntry<InstrumentHeader256> entry = ref _instrumentHeaders.GetEntry(i);
-            ref readonly InstrumentHeader256 header256 = ref entry.GetReadonlyRef();
-            InstrumentHeader header = header256.AsInstrumentHeader();
-            string symbol = header.Definition.InstrumentType == InstrumentType.Future || header.Definition.InstrumentType == InstrumentType.Spread ? header256.Symbology.Symbol : "-";
-            Console.WriteLine($"[{i}] seq={entry.GetSeq()} type={header.Definition.InstrumentType} symbol={symbol} instrumentId={header.InstrumentId} exchangeInstrumentId={header.Definition.ExchangeInstrumentId} coreGroupId={header.CoreGroupId} tradingStatus={header.TradingStatus} tickSize={header.TickSize}");
+            ref SharedArrayEntry<InstrumentHeader> entry = ref _instrumentHeaders.GetEntry(i);
+            ref readonly InstrumentHeader instrumentHeader = ref entry.GetReadonlyRef();
+            string symbol = instrumentHeader.Definition.InstrumentType == InstrumentType.Future || instrumentHeader.Definition.InstrumentType == InstrumentType.Spread ? instrumentHeader.Symbology.Symbol : "-";
+            Console.WriteLine($"[{i}] seq={entry.GetSeq()} type={instrumentHeader.Definition.InstrumentType} symbol={symbol} instrumentId={instrumentHeader.State.InstrumentId} exchangeInstrumentId={instrumentHeader.Definition.ExchangeInstrumentId} coreGroupId={instrumentHeader.State.CoreGroupId} tradingStatus={instrumentHeader.State.TradingStatus} tickSize={instrumentHeader.State.TickSize}");
         }
 
         PrintSharedArray(_serverRiskLimits, "ServerRiskLimits [instrumentId]");
@@ -1956,7 +1974,7 @@ public struct InstrumentHeaderEnumerator
     private int _instrumentHeaderId;
     private int _count;
 
-    public InstrumentHeader256 Current { get; private set; }
+    public InstrumentHeader Current { get; private set; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal InstrumentHeaderEnumerator(Context context)
@@ -2052,7 +2070,7 @@ public class WorkspaceContext
     public void AllocatePositionToManualClient(int instrumentId)
     {
         if (!Manual.Context.PositionIds[instrumentId])
-            Manual.OnAllocatePosition(Primary.GetInstrument(instrumentId).Header.InstrumentHeaderId);
+            Manual.OnAllocatePosition(Primary.GetInstrument(instrumentId).Header.State.InstrumentHeaderId);
     }
 }
 //END_FILE HFT/Provider/Context.cs

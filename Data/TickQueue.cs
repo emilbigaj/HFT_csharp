@@ -9,110 +9,40 @@ using Tools;
 
 namespace Data
 {
-    public class TickQueueManager()
+    /// Fills each file queue's ring from its file, one thread per file, which sleeps 1 ms whenever its ring is full.
+    /// Background threads, off the clock thread; started while the backtest loads, so the threads are startup allocations.
+    public sealed class TickQueueManager
     {
-        public LockedArrayList<TickQueue> _sleeping = new LockedArrayList<TickQueue>(isMultiWriter: true, initialCapacity: 16);
+        private int _threadsCount;           // workers still filling; Stop waits for 0
+        private volatile bool _isStopping;   // set once by Stop: a worker leaves at its next wake instead of filling
 
-        private readonly SemaphoreSlim _wakeSignal = new SemaphoreSlim(0);
-
-        private int _threadsCount = 0;
-        private int _queueCount = 0;
-        private volatile bool _isStopping;   // set once by Stop: a worker that wakes leaves instead of filling
-
+        /// Starts the thread that fills this queue until its file ends or Stop is called.
         public void Add(TickQueue tickQueue)
         {
-            Interlocked.Increment(ref _queueCount);
-            _sleeping.Add(tickQueue);
-
-            int threadLimit = Math.Min(16, Environment.ProcessorCount);
-
-            // Reserve a worker slot atomically; only spawn if we actually got one.
-            int newCount = Interlocked.Increment(ref _threadsCount);
-            if (newCount <= threadLimit)
+            Interlocked.Increment(ref _threadsCount);
+            Thread thread = new Thread(() => FillUntilEndOfStream(tickQueue))
             {
-                Thread thread = new Thread(AddThread)
-                {
-                    IsBackground = true,
-                    Name = "TickQueueWorker"
-                };
-                thread.Start();
-            }
-            else
-            {
-                // Lost the race; surrender the reserved slot.
-                Interlocked.Decrement(ref _threadsCount);
-            }
-
-            _wakeSignal.Release();
+                IsBackground = true,
+                Name = "TickQueueWorker"
+            };
+            thread.Start();
         }
 
         /// Stops every worker and returns once none is filling a queue, so the files behind the queues can be closed.
         public void Stop()
         {
             _isStopping = true;
-            _wakeSignal.Release();   // Why one: each worker that leaves passes it on to the next
             while (Volatile.Read(ref _threadsCount) > 0)
                 Thread.Sleep(1);
         }
 
-        private void AddThread()
+        /// Tops the ring up and sleeps while it is full; returns at the end of the file or once Stop is called.
+        private void FillUntilEndOfStream(TickQueue tickQueue)
         {
-            while (true)
-            {
-                _wakeSignal.Wait(); // consume one permit
-                if (_isStopping)
-                {
-                    _wakeSignal.Release();
-                    Interlocked.Decrement(ref _threadsCount);
-                    return;
-                }
-
-                TickQueue tickQueue;
-                using (ArrayList<TickQueue> copy = _sleeping.Copy())
-                {
-                    if (copy.Count == 0)
-                        continue;
-
-                    // FIX: Replaced unstable Sort() with linear search.
-                    // TickQueue.Count is volatile and changes during sort, causing IComparer exceptions.
-                    tickQueue = copy[0];
-                    int bestCount = tickQueue.Count;
-
-                    for (int i = 1; i < copy.Count; i++)
-                    {
-                        TickQueue candidate = copy[i];
-                        int count = candidate.Count;
-                        if (count < bestCount)
-                        {
-                            bestCount = count;
-                            tickQueue = candidate;
-                        }
-                    }
-
-                    if (!_sleeping.SwapRemove(tickQueue, out _))
-                    {
-                        _wakeSignal.Release(); // restore on race miss
-                        continue;
-                    }
-                }
-
-                if (tickQueue.IsFull)
-                {
-                    _sleeping.Add(tickQueue);
-                    Thread.Sleep(1);
-                    _wakeSignal.Release();     // queue returned -> restore permit
-                    continue;
-                }
-
-                if (tickQueue.TryFill())
-                {
-                    _sleeping.Add(tickQueue);
-                    _wakeSignal.Release();         // queue returned -> restore permit
-                }
-
-            }
+            while (!_isStopping && tickQueue.TryFill())   // Why sleep: a full ring needs nothing until the clock thread reads (see Spec.md "Backtest file reading and merge")
+                Thread.Sleep(1);
+            Interlocked.Decrement(ref _threadsCount);
         }
-
     }
 
     // Where a file queue's front event comes in the merge: by exchange time, and at one exchange time a trade ahead of anything else,
@@ -129,40 +59,85 @@ namespace Data
         public static TickMergeKey FromTickHeader(in TickHeader tickHeader) => new(tickHeader.ExchangeTimestamp, IsTrade: tickHeader.TickType == TickType.Trade);
     }
 
-    // The file queues merged in exchange-time order, a trade first at one exchange time: a heap of the queues keyed by each front event, read in place from the file
-    // queue's ring, no buffer of its own. Single consumer: the thread that peeks and dequeues, which is the clock's (see Simulator/spec.txt).
+    // The file queues merged in exchange-time order, a trade first at one exchange time: each queue with its front event's key in a small array, the earliest
+    // found by a scan, the event read in place from the queue's ring. Single consumer: the clock thread (see Simulator/spec.txt).
     public sealed class TickMerge
     {
-        private readonly LockedPriorityQueue<TickMergeKey, TickQueue> _queuesByFrontTickMergeKey = new(isMultiWriter: true, initialCapacity: 16);
+        // One file queue and where its front event comes in the merge.
+        private struct TickMergeEntry
+        {
+            public TickQueue TickQueue;
+            public TickMergeKey FrontTickMergeKey;
+            public ulong EnqueueOrder;   // when the front was keyed: at one key the queue keyed first goes first, as in the heap before (see spec.txt)
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public readonly bool IsBefore(in TickMergeEntry other)
+            {
+                int comparison = FrontTickMergeKey.CompareTo(other.FrontTickMergeKey);
+                return comparison < 0 || (comparison == 0 && EnqueueOrder < other.EnqueueOrder);
+            }
+        }
+
+        private TickMergeEntry[] _tickMergeEntries = new TickMergeEntry[16];
+        private int _tickMergeEntriesCount;
+        private ulong _enqueueCounter;   // the next EnqueueOrder
 
         // Adds a file queue once its first event is in its ring (TryPeek waits for the producer); a queue at end of stream is not added.
         public void Add(TickQueue tickQueue)
         {
-            if (tickQueue.TryPeek(out ReadOnlySpan<byte> src))
-            {
-                ref readonly TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(src);
-                _queuesByFrontTickMergeKey.Enqueue(TickMergeKey.FromTickHeader(in tickHeader), tickQueue);
-            }
+            if (_tickMergeEntriesCount == _tickMergeEntries.Length)
+                Array.Resize(ref _tickMergeEntries, 2 * _tickMergeEntriesCount);
+            ref TickMergeEntry tickMergeEntry = ref _tickMergeEntries[_tickMergeEntriesCount];
+            tickMergeEntry.TickQueue = tickQueue;
+            if (TryKeyFront(ref tickMergeEntry))
+                _tickMergeEntriesCount++;
         }
 
         // The earliest front event, in its file queue's ring: valid until Dequeue.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryPeek(out ReadOnlySpan<byte> src)
         {
-            if (_queuesByFrontTickMergeKey.TryPeek(out _, out TickQueue tickQueue))
-                return tickQueue.TryPeek(out src);
+            int frontIndex = GetFrontIndex();
+            if (frontIndex >= 0)
+                return _tickMergeEntries[frontIndex].TickQueue.TryPeek(out src);
             src = default;
             return false;
         }
 
-        // Consumes the earliest front event and re-keys its queue by the event behind it.
+        // Consumes the earliest front event and re-keys its queue by the event behind it; a queue at end of stream leaves the merge.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dequeue()
         {
-            if (!_queuesByFrontTickMergeKey.TryDequeue(out _, out TickQueue tickQueue))
+            int frontIndex = GetFrontIndex();
+            if (frontIndex < 0)
                 throw new InvalidOperationException("TickMerge.Dequeue: nothing to dequeue");
-            tickQueue.TryDequeue();
-            Add(tickQueue);
+            ref TickMergeEntry tickMergeEntry = ref _tickMergeEntries[frontIndex];
+            tickMergeEntry.TickQueue.TryDequeue();
+            if (!TryKeyFront(ref tickMergeEntry))
+                tickMergeEntry = _tickMergeEntries[--_tickMergeEntriesCount];   // Why a swap is safe: the order is by key and EnqueueOrder, never by slot
+        }
+
+        // Keys the entry by its queue's front event; false at end of stream.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryKeyFront(ref TickMergeEntry tickMergeEntry)
+        {
+            if (!tickMergeEntry.TickQueue.TryPeek(out ReadOnlySpan<byte> src))
+                return false;
+            ref readonly TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(src);
+            tickMergeEntry.FrontTickMergeKey = TickMergeKey.FromTickHeader(in tickHeader);
+            tickMergeEntry.EnqueueOrder = _enqueueCounter++;
+            return true;
+        }
+
+        // The slot of the earliest front; -1 once every queue has ended.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int GetFrontIndex()
+        {
+            int frontIndex = -1;
+            for (int entryIndex = 0; entryIndex < _tickMergeEntriesCount; entryIndex++)
+                if (frontIndex < 0 || _tickMergeEntries[entryIndex].IsBefore(in _tickMergeEntries[frontIndex]))
+                    frontIndex = entryIndex;
+            return frontIndex;
         }
     }
 

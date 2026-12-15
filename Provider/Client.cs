@@ -121,7 +121,7 @@ public sealed class ManualClient : Client, IManualClient
             // per instrument (opens its ring, applies the snapshot) — serial, so the single join buffer is safe.
             foreach(int instrumentId in principal.InstrumentIds)
             {
-                GetInstrument(principal.GetInstrument(instrumentId).Header.InstrumentHeaderId);
+                GetInstrument(principal.GetInstrument(instrumentId).Header.State.InstrumentHeaderId);
             }
             // and holds a position wherever the principal does: its manual orders and controls travel on those instruments' channels
             foreach (int instrumentId in principal.PositionIds)
@@ -147,7 +147,7 @@ public sealed class ManualClient : Client, IManualClient
     public void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus)
     {
         ControlAlgoStatus copy = controlAlgoStatus;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
     }
 
     // Request a risk-limit edit: config fields only, on the instrument's execution channel so the
@@ -155,7 +155,7 @@ public sealed class ManualClient : Client, IManualClient
     public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit)
     {
         ControlRiskLimit copy = controlRiskLimit;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
     }
 
     // Ask for new limits or answer a waiting ask, on the instrument's execution channel so the CoreGroup thread that owns the request
@@ -163,7 +163,7 @@ public sealed class ManualClient : Client, IManualClient
     public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest)
     {
         RiskLimitRequest copy = riskLimitRequest;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.RiskLimit.InstrumentId).Header.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.RiskLimit.InstrumentId).Header.State.CoreGroupId, in copy));
     }
 
     // Request a position transfer between two books, on the instrument's execution channel so the CoreGroup thread that owns both
@@ -171,7 +171,7 @@ public sealed class ManualClient : Client, IManualClient
     public void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition)
     {
         ControlTransferPosition copy = controlTransferPosition;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
     }
 
     // Set or cancel a strategy's position order target, on the instrument's execution channel so the CoreGroup thread that owns the
@@ -179,7 +179,7 @@ public sealed class ManualClient : Client, IManualClient
     public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget)
     {
         PositionOrderTarget copy = positionOrderTarget;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.OrderHeader.OrderId.InstrumentId).Header.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in copy));
     }
 
     // Any-thread API: allocate an instrument to this GUI client. The first allocation of an
@@ -243,7 +243,7 @@ public sealed class ManualClient : Client, IManualClient
             {
                 Context.GetOrderTarget(orderId).Write(in orderTarget);
             }
-            _socket.Write(Context.GetInstrument(orderId.InstrumentId).Header.CoreGroupId, in orderTarget);
+            _socket.Write(Context.GetInstrument(orderId.InstrumentId).Header.State.CoreGroupId, in orderTarget);
             return true;
         }
         else
@@ -407,7 +407,7 @@ public abstract class Client
         // if needed). The early-return above makes it exactly-once: rolling with a spread whose
         // leg is already traded onboards nothing twice. Header-based — the instrument may not
         // exist yet — and runs on the allocated-but-not-onboarded path too.
-        if (Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == InstrumentType.Spread)
+        if (Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().Definition.InstrumentType == InstrumentType.Spread)
         {
             LeggedHeader leggedHeader = Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsLegged();
             // Only a two-leg +1/-1 calendar is modelled (Spread builds its risk legs that way); refused here so the request never reaches the server.
@@ -419,7 +419,7 @@ public abstract class Client
 
         if (!Context.TryGetInstrumentId(instrumendHeaderId, out instrumentId))
         {
-            ref readonly InstrumentHeader256 instrumentHeader = ref Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef();
+            ref readonly InstrumentHeader instrumentHeader = ref Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef();
             AllocateInstrument allocateInstrument = new AllocateInstrument()
             {
                 InstrumentHeaderId = instrumendHeaderId,
@@ -454,13 +454,13 @@ public abstract class Client
         Instrument instrument = Context.GetInstrument(instrumentId);
         if (instrument.Header.Definition.InstrumentType == InstrumentType.Spread)
         {
-            foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
-                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+            foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.State.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
+                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
         }
 
         if (!Context.PositionIds[instrumentId])
         {
-            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentHeaderId = instrument.Header.InstrumentHeaderId, InstrumentId = instrumentId };
+            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentHeaderId = instrument.Header.State.InstrumentHeaderId, InstrumentId = instrumentId };
             _socket.Write(SocketChannel.Admin, in allocatePosition);
             ReadAdmin();
         }
@@ -472,7 +472,7 @@ public abstract class Client
         int instrumentId = instrument.InstrumentId;
         Position position = Context.GetPosition(instrumentId);
         RiskLayer.OnPosition(position, isAlgoClient: this is AlgoClient);
-        _coreGroupIds.Set(instrument.Header.CoreGroupId);
+        _coreGroupIds.Set(instrument.Header.State.CoreGroupId);
         _positionIds.Set(instrumentId);
         return position;
     }
@@ -726,7 +726,7 @@ public abstract class Client
         {
             //using Latency latency1 = new Latency((int)CallId.ClientWrite);
             Context.GetOrderTarget(orderTarget.OrderHeader.OrderId).Write(in orderTarget);
-            _socket.Write(Context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId).Header.CoreGroupId, in orderTarget);
+            _socket.Write(Context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in orderTarget);
             return true;
         }
         else
@@ -768,7 +768,7 @@ public abstract class Client
         if (orderRejected.IsDiscarded)
             return;
 
-        _socket.Write(Context.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId).Header.CoreGroupId, in orderRejected);
+        _socket.Write(Context.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in orderRejected);
         OrderRejected?.Invoke(in orderRejected);
     }
 

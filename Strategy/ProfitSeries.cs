@@ -8,16 +8,14 @@ namespace Strategy;
 
 /// The profit and position series of one client's book. For each contract it holds a position in, its profit ("Profit ES Dec26") and
 /// its quantity ("Position ES Dec26"); for each root, the same two ("Profit ES", "Position ES"); for the whole book, its profit
-/// ("Profit"). A point each time, at its Frequency, a value changed. A root's and the book's profit are running totals fed by changes,
-/// never a sum of the positions held now, so a contract that has rolled out of the strategy keeps what it made in them; a root's
-/// position is the sum of its contracts' quantities now, a quantity being a state, not a history (see Spec.md "Profit series"). One
-/// per client: every strategy on the client adds its positions here. Positions are added on a strategy's thread and the pass runs on
-/// the Clock thread; cold path, and it allocates only when a position is added.
+/// ("Profit"); and for each group a strategy adds, the profit of the roots and contracts it names ("Profit M6E+6E"). A point each time,
+/// at its Frequency, a value changed. A root's, a group's and the book's profit are running totals fed by changes, never a sum of the
+/// positions held now, so a contract that has rolled out of the strategy keeps what it made in them; a root's position is the sum of
+/// its contracts' quantities now, a quantity being a state, not a history (see Spec.md "Profit series"). One per client: every
+/// strategy on the client adds its positions and groups here. Positions and groups are added on a strategy's thread and the pass runs
+/// on the Clock thread; cold path, and it allocates only when a position or a group is added.
 public sealed class ProfitSeries
 {
-    private const string s_profitSeriesName = "Profit";       // the book's profit series; a root's and a contract's put their own name after it
-    private const string s_positionSeriesName = "Position";   // a root's and a contract's quantity series, followed by its name
-
     /// How often every position's profit is looked at: a minute, unless the scenario sets another (a second, ten seconds) before
     /// its strategies get their positions. At least a millisecond.
     public static Duration Frequency { get; set; } = Duration.FromMinutes(1);
@@ -41,15 +39,25 @@ public sealed class ProfitSeries
         public double Quantity;       // its contracts' quantities summed this pass (Clock thread only)
     }
 
+    /// A group's profit series ("Profit M6E+6E") and what the roots and contracts it names give it this pass.
+    private sealed class GroupSeries(string groupName, string[] memberNames, Series<Point> profitSeries)
+    {
+        public readonly string GroupName = groupName;
+        public readonly string[] MemberNames = memberNames;   // profit series names without "Profit ": a root ("M6E") or a contract's short symbol ("M6E Dec26")
+        public readonly Series<Point> ProfitSeries = profitSeries;
+        public double ProfitChange;   // its members' change in profit this pass (Clock thread only)
+    }
+
     private readonly Strategy _strategy;               // makes the series: the first strategy to get a position on this client
     private readonly Series<Point> _profitSeries;      // the whole book's
     private ContractSeries[] _contractSeries = [];     // replaced whole when a position is added: the Clock thread reads it while a strategy adds
     private RootSeries[] _rootSeries = [];             // replaced whole, as _contractSeries is
+    private GroupSeries[] _groupSeries = [];           // replaced whole, as _contractSeries is
 
     public ProfitSeries(Strategy strategy)
     {
         _strategy = strategy;
-        _profitSeries = strategy.NewSeries<Point>(s_profitSeriesName);
+        _profitSeries = strategy.NewSeries<Point>(Position.s_profitSeriesName);
         new TickTocker(nameof(ProfitSeries), (int)Frequency.TotalMilliseconds, OnTickTock);
     }
 
@@ -65,43 +73,82 @@ public sealed class ProfitSeries
         RootSeries? rootSeries = Array.Find(_rootSeries, existingRootSeries => existingRootSeries.Root == instrument.Root);
         if (rootSeries == null)
         {
-            rootSeries = new RootSeries(instrument.Root, NewSeries(s_profitSeriesName, instrument.Root), NewSeries(s_positionSeriesName, instrument.Root));
+            rootSeries = new RootSeries(instrument.Root, NewSeries(Position.s_profitSeriesName, instrument.Root), NewSeries(Position.s_positionSeriesName, instrument.Root));
             Volatile.Write(ref _rootSeries, [.. _rootSeries, rootSeries]);
         }
 
         // Step 3: its own series. Why the root first: the pass must never meet a contract whose root it does not write
-        ContractSeries contractSeries = new ContractSeries(position, NewSeries(s_profitSeriesName, instrument.ShortSymbol), NewSeries(s_positionSeriesName, instrument.ShortSymbol), rootSeries);
+        ContractSeries contractSeries = new ContractSeries(position, _strategy.NewSeries<Point>(position.ProfitSeriesName), _strategy.NewSeries<Point>(position.PositionSeriesName), rootSeries);
         Volatile.Write(ref _contractSeries, [.. _contractSeries, contractSeries]);
+    }
+
+    /// Starts recording one profit series for the roots and contracts named, together ("Profit M6E+6E"): each member is a profit
+    /// series' name without "Profit ", a root ("M6E", every expiry, so the group runs on across them) or a contract ("M6E Dec26", that
+    /// expiry only). No position series: different contracts' quantities do not add. A member may be in several groups, and one that
+    /// matches nothing stays at zero. The same group again with the same members does nothing (two strategies on one client may both
+    /// add it); with other members, or naming a root and one of its own contracts (counted twice), it throws.
+    public void AddGroup(string groupName, params string[] memberNames)
+    {
+        // Step 1: a root and its own contract would count the contract twice
+        foreach (string memberName in memberNames)
+        {
+            if (Array.Exists(memberNames, otherMemberName => otherMemberName.StartsWith(memberName + " ", StringComparison.Ordinal)))
+                throw new ArgumentException($"ProfitSeries.AddGroup: {groupName} names the root {memberName} and one of its own contracts, which would count that contract twice; name the root or its contracts, not both");
+        }
+
+        // Step 2: a new group, or the same one again
+        GroupSeries? existingGroupSeries = Array.Find(_groupSeries, groupSeries => groupSeries.GroupName == groupName);
+        if (existingGroupSeries == null)
+            Volatile.Write(ref _groupSeries, [.. _groupSeries, new GroupSeries(groupName, memberNames, NewSeries(Position.s_profitSeriesName, groupName))]);
+        else if (!existingGroupSeries.MemberNames.AsSpan().SequenceEqual(memberNames))
+            throw new ArgumentException($"ProfitSeries.AddGroup: {groupName} already holds {string.Join(", ", existingGroupSeries.MemberNames)}, not {string.Join(", ", memberNames)}; give this group another name");
     }
 
     private Series<Point> NewSeries(string seriesName, string name) => _strategy.NewSeries<Point>($"{seriesName} {name}");
 
     /// Once every Frequency: each position's profit and quantity go to its contract's series, its change in profit and its quantity
-    /// to its root's, and its change in profit to the book's.
+    /// to its root's, its change in profit to the book's, and each contract's or root's change to every group that names it.
     private void OnTickTock(Timestamp timestamp)
     {
-        // Step 1: each position against its contract series' last values
+        // Step 1: each position against its contract series' last values; its change also to each group that names the contract
         double bookProfitChange = 0;
+        GroupSeries[] groupSeriesArray = Volatile.Read(ref _groupSeries);
         foreach (ContractSeries contractSeries in Volatile.Read(ref _contractSeries))
         {
             Profit profit = contractSeries.Position.Profit;
             double profitChange = AppendIfChanged(contractSeries.ProfitSeries, timestamp, profit.Total);
             contractSeries.RootSeries.ProfitChange += profitChange;
             bookProfitChange += profitChange;
+            AddToGroups(groupSeriesArray, contractSeries.Position.Instrument.ShortSymbol, profitChange);
             AppendIfChanged(contractSeries.PositionSeries, timestamp, profit.Quantity);
             contractSeries.RootSeries.Quantity += profit.Quantity;
         }
 
-        // Step 2: each root's change in profit, and its contracts' quantities summed
+        // Step 2: each root's change in profit, also to each group that names the root, and its contracts' quantities summed
         foreach (RootSeries rootSeries in Volatile.Read(ref _rootSeries))
         {
+            AddToGroups(groupSeriesArray, rootSeries.Root, rootSeries.ProfitChange);
             AppendChange(rootSeries.ProfitSeries, timestamp, ref rootSeries.ProfitChange);
             AppendIfChanged(rootSeries.PositionSeries, timestamp, rootSeries.Quantity);
             rootSeries.Quantity = 0;
         }
 
-        // Step 3: and the book's change in profit
+        // Step 3: each group's change in profit
+        foreach (GroupSeries groupSeries in groupSeriesArray)
+            AppendChange(groupSeries.ProfitSeries, timestamp, ref groupSeries.ProfitChange);
+
+        // Step 4: and the book's change in profit
         AppendChange(_profitSeries, timestamp, ref bookProfitChange);
+    }
+
+    /// Adds a root's or a contract's change in profit to every group that names it.
+    private static void AddToGroups(GroupSeries[] groupSeriesArray, string memberName, double profitChange)
+    {
+        foreach (GroupSeries groupSeries in groupSeriesArray)
+        {
+            if (Array.IndexOf(groupSeries.MemberNames, memberName) >= 0)
+                groupSeries.ProfitChange += profitChange;
+        }
     }
 
     /// Appends this value if it differs from the series' last; returns the change, 0 when there is none or it is not a number (an

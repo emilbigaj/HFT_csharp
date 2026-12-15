@@ -11,12 +11,19 @@ where the two reports differ, the 2026-10-12 item wins.
 |---|---|---|---|
 | P73 | Generic ticks: `TickType` 20 renamed `GenericTick` (value unchanged), `Settlement` (7) retired, `TickHeader` @2 = `GenericTickType`, one 64-byte record per type; the daily price band in `InstrumentHeader` (`UpperTicksBound` @68, `LowerTicksBound` @72, six fields after them move 4 bytes); `IsImpliedMatching` @67; `AuctionNoCancel` | MUST PORT | L18 |
 | P79 | `TradingStatus` is the full list of exchange states (0-15; 3 `Auction` renamed `PreOpen`); CME's tag 326 mapping changes for five values; the gate is a per-venue rules table; `TradingStatusUpdate` = state @32, reserved @33-@37, reason @38; `ShortSaleStatus` enum (stocks only) | MUST PORT | with P73 |
-| P80 | `GenericTickType.TickSize` = 203 (`TickSizeUpdate`, double @32). Live sends none: reserve the number | RESERVE | none |
+| P80 | `GenericTickType.TickSize` = 103 (`TickSizeUpdate`, double @32). Live sends none: reserve the number | RESERVE | none |
 | P75 | The `AlgoState` region (192-byte row, `OrderType` 21, `<server>/AlgoStates`, reset at `AllocatePosition`). **`AlgoBehaviourReason` was renumbered on 2026-12-13**: take the values from P75 as it stands now | MUST PORT | L19 |
 | P74 | `AssetClass` on future (@153) and option (@155) headers, from MDP3 tag 462 | PORT | not lockstep |
 | P76 | Trade rule corrections: implied lots exclude own-side legs; one order queue per event | MUST PORT | none (nothing reads the order list yet) |
 | P77 | The order-built book's default width is `1 << 17`; drop CME's own constant | MUST PORT | none |
 | P78 | An overflowing trade entry is published at once, its unlisted lots outright | DONE IN C++ (record only) | none |
+| P81 | A position order ends the first time the position reaches its target, clipped to the strategy's position limit, and the strategy trades again from that pass (was: held at the target until cancelled) | MUST PORT | none |
+| P82 | An algo's new order carries its real ClientId and StrategyId before the risk clip, so a reduce-only switch clips it instead of the client discarding it | MUST PORT | none |
+| P83 | The instrument row in two halves: definition @0 (holding the row's type header), the type's definition @64, the run-time state @128 (P73's band now @140/@144), the type's state @200; `ProductGroupRoot` String8 (row, `MessageEfficiency` @52 now 96 bytes, `HolidayEvent` @88); tick bands moved out of the row into a new `<server>/TickBands` array, one row per `TickRuleType`, created last. Supersedes the row offsets in P73 and P74 | MUST PORT | L20 |
+| C39 | The backtest's file reading and merge: one filling thread per tick file, the merge an array scan instead of a locked heap; same order | NOTHING TO PORT (C# simulator only) | none |
+| C40 | A backtest's economic events come from `Z:\EconomicEvent\<yyyy-MM-dd>.economicevent` (Forex Factory history as JSON); live Calendar.exe unchanged | NOTHING TO PORT (C# only) | none |
+| P84 | `Currency` gains INR 19, BRL 20, KRW 21, IDR 22, ARS 23, RUB 24, SAR 25, TRY 26 (appended; no layout change) | PORT | none |
+| C41 | Every backtest server starts from the template server `S:\Servers\Simulation\CME_Template` (fees, exchange rates, message efficiency), copied by `Scenario` | NOTHING TO PORT (C# only) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 
@@ -29,16 +36,19 @@ P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P7
   2026-12-12. Your status message must keep bytes 33-63 zero; the reason @38 may stay zero (none).
 - **P75, reasons.** `EndOfSession` and `EndOfWeek` are renamed `SessionClose` and `WeekClose`; `SessionOpen` and
   `DailyStopLoss` are new; all sixteen values were renumbered into groups (strategy, market, calendar, scheduled events,
-  risk). A row's bits now mean other reasons than in the 2026-12-09 numbering.
+  risk). A row's bits now mean other reasons than in the 2026-12-09 numbering. On 2026-12-14 `RollIn` 16 and `RollOut` 17
+  were appended (the roll); nothing else moved.
+- **P83 (2026-12-14) supersedes the header offsets above:** port P73's band, P73's `IsImpliedMatching` and P74's
+  `AssetClass` at P83's offsets, in the same deploy (L20 joins the P73/P79/P75 deploy).
 - **Catalog only, nothing to port.** The catalog record's `Schedule` is deleted; `MatchRule` is a fixed 20-byte catalog
-  field and `TickBands` a catalog array copied into the header at build. A backtest's front month now comes from last-trade
+  field. (The catalog's `TickBands` array was removed on 2026-12-14; bands are per rule, P83.) A backtest's front month now comes from last-trade
   dates (`ServerSimulator.SetFrontMonths`); live keeps CME's lead-month list (P47). The two can differ in a contract's last
   days (accepted).
 
 ## 3. Deploy
 
-- **One deploy for P73, P79 and P75:** the C++ server, every C# process on the box and every desk package together, with fresh
-  shared memory (remove the old `InstrumentHeaders` region under `/dev/shm`). Why each matters:
+- **One deploy for P73, P79, P75 and P83:** the C++ server, every C# process on the box (Calendar.exe too) and every desk package together, with fresh
+  shared memory (remove the old `InstrumentHeaders`, `MessageEfficiency` and calendar regions under `/dev/shm`). Why each matters:
   - P73 moves six header fields 4 bytes, and the Mirror's layout hash does not see it (the header is still 128 bytes), so
     an old and a new end connect and misread each other (L18).
   - A new C# client throws on the old `TickType` 7, so the settlement must arrive as a `GenericTick`/`Settlement` from the
@@ -47,6 +57,8 @@ P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P7
     refuses orders in them (P79).
   - Every C# context maps `AlgoStates`, which an old server never creates or resets, and a reader on the other reason
     numbering names the reasons wrongly (L19).
+  - P83 moves every field of the instrument row and adds the `TickBands` array; the layout hash does change here, so old
+    and new Mirror ends refuse each other (L20).
 - **Not lockstep:** P74, P76, P77, P80.
 - **Already on the box (ILink3 session, 2026-12-13, its user's go):** CME core group 5 is renamed `Crypto` to `Livestock`
   (segment 71, channel 352; `Livestock.coregroup` and `Livestock.ratelimit`), taking effect at the next restart. Segment 71's

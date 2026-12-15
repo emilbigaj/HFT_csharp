@@ -5,6 +5,7 @@ using Provider;
 using System.Threading;
 using Strategy;
 using System;
+using System.IO;
 using System.Linq;
 using System.Runtime.Versioning;
 using Execution;
@@ -29,30 +30,18 @@ public class Scenario
     private readonly Dictionary<Client, ProfitSeries> _profitSeriesByClient = new();   // one per client: several strategies can share a client's book
     public Timestamp SimulationBegin { get; set; } = Timestamp.MinValue;
     public Timestamp SimulationEnd { get; set; } = Timestamp.MaxValue;
+    public string TemplateServerName { get; set; } = "CME_Template";   // the simulated server a backtest's server starts from: its files are copied in at start (see Spec.md "Template server")
     public ServerSimulator? ServerSimulator { get; private set; }
     private volatile bool _isServerAlive = true;   // cleared once by the clock thread when the server goes; the strategy thread's loop ends on it
 
-    public virtual FileSystemPath DefaultTickHistoryDirectoryPath { get; } = $"Z:\\TickHistory\\Databento\\";
-    public virtual FileSystemPath DefaultInstrumentDetailsDirectoryPath { get; } = $"Z:\\InstrumentDetails\\Databento\\";
+    public virtual FileSystemPath DefaultTickHistoryDirectoryPath { get; } = "D:\\Cold0\\TickHistoryStaging\\Backtest-NoSchedule-20261213";   // labelled trades + generic ticks; Databento staging, read-only
+    public virtual FileSystemPath DefaultInstrumentDetailsDirectoryPath { get; } = "D:\\Cold1\\InstrumentDetailsStaging\\Databento-NoSchedule";
 
 
     public Scenario(string name)
     {
         Name = name;
         ServerName = ServerContext.GetDirectoryPath(Name);
-    }
-
-    // Simulation-only: provision an instrument's quantity limits so a backtest can actually exercise
-    // them. The default is GetMaxLimits (int.MaxValue), under which no order is ever refused.
-    // No RiskLayer refresh needed — ValidateOrder reads both limits live from shared memory on every
-    // order, so there is no cached copy to invalidate.
-    public void SetRiskLimit(Instrument instrument, int maxOrderQuantity, int maxPositionQuantity)
-    {
-        RiskLimit riskLimit = ServerSimulator!.ServerContext.GetRiskLimit(instrument.InstrumentId).GetReadonlyRef();
-        riskLimit.MaxOrderQuantity = maxOrderQuantity;
-        riskLimit.MaxPositionQuantity = maxPositionQuantity;
-        riskLimit.Timestamp = Clock.Now;
-        ServerSimulator!.ServerContext.GetRiskLimit(instrument.InstrumentId).Write(in riskLimit);
     }
 
     public void Start()
@@ -70,6 +59,7 @@ public class Scenario
         {
             Clock.Begin = SimulationBegin;
             Clock.End = SimulationEnd;
+            CopyTemplateServer();
             ServerSimulator = BuildSimulation();
         }
         // Why before the strategies: at each second this check runs ahead of their timers, which would read a server that is gone
@@ -169,6 +159,26 @@ public class Scenario
         _isServerAlive = false;
     }
 
+    /// Copies every file of the template server that this scenario's server lacks, folders included; a file the server
+    /// already has is never overwritten. Throws if the template is missing. Startup, before the simulator reads the files.
+    private void CopyTemplateServer()
+    {
+        // Step 1: the template must exist: without it a backtest trades with no fees and refuses every non-dollar contract
+        string templateDirectoryPath = ServerContext.GetDirectoryPath(TemplateServerName).ToString();
+        if (!Directory.Exists(templateDirectoryPath))
+            throw new DirectoryNotFoundException($"Scenario.CopyTemplateServer: {templateDirectoryPath} does not exist, must hold the template server's files; create it or set TemplateServerName.");
+
+        // Step 2: each template file the server does not have yet
+        foreach (string templateFilePath in Directory.EnumerateFiles(templateDirectoryPath, "*", SearchOption.AllDirectories))
+        {
+            string serverFilePath = Path.Combine(ServerName.ToString(), Path.GetRelativePath(templateDirectoryPath, templateFilePath));
+            if (File.Exists(serverFilePath))
+                continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(serverFilePath)!);
+            File.Copy(templateFilePath, serverFilePath);
+        }
+    }
+
     public virtual void BuildStrategies()
     {
 
@@ -180,7 +190,8 @@ public class Scenario
 
     }
     
-    public void AddProductSearch(string exchange, string root)
+    /// Loads a product into the simulator: its books, and its instruments of instrumentType (any when null). Live it does nothing.
+    public void AddProductSearch(string exchange, string root, InstrumentType? instrumentType = null)
     {
         // Why: live, the server already holds the catalog; only the simulator loads products
         if (Clock.Mode == ClockMode.Realtime)
@@ -195,6 +206,7 @@ public class Scenario
         InstrumentDetailsSearch search = new InstrumentDetailsSearch
         {
             DirectoryPath = $"{DefaultInstrumentDetailsDirectoryPath}\\{product}",
+            InstrumentType = instrumentType,
         };
 
         List<InstrumentDetails> found = InstrumentDetailsSearch.Search(search);

@@ -21,9 +21,10 @@ internal sealed class TemplateStrategy1(Scenario scenario, FileSystemPath client
     /// Quotes the month after front off its own mid and front's lead, up to maximumPosition lots either way; returns that month.
     public Future AddSecondMonth(Future front, int maximumPosition)
     {
-        // Step 1: the month's model and algo
+        // Step 1: the month's model and algo, and its limits in a backtest, so TryTarget clips to them
         Future second = GetNextMonth(front);
         SecondMonth secondMonth = new SecondMonth(this, front, second, maximumPosition);
+        SetRiskLimit(second, maxOrderQuantity: 1, maxPositionQuantity: maximumPosition);
 
         // Step 2: the events that run it: the books and the trading status on the strategy thread, the front month's flat-by and the
         // corn reports on the Clock thread

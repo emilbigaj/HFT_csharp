@@ -6,7 +6,7 @@ using Tools;
 namespace Strategy;
 
 /// The template of a scenario that runs one strategy: backtests TemplateStrategy1 on the corn second month, on a simulated server of
-/// its own and a client of its own, under the server's risk limits set for the backtest. Simulation only, on any machine. Strategies
+/// its own and a client of its own, under the limits the strategy sets for itself. Simulation only, on any machine. Strategies
 /// that share a CME core group run together in one process, which derives from CMECoreGroupScenario (see TemplateCoreGroupScenario).
 /// Copy it to start one. Cold path: startup.
 internal sealed class TemplateScenario : Scenario
@@ -25,17 +25,16 @@ internal sealed class TemplateScenario : Scenario
     }
 
     /// Builds the strategy on its own client, with its GUI workspace, quoting the corn second month off its own mid and the front
-    /// month's lead, under server limits at the strategy's size.
+    /// month's lead.
     public override void BuildStrategies()
     {
         // Step 1: the strategy, with its GUI workspace
         TemplateStrategy1 templateStrategy1 = new TemplateStrategy1(this, ClientContext.GetDirectoryPath($"{Name}_{nameof(TemplateStrategy1)}"));
         templateStrategy1.OpenWorkspace("default");
 
-        // Step 2: the second month off the front, with the simulated server's limits at the strategy's size, so the backtest exercises them
+        // Step 2: the second month off the front
         Future front = templateStrategy1.GetFuture("XCBT", "ZC", ContractPeriod.FromTimestamp(Clock.Now));
-        Future second = templateStrategy1.AddSecondMonth(front, s_maximumPosition);
-        SetRiskLimit(second, maxOrderQuantity: 1, maxPositionQuantity: s_maximumPosition);
+        templateStrategy1.AddSecondMonth(front, s_maximumPosition);
     }
 
     /// The scenario's simulated server, 20 us from a book update to the order at the exchange, with every client read once a tick.

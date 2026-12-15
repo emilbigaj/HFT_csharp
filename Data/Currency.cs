@@ -28,6 +28,14 @@ public enum Currency : byte
     BTC = 16,
     ETH = 17,
     CNY = 18,    // onshore yuan: the economic calendar's China releases; no instrument pays in it yet
+    INR = 19,    // INR..TRY: the rest of the G20's currencies, so every G20 rate has a file in the template server; no instrument pays in them yet
+    BRL = 20,
+    KRW = 21,
+    IDR = 22,
+    ARS = 23,
+    RUB = 24,
+    SAR = 25,
+    TRY = 26,
     All = 255,   // the economic calendar's event that moves every currency (OPEC, G20); never an instrument's or a rate's
 }
 

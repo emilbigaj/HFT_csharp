@@ -64,6 +64,14 @@ public partial class ChartWidget : UserControl, IWidget, IDisposable
         AddChartPanel();
     }
 
+    /// A chart of this one chart file, in its first panel: a position's equity curve, opened from the Positions widget.
+    public static ChartWidget NewChart(Context context, string filePath)
+    {
+        ChartWidget chartWidget = new(context);
+        chartWidget.CreateAndBindSeries(chartWidget._chartPanels[0], filePath);
+        return chartWidget;
+    }
+
     public string Title => "Chart";
 
     public double DefaultWidth => 1000;

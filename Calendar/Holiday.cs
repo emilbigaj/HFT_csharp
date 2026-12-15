@@ -23,11 +23,7 @@ namespace Calendar;
 public struct HolidayEvent() : ICalendarEvent<HolidayEvent>
 {
     public CalendarEventHeader CalendarEventHeader = new(CalendarEventType.Holiday);   // @0: Timestamp = trading stops; Name = the holiday
-    public String4 ProductGroupRoot;             // @88: as InstrumentDefinition.ProductGroupRoot (MDP3 tag 1151)
-    private byte _reserved0;                     // @92
-    private byte _reserved1;
-    private byte _reserved2;
-    private byte _reserved3;                     // @95
+    public String8 ProductGroupRoot;             // @88: as InstrumentDefinition.ProductGroupRoot (MDP3 tag 1151); 8 bytes
     public Timestamp EndTimestamp;               // @96: trading resumes
 
     public static CalendarEventType CalendarEventType => CalendarEventType.Holiday;
@@ -40,7 +36,7 @@ public struct HolidayEvent() : ICalendarEvent<HolidayEvent>
 /// Which holidays a handler gets. Why a list, not bits: a product group root is a name, not a number. Cold path.
 public struct HolidayEventFilter() : ICalendarEventFilter<HolidayEvent>
 {
-    public String4[] ProductGroupRoots = [];   // e.g. the roots of the strategy's instruments; empty = any
+    public String8[] ProductGroupRoots = [];   // e.g. the roots of the strategy's instruments; empty = any
 
     public readonly bool IsMatch(in HolidayEvent holidayEvent) =>
         ProductGroupRoots.Length == 0 || Array.IndexOf(ProductGroupRoots, holidayEvent.ProductGroupRoot) >= 0;
@@ -99,7 +95,7 @@ public static class CmeTradingSchedules
                 foreach (JsonElement groupElement in schedule.GetProperty("applicableGlobexGroupCodes").EnumerateArray())
                 {
                     string productGroupRoot = groupElement.GetString() ?? "";
-                    if (productGroupRoot.Length is 0 or > 4)
+                    if (productGroupRoot.Length is 0 or > 8)
                         continue;
                     HolidayEvent holidayEvent = new() { ProductGroupRoot = productGroupRoot, EndTimestamp = resumeTimestamp };
                     holidayEvent.CalendarEventHeader.Timestamp = stopTimestamp;

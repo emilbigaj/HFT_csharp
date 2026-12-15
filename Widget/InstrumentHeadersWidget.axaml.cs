@@ -19,7 +19,7 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private InstrumentHeader256 _header256;
+    private InstrumentHeader _instrumentHeader;
 
     public int InstrumentHeaderId { get; }
     public string Symbol { get; }
@@ -58,13 +58,13 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
 
     public string Currency { get; private set; } = "";
 
-    public WidgetInstrumentHeader(int headerId, in InstrumentHeader256 header256)
+    public WidgetInstrumentHeader(int headerId, in InstrumentHeader instrumentHeader)
     {
         InstrumentHeaderId = headerId;
         SymbolStrings symbols = ContextManager.ServerContext.GetSymbolStrings(headerId);
         Symbol = symbols.Symbol;
         ShortSymbol = symbols.ShortSymbol;
-        Update(in header256);
+        Update(in instrumentHeader);
     }
 
     /// What the workspace's principal holds of this instrument: nothing, the instrument (its data only) or a position in it.
@@ -77,40 +77,39 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     }
 
     /// Recomputes every cached value from the header and re-evaluates every binding.
-    public void Update(in InstrumentHeader256 header256)
+    public void Update(in InstrumentHeader instrumentHeader)
     {
-        _header256 = header256;
-        ref readonly InstrumentHeader header = ref _header256.AsInstrumentHeader();
-        Data.InstrumentType instrumentType = header.Definition.InstrumentType;
+        _instrumentHeader = instrumentHeader;
+        Data.InstrumentType instrumentType = _instrumentHeader.Definition.InstrumentType;
 
         InstrumentType = instrumentType.ToString();
-        InstrumentId = header.InstrumentId == -1 ? null : header.InstrumentId;
-        ExchangeInstrumentId = header.Definition.ExchangeInstrumentId;
-        CoreGroupId = header.CoreGroupId;
-        Exchange = header.Definition.Exchange.ToString();
-        Root = header.Definition.Root.ToString();
-        TickSize = (decimal)header.TickSize;
-        TickValue = header.TickValue;
-        PointValue = header.Definition.PointValue;
-        InverseTickSize = header.InverseTickSize;
-        TradingStatus = header.TradingStatus.ToString();
-        Currency = header.Definition.Currency.ToString();
-        Multiplier = header.Definition.Multiplier;
-        TickBands = NewTickBandsText(in header256.TickBands, header.TickSize);
+        InstrumentId = _instrumentHeader.State.InstrumentId == -1 ? null : _instrumentHeader.State.InstrumentId;
+        ExchangeInstrumentId = _instrumentHeader.Definition.ExchangeInstrumentId;
+        CoreGroupId = _instrumentHeader.State.CoreGroupId;
+        Exchange = _instrumentHeader.Definition.Exchange.ToString();
+        Root = _instrumentHeader.Definition.Root.ToString();
+        TickSize = (decimal)_instrumentHeader.State.TickSize;
+        TickValue = _instrumentHeader.TickValue;
+        PointValue = _instrumentHeader.Definition.PointValue;
+        InverseTickSize = _instrumentHeader.State.InverseTickSize;
+        TradingStatus = _instrumentHeader.State.TradingStatus.ToString();
+        Currency = _instrumentHeader.Definition.Currency.ToString();
+        Multiplier = _instrumentHeader.Definition.Multiplier;
+        TickBands = NewTickBandsText(in ContextManager.ServerContext.GetTickBands(_instrumentHeader.Definition.TickRuleType).GetReadonlyRef(), _instrumentHeader.State.TickSize);
 
         Contract = ""; LastTradeDate = ""; FirstPositionDate = ""; StrikePrice = null; OptionType = "";
         Leg0 = ""; Leg1 = ""; Leg2 = ""; Leg3 = ""; Leg4 = ""; Leg5 = "";
 
         if (instrumentType == Data.InstrumentType.Future)
         {
-            ref readonly FutureDefinition future = ref _header256.AsFuture().Future;
+            ref readonly FutureDefinition future = ref _instrumentHeader.AsFuture().Future;
             Contract = future.Contract.ToString();
             LastTradeDate = future.LastTradeTimestamp.ToDateString();
             FirstPositionDate = future.FirstPositionTimestamp == Timestamp.MinValue ? "" : future.FirstPositionTimestamp.ToDateString();
         }
         else if (instrumentType == Data.InstrumentType.Spread)
         {
-            ref LeggedHeader leggedHeader = ref _header256.AsLegged();
+            ref LeggedHeader leggedHeader = ref _instrumentHeader.AsLegged();
             string[] legTexts = new string[] { "", "", "", "", "", "" };
             int legIndex = 0;
             foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
@@ -121,7 +120,7 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         }
         else if (instrumentType == Data.InstrumentType.Option)
         {
-            ref readonly OptionDefinition option = ref _header256.AsOption().Option;
+            ref readonly OptionDefinition option = ref _instrumentHeader.AsOption().Option;
             Contract = option.Contract.ToString();
             LastTradeDate = option.LastTradeTimestamp.ToDateString();
             StrikePrice = option.StrikePrice;
@@ -250,10 +249,10 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
     private void LoadAllHeaders()
     {
         _previousInstrumentIds = ContextManager.ServerContext.InstrumentIds;
-        foreach (InstrumentHeader256 header256 in _context.Primary.EnumerateInstrumentHeaders())
+        foreach (InstrumentHeader instrumentHeader in _context.Primary.EnumerateInstrumentHeaders())
         {
-            int instrumentHeaderId = header256.AsInstrumentHeader().InstrumentHeaderId;
-            WidgetInstrumentHeader widgetInstrumentHeader = new(instrumentHeaderId, in header256);
+            int instrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
+            WidgetInstrumentHeader widgetInstrumentHeader = new(instrumentHeaderId, in instrumentHeader);
             _allHeaders.Add(widgetInstrumentHeader);
             _headersById[instrumentHeaderId] = widgetInstrumentHeader;
         }
@@ -276,8 +275,8 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
                 int instrumentHeaderId = _context.Primary.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
                 if (_headersById.TryGetValue(instrumentHeaderId, out WidgetInstrumentHeader? widgetInstrumentHeader))
                 {
-                    InstrumentHeader256 header256 = _context.Primary.GetInstrumentHeader(instrumentHeaderId).Read();
-                    rowUpdates.Add(() => widgetInstrumentHeader.Update(in header256));
+                    InstrumentHeader instrumentHeader = _context.Primary.GetInstrumentHeader(instrumentHeaderId).Read();
+                    rowUpdates.Add(() => widgetInstrumentHeader.Update(in instrumentHeader));
                 }
             }
             catch { }
@@ -351,7 +350,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         bool isPositionAllocated = isAllocated && _context.Primary.PositionIds[instrumentId];
         contextMenu.Items.Add(new Separator());
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Order", "📝", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, _context.Primary.GetInstrument(instrumentId))), isPositionAllocated));
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Open Ladder", "🪜", () => this.AddToHost(LadderWidget.NewLadder(_context, instrumentId)), isAllocated));
+        contextMenu.Items.Add(WidgetMenus.NewOpenLadderMenuItem(this, _context, instrumentId, isAllocated));
     }
 
     private bool FilterRow(object item) => item is WidgetInstrumentHeader widgetInstrumentHeader && _columnRegexFilters.Matches(widgetInstrumentHeader);

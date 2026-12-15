@@ -27,10 +27,11 @@ internal sealed class TemplateStrategy0 : Strategy
     /// Quotes soybean off the soybean meal and oil of its contract month (or the next they list), up to maximumPosition lots either way.
     public void AddSoybeanCrush(Future soybean, int maximumPosition)
     {
-        // Step 1: the month's model and algo
+        // Step 1: the month's model and algo, and its limits in a backtest, so TryTarget clips to them
         Future soybeanMeal = GetFuture(s_exchange, "ZM", soybean.Contract);
         Future soybeanOil = GetFuture(s_exchange, "ZL", soybean.Contract);
         SoybeanCrush soybeanCrush = new SoybeanCrush(this, soybean, soybeanMeal, soybeanOil, maximumPosition);
+        SetRiskLimit(soybean, maxOrderQuantity: 1, maxPositionQuantity: maximumPosition);
 
         // Step 2: the events that run it: the books and the trading status on the strategy thread, the soybeans' flat-by, the soy
         // reports and the weather runs of the two models grain trades on, on the Clock thread

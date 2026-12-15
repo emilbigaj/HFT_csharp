@@ -2041,7 +2041,7 @@ the `Statistic` record before them, are gone. Port this version only.
     the book and trades if ever needed), 12, 13, 19, 21–23, 101, 102. MDP3's session high/low and high bid/low offer entries
     are therefore not published. Also not kept (2026-12-12): 14, 15, 20, 24–26 (volatility, delta, indicative close, the
     auction collars): no CME or stock data carries them.
-  - `ImpliedMatchingStatus` 200, `ShortSaleStatus` 201 (stocks only, never from CME), `TradingSessionChange` 202.
+  - `ImpliedMatchingStatus` 100, `ShortSaleStatus` 101 (stocks only, never from CME), `TradingSessionChange` 102, `TickSize` 103 (P80). **Moved from 200-203 on 2026-12-13**: never send a 200-203.
 - **Records.** Every one is `Pack = 1`, 64 bytes, `TickHeader` @0 with TickType 20 and its `GenericTickType`, and zeros in
   every byte you do not set. Each type has its own record (C# `<GenericTickType>Update`); the C++ may use one struct per shape
   as long as the bytes match:
@@ -2060,9 +2060,9 @@ the `Statistic` record before them, are gone. Port this version only.
       `TradingStatusReason` uint16 @38 (Databento's `StatusReason` numbers, in C# `Data/GenericTick.cs`). Leaving @38 zero
       is correct (none). **Your status message must zero bytes 33–63**; check that it does. (The 2026-12-09 version had
       `IsTrading`, `IsQuoting` and an action @33–@37: deleted on 2026-12-12, never send them.)
-    - `ImpliedMatchingStatusUpdate` (200): `IsImpliedMatching` bool @32.
-    - `ShortSaleStatusUpdate` (201): `ShortSaleStatus` uint8 @32 (P79). Stocks only.
-    - `TradingSessionChangeUpdate` (202): the header alone.
+    - `ImpliedMatchingStatusUpdate` (100): `IsImpliedMatching` bool @32.
+    - `ShortSaleStatusUpdate` (101): `ShortSaleStatus` uint8 @32 (P79). Stocks only.
+    - `TradingSessionChangeUpdate` (102): the header alone.
 - **TradingStatus.AuctionNoCancel = 5**: the window before an open when the exchange takes new orders but no change or
   cancel. `RiskLayer.MaySend` allows a create only in it (C# `Provider/RiskLayer.cs`); mirror that wherever the C++ gates on
   status (the rule is now a per-venue table: P79).
@@ -2121,7 +2121,8 @@ the `Statistic` record before them, are gone. Port this version only.
   - `AlgoBehaviourReason` (**renumbered 2026-12-13**; use these values, not the 2026-12-09 ones): Initializing 0,
     InvalidQuote 1, LiquidityGone 2, VolatilitySpike 3, BidAskForecast 4, DailyPriceBands 5, SessionOpen 6, SessionClose 7
     (was EndOfSession), WeekClose 8 (was EndOfWeek), Holiday 9, FlatBy 10, EconomicEvent 11, ReportEvent 12,
-    EarningsEvent 13, WeatherEvent 14, DailyStopLoss 15. A reader of a row written by the other numbering names the
+    EarningsEvent 13, WeatherEvent 14, DailyStopLoss 15, RollIn 16, RollOut 17 (the last two appended 2026-12-14; not
+    lockstep: an old reader leaves bits 16 and 17 unnamed). A reader of a row written by the other numbering names the
     reasons wrongly: deploy the C# and the C++ together.
 - **Layout.** `Pack = 1`, 192 bytes:
   - @0 `Header<OrderType>` (4 bytes, the type in the first);
@@ -2250,10 +2251,10 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Verification (C#):** Data, Provider, Simulator, Strategy, Testing, Widget, Mirror, Workspace, Calendar and Logging build.
   Not run in a sim.
 
-### P80. RESERVE: generic tick type 203 `TickSize` (C# `Data/GenericTick.cs`, `Provider/Server.cs`; Spec.md "No schedule"; 2026-12-13)
+### P80. RESERVE: generic tick type 103 `TickSize` (C# `Data/GenericTick.cs`, `Provider/Server.cs`; Spec.md "No schedule"; 2026-12-13)
 
-- **`GenericTickType.TickSize` = 203**, record `TickSizeUpdate` (64 bytes): `TickHeader` @0, `TickSize` double @32, the rest
-  zero. It is the instrument's grid from now on. A file and wire value: never reuse 203.
+- **`GenericTickType.TickSize` = 103** (was 203 until later on 2026-12-13), record `TickSizeUpdate` (64 bytes): `TickHeader` @0, `TickSize` double @32, the rest
+  zero. It is the instrument's grid from now on. A file and wire value: never reuse 103.
 - **Live sends none.** The C++ server reads definitions once at start and CME never changes a grid intraday (STIR halvings
   land in the Sunday gap). Nothing to write unless that changes. If the C++ ever does send one, the C# server's rule is:
   move `TickSize` and `InverseTickSize` together only when the value differs, publish the tick either way, and treat a
@@ -2263,6 +2264,94 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Front month:** unchanged live (CME's lead-month list, P47). A backtest now derives it from last-trade dates in
   `ServerSimulator.SetFrontMonths`; it can differ from CME's list in a contract's last days (accepted).
 - Must deploy after P73 (generic ticks), like P79.
+
+### P81. MUST PORT: a position order hands back to the strategy once reached (C# `Strategy/Algo.cs`, `Provider/Context.cs`; Spec.md "Position orders"; 2026-12-14)
+
+- Changes P72's algo rule. Before: at the target the algo sent an empty ladder (cancelling every order) and held there until
+  the target was cancelled. Now: the position order ends the first time the position equals the target, and from that same
+  pass the strategy's own targets run, as after a cancel. No wire or layout change.
+- `Algo.Target`, step 2: the position order is ended when any of these holds, and then the state is written `Done` and the
+  strategy's targets go to the zipper; otherwise the ladder runs and the state is written `Active`:
+  - the target row is not `Active` (none, or cancelled);
+  - the algo's own state row has confirmed this revision (`state.Seq >= target.Seq`) and says `Done`;
+  - the position now equals `TargetPositionQuantity`.
+- So a later fill that moves the position away does not restart it; only a new revision (a new or edited target) does. A
+  target the position already stands at ends at once. With no target the hot-path cost is unchanged (the first test).
+- The target is clipped to the strategy's own position limit on every pass: `GetTargetPositionQuantity(max)` =
+  `clamp(TargetPositionQuantity, -max, max)`, `max` = `MaxPositionQuantity` of the strategy's risk limit row; `IsReached` and
+  `NewTargets` take it. A target of 10 against a limit of 3 trades to 3 and ends there.
+- The GUI status text for a `Done` state on an `Active` target reads "#N: done at T, the strategy trades" (was "at T, holding
+  until cancelled"); C# only.
+- Deploy: with the strategies that run on the C++ library; no lockstep with the server.
+
+
+### P82. MUST PORT: an algo's new order carries its real ids before the risk clip (C# `Strategy/Algo.cs` `NewOrder`; Spec.md "Algo stop"; 2026-12-14)
+
+- The algo's Create template sets `ClientId` and `StrategyId` (the strategy's client id, both) beside `InstrumentId`; the
+  client's Create stamps the same values again, unchanged.
+- Why: `TryClipToRiskLimit` finds the reduce-only switch from the order's ids. With 0/0 it read strategy 0's switch, skipped
+  the reduce room, and the client then refused the full-size order `PositionNotReduced` (discarded), on every pass: under a
+  reduce-only switch an algo sent no new order at all. If the C++ algo builds its Create template with the instrument only,
+  it has the same bug.
+- No wire or layout change. Deploy: with the strategies that run on the C++ library.
+
+
+### P83. MUST PORT: the instrument row in two halves, tick bands once per rule, 8-character product groups (C# `Data/Instrument.cs`, `Provider/Context.cs`, `Execution/RateLimit.cs`, `Calendar/Holiday.cs`; Spec.md "Instrument rows", "Tick bands"; 2026-12-14)
+
+- **Why (the user's layout):** the row's first half is what the catalog fixes, its second what the server or the feed
+  writes, and a rule's tick bands are the same for every instrument on it (115,000 ES options on rule 17), so they are kept
+  once instead of in every row.
+- **`InstrumentHeaders` row, 256 bytes** (supersedes the offsets in P54, P73 and P74; the meaning of every field is
+  unchanged):
+
+  | Offset | Field | Bytes |
+  |---|---|---|
+  | @0 | `Header<InstrumentType>` (the row's real type: Future 51 etc.; was `Instrument` 50 on every row) | 4 |
+  | @4 | `Currency` | 1 |
+  | @5 | `TickRuleType` | 1 |
+  | @6-@7 | reserved | 2 |
+  | @8 | `Exchange` (String8) | 8 |
+  | @16 | `Root` (String8) | 8 |
+  | @24 | `ProductGroupRoot` (**String8**, was String4) | 8 |
+  | @32 | `ExchangeInstrumentId` (int) | 4 |
+  | @36-@39 | reserved | 4 |
+  | @40 / @48 / @56 | `PointValue` / `Multiplier` / `DisplayFactor` (double) | 24 |
+  | @64-@127 | the type's definition: future (`LastTrade` @64, `FirstPosition` @72, `Contract` @80, `SettlementType` @88, `AssetClass` @89); option (`Strike` @64, `LastTrade` @72, `Contract` @80, option, exercise, settlement type @88-@90, `AssetClass` @91); stock; perpetual; spread (`LegCount` @64, reserved @68-@71, six 8-byte legs @72-@119) | 64 |
+  | @128 | `InstrumentHeaderId` / @132 `InstrumentId` (int) | 8 |
+  | @136 / @137 / @138 / @139 | `CoreGroupId` / `TradingStatus` / `ProductGroupId` / `IsImpliedMatching` | 4 |
+  | @140 / @144 | `UpperTicksBound` / `LowerTicksBound` (int; `INT32_MAX` / `INT32_MIN` none) | 8 |
+  | @148 | `TradingStatusTimestamp` | 8 |
+  | @156 / @164 | `TickSize` / `InverseTickSize` (double) | 16 |
+  | @172 / @181 / @190 | `ExchangeMakerFee` / `ExchangeTakerFee` / `ClearingFee` (9-byte `Fee`); @199 reserved | 28 |
+  | @200 | the type's state: future `IsFrontMonth`; option `UnderlyingInstrumentHeaderId` (int); stock `ShortSaleStatus`; perpetual funding rate @200, next funding @208, mark @216, index @224 | to @255 |
+
+  A pair and an index have nothing @64-@127 or @200. The C++ server builds each row this way from the CME definition:
+  bytes @0-@63 once, the future's or option's definition @64, then the state @128 with both bounds unbounded.
+- **Tick bands:** no longer in the row (they were its last 64 bytes, @192). A new shared array `<server>/TickBands`, created
+  **last** (after `ExchangeRates`; creation order is the Mirror's array id): 256 rows of 64 bytes, indexed by `TickRuleType`,
+  each up to eight `{ int FromTicks; int StepTicks }` as before. The C# server fills it at startup from
+  `<server>/TickRules/<rule>.tickrule`, one static JSON `{ "TickRuleType": "Rule1", "TickBands": [ { "FromTicks": ..., "StepTicks":
+  ... } ] }` per rule; a rule with no file is a fixed grid. The C++ server creates the array and writes each rule CME
+  defines (tag 6350's tables) into row `TickRuleType`; until it does, every row reads as a fixed grid, which is what every
+  future and spread is.
+- **`MessageEfficiency` row:** `ProductGroupRoot` is a String8 @52 (after the 4-byte `Header`, the timestamps and the four
+  tiers); `ProductGroupId` @60, `RawMessages` @64, `WeightedMessages` @68, `InverseQuantityTraded` @76, `QuantityTraded` @84,
+  `EMTWeightedMessages` @88; 96 bytes (was 92). The `.messageefficiency` files are JSON and load unchanged.
+- **`HolidayEvent` (calendar ring):** `ProductGroupRoot` is a String8 @88, in its former reserved bytes; `EndTimestamp` stays
+  @96, 104 bytes. Only Calendar.exe writes it.
+- **Lockstep:** see L20.
+
+### P84. PORT: the rest of the G20's currencies (C# `Data/Currency.cs`; Spec.md "Template server"; 2026-12-15)
+
+- **Was:** `Currency` ended at `CNY` = 18 (then `All` = 255).
+- **Now:** appended `INR` 19, `BRL` 20, `KRW` 21, `IDR` 22, `ARS` 23, `RUB` 24, `SAR` 25, `TRY` 26. Nothing moved; the
+  `ExchangeRates` array is already 32 rows, so no layout changes. No instrument pays in them yet. They exist so that every
+  G20 rate can have a `.exchangerate` file (the backtest template server holds one for each).
+- **Port:** append the same values to the C++ `Currency` enum and its name table. Until then a C++ server that finds
+  `INR.exchangerate` (or another new name) in its `ExchangeRates` folder refuses it. The production server's folder holds
+  none, so nothing breaks before the port.
+- **Lockstep:** none.
+
 
 ---
 
@@ -2488,6 +2577,19 @@ listed.
     - The C# LoggingServer no longer has a calendar thread.
   - **The currency enum.** `Currency` keeps `CNY = 18` and `All = 255`. Only the economic calendar uses them; no
     instrument or rate does. Reserve both numbers in the C++ enum, so that a later C++ currency does not reuse them.
+- **C39. 2026-12-15, the backtest's file reading and merge** (C# only, nothing to port; no wire, layout or deploy change).
+  `Data.TickQueueManager` fills each tick file's ring on a thread of its own, and `Data.TickMerge` finds the earliest
+  front by scanning a small array instead of a locked heap; `Tools/Collections/LockedArrayList.cs` is deleted. The merge
+  order is unchanged (`TickMergeKey`, P53; at an equal key the queue keyed first). See Spec.md "Backtest file reading and
+  merge".
+- **C40. 2026-12-15, a backtest's economic events come from `Z:\EconomicEvent`** (C# only, nothing to port; no ring,
+  layout or deploy change). In a backtest, `CalendarPublisher` reads `Z:\EconomicEvent\<yyyy-MM-dd>.economicevent` (a
+  JSON array of `EconomicEvent` per day, Forex Factory history 2024-01-02 to 2026-12-14) instead of the server's
+  `CalendarEvents/Economic`. Live Calendar.exe (C38) is unchanged. See Spec.md "Calendar", "Economic history".
+- **C41. 2026-12-15, every backtest server starts from a template server** (C# only, nothing to port; simulation only).
+  `Scenario.TemplateServerName` (default `CME_Template`) names a folder under `S:\Servers\Simulation`. `Scenario.Start`
+  copies in each of its files that the backtest's server lacks: fees for 495 CME Group roots, 21 exchange rates and 244
+  message-efficiency files. Live servers are untouched. The currencies it needs are P84. See Spec.md "Template server".
 
 ---
 
@@ -2609,6 +2711,14 @@ listed.
 - **L19. Algo behaviours (P75): the C++ server, every C# process on the box and every desk package together.**
   - Every C# context maps the new `AlgoStates` region, which an old C++ server never creates or resets at allocation.
   - The Mirror's layout hash changes (one more array), so old and new ends refuse each other.
+- **L20. Instrument rows in two halves (P83): the C++ server, every C# process on the box, Calendar.exe and every desk
+  package together, with fresh shared memory (remove the old `InstrumentHeaders`, `MessageEfficiency` and calendar regions
+  under `/dev/shm`).**
+  - Every field of the row moves, so an old reader of a new row, or the reverse, misreads everything after the definition.
+  - The Mirror's layout hash changes (the `MessageEfficiency` row grows to 96 bytes and the `TickBands` array is new), so old
+    and new ends refuse each other.
+  - Strategy code built on the library must rename: `InstrumentHeader256` is `InstrumentHeader`, `x.AsInstrumentHeader().Y`
+    is `x.Definition.Y` or `x.State.Y`, `instrument.Header.TickSize` is `instrument.Header.State.TickSize`.
 
 ---
 

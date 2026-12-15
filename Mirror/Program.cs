@@ -87,7 +87,7 @@ static ManualClient NewStandIn(string clientName, string principalName, FileSyst
     try
     {
         foreach (int instrumentId in manualClient.Context.InstrumentIds)
-            manualClient.GetInstrument(manualClient.Context.GetInstrument(instrumentId).Header.InstrumentHeaderId);
+            manualClient.GetInstrument(manualClient.Context.GetInstrument(instrumentId).Header.State.InstrumentHeaderId);
         foreach (int instrumentId in manualClient.Context.PositionIds)
             manualClient.GetPosition(instrumentId);
     }

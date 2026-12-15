@@ -24,6 +24,7 @@ public sealed class WidgetAlgo : INotifyPropertyChanged
     private AlgoState _algoState = new();
     private string _positionOrderStatusText = "";
 
+    public Instrument Instrument => _instrument;
     public string Symbol => _instrument.Symbol;
     public string ShortSymbol => _instrument.ShortSymbol;
     public int InstrumentId => _instrument.InstrumentId;
@@ -52,8 +53,8 @@ public sealed class WidgetAlgo : INotifyPropertyChanged
 
 /// Lists what the workspace strategy's algo is doing on each allocated instrument, refreshed every 250 ms: its risk switch, the
 /// behaviours the strategy's code labelled with their reasons (Pull(InvalidQuote) and the like), and its position order. Empty in a
-/// server workspace: strategy 0 has no algo. The right-click menu toggles columns on a header. UI thread and the refresh timer's
-/// thread; cold path.
+/// server workspace: strategy 0 has no algo. The right-click menu toggles columns on a header, and on a row opens a position
+/// order or the ladder for that instrument. UI thread and the refresh timer's thread; cold path.
 public sealed partial class AlgoWidget : UserControl, IWidget, IDisposable
 {
     private readonly WorkspaceContext _context;
@@ -125,14 +126,27 @@ public sealed partial class AlgoWidget : UserControl, IWidget, IDisposable
         });
     }
 
-    /// Fills the grid's right-click menu: column toggles on a header.
+    /// Fills the grid's right-click menu: column toggles on a header, the algo's items on a row.
     private void OnContextMenuOpened(object? sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu contextMenu)
             return;
         contextMenu.Items.Clear();
-        if (AlgosGrid.GetDataGridHit(_lastPointerPosition).IsColumnHeader)
+
+        DataGridHit dataGridHit = AlgosGrid.GetDataGridHit(_lastPointerPosition);
+        if (dataGridHit.IsColumnHeader)
             contextMenu.AddColumnVisibilityMenuItems(AlgosGrid);
+        else if (dataGridHit.RowItem is WidgetAlgo widgetAlgo)
+            AddAlgoMenuItems(contextMenu, widgetAlgo);
+    }
+
+    /// The algo's title, a position order for its algo to work, and the ladder.
+    private void AddAlgoMenuItems(ContextMenu contextMenu, WidgetAlgo widgetAlgo)
+    {
+        contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetAlgo.ShortSymbol));
+        contextMenu.Items.Add(new Separator());
+        contextMenu.Items.Add(WidgetMenus.NewPositionOrderMenuItem(this, _context, widgetAlgo.Instrument));
+        contextMenu.Items.Add(WidgetMenus.NewOpenLadderMenuItem(this, _context, widgetAlgo.InstrumentId));
     }
 
     public string? SaveStateJson() => DataGridWidgetState.NewStateJson(AlgosGrid);

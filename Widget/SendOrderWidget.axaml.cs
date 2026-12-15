@@ -732,6 +732,14 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     private void OnPriceDown(object? sender, RoutedEventArgs e) => _viewModel.AdjustTicks(-1);
     private void OnQtyUp(object? sender, RoutedEventArgs e) => _viewModel.AdjustQuantity(1);
     private void OnQtyDown(object? sender, RoutedEventArgs e) => _viewModel.AdjustQuantity(-1);
+    private void OnTargetPositionQuantityUp(object? sender, RoutedEventArgs e) => _viewModel.TargetPositionQuantity++;
+    private void OnTargetPositionQuantityDown(object? sender, RoutedEventArgs e) => _viewModel.TargetPositionQuantity--;
+    private void OnQuantityPerLevelUp(object? sender, RoutedEventArgs e) => _viewModel.QuantityPerLevel++;
+    private void OnQuantityPerLevelDown(object? sender, RoutedEventArgs e) => _viewModel.QuantityPerLevel--;
+    private void OnTicksFromUp(object? sender, RoutedEventArgs e) => _viewModel.TicksFrom++;
+    private void OnTicksFromDown(object? sender, RoutedEventArgs e) => _viewModel.TicksFrom--;
+    private void OnCreepIntervalSecondsUp(object? sender, RoutedEventArgs e) => _viewModel.CreepIntervalSeconds++;
+    private void OnCreepIntervalSecondsDown(object? sender, RoutedEventArgs e) => _viewModel.CreepIntervalSeconds--;
 
     private void OnSendCreateClick(object? sender, RoutedEventArgs e)
     {

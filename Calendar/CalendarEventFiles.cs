@@ -33,13 +33,44 @@ public static class CalendarEventFiles
     /// line is skipped; any other line that does not parse throws, naming the file and line.
     public static List<TEvent> ReadVersions<TEvent>(FileSystemPath serverDirectoryPath, Timestamp firstDay, Timestamp endDay) where TEvent : unmanaged, ICalendarEvent<TEvent>
     {
-        // Step 1: the type's day files in range, by the date in their names
         List<TEvent> _calendarEvents = new();
-        string directoryPath = GetDirectoryPath(serverDirectoryPath, TEvent.CalendarEventType);
-        if (!Directory.Exists(directoryPath))
-            return _calendarEvents;
+        foreach (string filePath in GetDayFilePaths(GetDirectoryPath(serverDirectoryPath, TEvent.CalendarEventType), "*.calendarevent", firstDay, endDay))
+            ReadFile(filePath, _calendarEvents);
+        return _calendarEvents;
+    }
+
+    /// Every event in a folder of whole-file JSON day files, <yyyy-MM-dd>.<type>event (Z:\EconomicEvent\2026-11-12.economicevent), for the
+    /// days from firstDay up to, not including, endDay, day by day: a backtest's history (see Spec.md "Calendar"). A file that does not parse throws, naming it.
+    public static List<TEvent> ReadJsonDayFiles<TEvent>(FileSystemPath directoryPath, Timestamp firstDay, Timestamp endDay) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    {
+        List<TEvent> _calendarEvents = new();
+        foreach (string filePath in GetDayFilePaths(directoryPath, $"*.{TEvent.CalendarEventType.ToString().ToLowerInvariant()}event", firstDay, endDay))
+        {
+            try
+            {
+                using JsonDocument jsonDocument = JsonDocument.Parse(File.ReadAllText(filePath));
+                foreach (JsonElement jsonElement in jsonDocument.RootElement.EnumerateArray())
+                {
+                    TEvent calendarEvent = Json.Deserialize<TEvent>(jsonElement.GetRawText());
+                    CalendarEvents.GetHeader(ref calendarEvent).Header = new(TEvent.CalendarEventType);
+                    _calendarEvents.Add(calendarEvent);
+                }
+            }
+            catch (JsonException jsonException)
+            {
+                throw new InvalidDataException($"CalendarEventFiles.ReadJsonDayFiles: {filePath} is not a JSON array of {TEvent.CalendarEventType} events: {jsonException.Message}; correct or delete the file", jsonException);
+            }
+        }
+        return _calendarEvents;
+    }
+
+    // A folder's day files matching the pattern, for the days from firstDay up to, not including, endDay, by the date in their names
+    private static List<string> GetDayFilePaths(string directoryPath, string searchPattern, Timestamp firstDay, Timestamp endDay)
+    {
         List<(Timestamp Day, string FilePath)> _dayFiles = new();
-        foreach (string filePath in Directory.EnumerateFiles(directoryPath, "*.calendarevent"))
+        if (!Directory.Exists(directoryPath))
+            return new List<string>();
+        foreach (string filePath in Directory.EnumerateFiles(directoryPath, searchPattern))
         {
             bool isDayFile = DateTime.TryParseExact(Path.GetFileNameWithoutExtension(filePath), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out DateTime fileDate);
             Timestamp fileDay = Timestamp.FromDateTime(fileDate);
@@ -47,11 +78,7 @@ public static class CalendarEventFiles
                 _dayFiles.Add((fileDay, filePath));
         }
         _dayFiles.Sort((first, second) => first.Day.CompareTo(second.Day));
-
-        // Step 2: each file's lines
-        foreach ((Timestamp _, string filePath) in _dayFiles)
-            ReadFile(filePath, _calendarEvents);
-        return _calendarEvents;
+        return _dayFiles.ConvertAll(dayFile => dayFile.FilePath);
     }
 
     /// The latest version of every filed event: the one first seen last.

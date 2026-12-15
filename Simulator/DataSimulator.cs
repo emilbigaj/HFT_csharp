@@ -128,7 +128,7 @@ public class DataSimulator
         // Step 1: our events, and the records they caused
         Timestamp scanBegin = Clock.Begin.AddDays(-1);
         string symbol = history.Symbology.Symbol;
-        double tickSize = _exchangeSimulator.GetInstrument(instrumentId).InstrumentDetails.TickSize;
+        double tickSize = _exchangeSimulator.GetInstrument(instrumentId).TickSize;
         System.Collections.Generic.List<OwnOrderEvent> ownOrderEvents = OwnOrderAudit.ReadOwnOrderEvents(OwnOrderAuditDirectoryPaths, symbol, tickSize, scanBegin, Clock.End);
         OwnOrderFilter ownOrderFilter = OwnOrderFilter.FromTickHistory(history, scanBegin, Clock.End, ownOrderEvents, messageCapacity);
 
