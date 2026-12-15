@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-15 — A live server refuses to start without its Calendar
+
+- `Provider/Allocate.cs`: `CalendarHeader { int CalendarProcessId }` (4 bytes), posted in the letterbox `<server>/CalendarHeader`.
+- `Calendar/Program.cs`: Calendar starts first. It posts its process id (a second Calendar for the server is refused),
+  then waits for the server's header and attaches. It still exits with the server.
+- `Provider/Context.cs`: in realtime, `ServerContext.Connect` calls `ThrowIfCalendarNotRunning` before posting the server
+  header. It reads the box, releases it, and throws unless the process is alive. Backtests are not checked.
+- Why: the user's. A live server must not trade without the calendar.
+- Breaks: the start order. Live is now Calendar, then the server, every time. C++ P85 ports the check to CmeServer.
+- Verified on Windows: no Calendar refused; a dead pid refused; a second Calendar refused; the real Calendar first lets
+  the server start; once it is killed, the next start is refused. Spec.md "Calendar".
+
 ## 2026-12-15 — Every backtest server starts from the CME_Template server
 
 - `Strategy/Scenario.cs`: `TemplateServerName` (default `"CME_Template"`). In simulation, before `BuildSimulation`,

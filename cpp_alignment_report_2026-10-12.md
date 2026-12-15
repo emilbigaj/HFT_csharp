@@ -2352,6 +2352,31 @@ the `Statistic` record before them, are gone. Port this version only.
   none, so nothing breaks before the port.
 - **Lockstep:** none.
 
+### P85. MUST PORT: a live server refuses to start unless its Calendar is running (C# `Provider/Allocate.cs`, `Provider/Context.cs`, `Calendar/Program.cs`; Spec.md "Calendar"; 2026-12-15)
+
+- **Was:** Calendar.exe started after the server, attaching to its posted header, and refused to start without one.
+  Nothing made the server wait for it.
+- **Now (the user's):** Calendar.exe starts first. It posts its process id in a new letterbox, `<server>/CalendarHeader`.
+  The region name is path-joined like `ServerHeader`'s, so it ends in `CalendarHeaderLetterBox`.
+  - The record is `CalendarHeader { int32 CalendarProcessId @0 }`, 4 bytes, packed. It sits behind the usual letterbox
+    header.
+  - Calendar then waits for the server's header, attaches, and still exits with the server.
+- **Port:** in the C++ server's start, in realtime only, before posting the server header (C# does it at the top of
+  `ServerContext.Connect`):
+  1. Open `<server>/CalendarHeader` read-only.
+  2. Peek it: an empty box reads 0.
+  3. Close it at once. The region must disappear with its last user, so that a Calendar started after a crash finds it
+     empty.
+  4. Refuse to start, with a message telling the operator to start `Calendar <ServerName>` first, unless the process is
+     alive (`kill(pid, 0)`; 0 and below are not alive).
+  - Calendar's own side is C#, nothing to port.
+  - Check one thing on your side: Calendar now opens `<server>/ServerHeader` before the server exists and waits on it.
+    That is already true of any client started early, but confirm the C++ server's create-or-open keeps an existing
+    region instead of replacing it.
+- **Deploy:** once the C++ server has the check, the box's start order is Calendar.exe, then CmeServer, on every
+  restart. The deployed C# must include this Calendar.exe, or no CmeServer can start.
+- **Lockstep:** deploy with a Calendar.exe from C# 94a8148 or later plus this commit, in the L20 window (P73/P79/P75/P83).
+
 
 ---
 

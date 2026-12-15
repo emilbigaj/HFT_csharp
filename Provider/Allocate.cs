@@ -206,6 +206,14 @@ public struct CoreGroup()
 }
 
 
+// The live calendar's process, posted by Calendar.exe in the letterbox <server>/CalendarHeader before the server starts; a
+// realtime server refuses to start unless it names a live process (see Spec.md "Calendar"). WIRE: 4 bytes, mirrored by the C++ server.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct CalendarHeader()
+{
+    public int CalendarProcessId = 0;   // @0: Calendar.exe's process id; 0 none
+}
+
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct ServerHeader()

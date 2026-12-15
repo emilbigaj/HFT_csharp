@@ -4683,11 +4683,28 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
   Mirror kept the ring mapped. It then carries on after the newest entry. It skips any version the ring already holds,
   meaning one with the same bytes apart from `NicTimestamp`.
 
-**Calendar.exe** (`Calendar <ServerName>`) runs beside a live server.
-- It attaches read-only to the posted server header. It refuses to start if that process has exited, so start it after
-  the server.
+**Calendar.exe** (`Calendar <ServerName>`) runs beside a live server, and starts **before** it (the user, 2026-12-15).
+- At start it posts its process id in the letterbox `<server>/CalendarHeader` (`CalendarHeader`, `Provider/Allocate.cs`:
+  `CalendarProcessId` int @0, 4 bytes). If the box already names a live process, a second Calendar for the server is
+  refused.
+- It then waits for the server to post its header, and attaches read-only. If the posted header names a process that has
+  exited (a stale header that other processes still map), it stops.
+- **A realtime server refuses to start without it.** `ServerContext.Connect`, before posting the server header, opens the
+  box, reads `CalendarProcessId`, releases the box, and throws unless that process is alive. No Calendar at all reads 0.
+  Releasing at once matters: the box disappears with its last user, so a Calendar started after a crash finds it empty.
+  A backtest is not checked; its ServerSimulator publishes.
+- Start order live: Calendar, then the server. Each server restart needs a Calendar started first, because Calendar exits
+  with the server.
 - It alerts as `<server>/Calendar.alert` and runs the publisher on a realtime clock.
 - It exits when the server process exits.
+- Residual: the server checks only at its start. If Calendar dies later, the server keeps trading without calendar updates.
+  Calendar's own alerts stop with it.
+- Verified 2026-12-15 on Windows, in a scratch harness calling `ServerContext.Connect` in realtime mode:
+  - With no Calendar, the start was refused (process 0).
+  - With a box naming an exited process, it was refused, naming that process.
+  - The real Calendar.exe started first: a second Calendar was refused, and the server started.
+  - After that Calendar was killed, the next start was refused (process 0), because the box had gone with it.
+  - Not run on Linux, where the region goes when the last process holding its lock lets go.
 - A backtest needs no Calendar.exe. The ServerSimulator clears the rings, so an earlier run's entries are gone, and runs
   the publisher on the backtest's clock.
 
@@ -4790,7 +4807,7 @@ from the definition alone. `Future.FlatByTimestamp` forwards to it, and the beha
 - Backtests use today's weather timetable. Historical ECMWF timetable changes are not modelled.
 - Forex Factory has no ids. A moved release is a cancel of the old one and a new event.
 - Names of other countries' holidays are not looked up. They show as "Holiday".
-- Nothing starts Calendar.exe on the box yet. It has to be started beside the live server (see the C++ handoff, C38).
+- Nothing starts Calendar.exe on the box yet. It has to be started before the live server (see the C++ handoff, C38 and P85).
 
 **Verified** in a scratch harness against the real files saved on 2026-12-08: the NASS calendar, the 187 CME trading
 schedules, and one live Forex Factory download. 26 checks passed:
