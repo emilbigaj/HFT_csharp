@@ -2486,7 +2486,8 @@ the `Statistic` record before them, are gone. Port this version only.
   127. Before, C++ replaced per UTF-8 byte and C# per UTF-16 char, so a non-ASCII name keyed different regions (audit TLS-1).
 - **SIGTERM:** C# now registers `PosixSignalRegistration(SIGTERM)` -> `OnExit`, Cancel = false (exit 143 after the chain),
   always on Linux; SIGHUP stays conditional on not being ignored. Measured on .NET 10.0.1: without it SIGTERM exits 143
-  and ProcessExit never fires, so no exit action ran. C++ runs the chain on SIGTERM too (HFT_cpp finding 1).
+  and ProcessExit never fires, so no exit action ran. C++ runs the chain on SIGTERM too (HFT_cpp finding 1). Register it
+  unconditionally, even when SIGTERM was inherited ignored: .NET replaces that disposition before Main, so C# cannot see it.
 - **Exit codes, measured:** Ctrl+C with Cancel = false exits 130 after the chain; SIGTERM 143. Nothing in C# sets 1.
 - **Not lockstep.**
 

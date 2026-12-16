@@ -77,7 +77,6 @@ public class RiskLayer
     public Bitset64 ValidateInstrument(int strategyId, int instrumentId, Venue venue)
     {
         Bitset64 orderRejectedReasons = new Bitset64();
-        ref readonly ServerHeader serverHeader = ref _context.ServerHeader.GetReadonlyRef();
 
         bool isValidInstrumentId = instrumentId >= 0 && instrumentId < _context.InstrumentIds.Length;
         if (!isValidInstrumentId)

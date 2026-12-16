@@ -57,7 +57,7 @@ public sealed class LogEntryJsonConverter : JsonConverter<LogEntry>
     }
 }
 
-public class Logger : IDisposable
+public sealed class Logger : IDisposable
 {
     public bool ToConsole { get; set; } = false;
 
@@ -69,7 +69,7 @@ public class Logger : IDisposable
 
     public Timestamp Date { get; private set; } = Timestamp.MinValue;
 
-    protected BlockingCollection<LogEntry> LogQueue = new BlockingCollection<LogEntry>();
+    private readonly BlockingCollection<LogEntry> _logQueue = new BlockingCollection<LogEntry>();
 
     private readonly ManualResetEvent _finished = new ManualResetEvent(false);
 
@@ -96,7 +96,7 @@ public class Logger : IDisposable
 
         try
         {
-            LogQueue.Add(logEntry);
+            _logQueue.Add(logEntry);
         }
         catch (Exception exception)
         {
@@ -117,7 +117,7 @@ public class Logger : IDisposable
         return System.IO.Path.Combine(DirectoryPath, timestamp.ToDateString() + ".log");
     }
 
-    protected void WriteLoop()
+    private void WriteLoop()
     {
         StreamWriter? streamWriter = null;
 
@@ -132,7 +132,7 @@ public class Logger : IDisposable
 
         try
         {
-            foreach (LogEntry entry in LogQueue.GetConsumingEnumerable())
+            foreach (LogEntry entry in _logQueue.GetConsumingEnumerable())
             {
                 try
                 {
@@ -179,7 +179,7 @@ public class Logger : IDisposable
             return;
         }
 
-        LogQueue.CompleteAdding();
+        _logQueue.CompleteAdding();
 
         while (!_finished.WaitOne(1000))
         {
@@ -191,7 +191,7 @@ public class Logger : IDisposable
             _workerThread.Join(1000);
         }
 
-        LogQueue.Dispose();
+        _logQueue.Dispose();
         _finished.Dispose();
     }
 }

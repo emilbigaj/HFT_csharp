@@ -8,13 +8,13 @@ namespace Tools;
 // Atomic {state, epoch} in one word, for any byte-backed enum. The state lives in the low
 // byte; the epoch fills the high 56 bits and advances on EVERY transition, so no value in
 // the word's history ever repeats and a compare-exchange against a stale snapshot always
-// fails â€” a thread that slept through state changes cannot act on the world it remembers,
+// fails — a thread that slept through state changes cannot act on the world it remembers,
 // even if the state byte has cycled back to what it saw (ABA).
 //
-// Contract: one owner thread calls Store() with plain authority â€” it may overwrite a
+// Contract: one owner thread calls Store() with plain authority — it may overwrite a
 // concurrently successful TryTransition(), which is the intent (the owner's word is final).
 // Any thread may Load() and TryTransition() from a Snapshot it holds. The CAS must use the
-// snapshot taken when the evidence for the transition was observed â€” never a fresh Load(),
+// snapshot taken when the evidence for the transition was observed — never a fresh Load(),
 // which would adopt the new epoch and defeat the check.
 public struct AtomicEnum<TState> where TState : unmanaged, Enum
 {
@@ -72,7 +72,7 @@ public struct AtomicEnum<TState> where TState : unmanaged, Enum
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Store(TState state) => Volatile.Write(ref _word, Pack((_word >> StateBits) + 1, state));
 
-    // Any thread: transition only if the word still IS the snapshot â€” same state, same
+    // Any thread: transition only if the word still IS the snapshot — same state, same
     // epoch. Returns false (and does nothing) if the world moved on since the snapshot.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryTransition(Snapshot snapshot, TState desired)

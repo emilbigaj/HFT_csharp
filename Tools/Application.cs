@@ -31,7 +31,7 @@ namespace Tools
             public void Cancel() => Volatile.Write(ref _action, null);
         }
 
-        public static ConcurrentQueue<ExitAction> Actions { get; } = new ConcurrentQueue<ExitAction>();
+        private static readonly ConcurrentQueue<ExitAction> s_actions = new ConcurrentQueue<ExitAction>();   // every registered exit action; any thread adds, OnExit runs them
 
         private static int s_exiting = 0;
         private static readonly ManualResetEventSlim s_exited = new ManualResetEventSlim(false);
@@ -150,7 +150,7 @@ namespace Tools
                 throw new ArgumentNullException(nameof(action));
 
             ExitAction exitAction = new ExitAction(name, priority, action);
-            Actions.Enqueue(exitAction);
+            s_actions.Enqueue(exitAction);
             return exitAction;
         }
 
@@ -169,7 +169,7 @@ namespace Tools
             Console.WriteLine("Application::OnExit() - Running cleanup actions...");
 
             // Snapshot the queue to an array so we can sort by priority.
-            ExitAction[] snapshot = Actions.ToArray();
+            ExitAction[] snapshot = s_actions.ToArray();
             ExitAction[] ordered = snapshot.OrderByDescending(exitAction => exitAction.Priority).ToArray();
 
             foreach (ExitAction act in ordered)

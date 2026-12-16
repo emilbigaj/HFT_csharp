@@ -26,7 +26,7 @@ public sealed class Telegram : IDisposable
     private static readonly TimeSpan SendInterval = TimeSpan.FromSeconds(3);
     private static readonly string Separator = Environment.NewLine + Environment.NewLine;
 
-    public Logger? Logger { get; set; }
+    public Logger? Logger { get; set; }   // where delivery failures go; none (or a failing one) means the console
 
     private readonly string _chatId;
     private readonly HttpClient _http;
@@ -76,7 +76,7 @@ public sealed class Telegram : IDisposable
         }
         catch (Exception exception)
         {
-            try { Logger?.Log("Telegram", exception); } catch { Console.WriteLine(exception); }
+            try { if (Logger is null) Console.WriteLine(exception); else Logger.Log("Telegram", exception); } catch { Console.WriteLine(exception); }
         }
     }
 
@@ -125,7 +125,7 @@ public sealed class Telegram : IDisposable
         }
         catch (Exception exception)
         {
-            try { Logger?.Log("Telegram", text, exception); } catch { Console.WriteLine(exception); }
+            try { if (Logger is null) Console.WriteLine(exception); else Logger.Log("Telegram", text, exception); } catch { Console.WriteLine(exception); }
         }
 
         Thread.Sleep(SendInterval);

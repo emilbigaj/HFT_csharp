@@ -4,6 +4,21 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — HFT_cpp's C# list from the audit triage (A20)
+
+- `Application`: the exit-action queue is private (`s_actions`); nothing outside used it.
+- `AtomicEnum.cs`: four em dashes that had been saved as mojibake are em dashes again.
+- `Logger` is sealed; its queue (`_logQueue`) and `WriteLoop` are private.
+- `Telegram`: with no Logger (or after Dispose clears it) a delivery failure goes to the console, as the comment always
+  said; before, it was dropped.
+- `RiskLayer.ValidateInstrument`: an unused `ServerHeader` read is gone (hot path; one load fewer, not measured).
+- Declined: skipping the SIGTERM registration when SIGTERM was inherited ignored. .NET installs its own SIGTERM handler
+  before Main (measured: under `trap "" TERM HUP`, sigaction already reports SIGTERM not ignored while SIGHUP still is),
+  so C# cannot see it; C++ registers SIGTERM unconditionally to match. No launcher we use ignores SIGTERM.
+- Verified on the box (ILink3, NewReleaseCheck on 3797903): only the loop thread is on the strategy core at FIFO 99, even
+  threads made later come up on 0-3; Ctrl+C runs the chain and exits 130; a stopped server ends the strategy 0.64 s later
+  with its alert.
+
 ## 2026-12-16 — A realtime strategy's loop gets its own thread; the main thread stays on housekeeping cores (P91)
 
 - Why: ILink3's NewReleaseCheck on the box ignored Ctrl+C and outlived its server. .NET gives each new thread the main
