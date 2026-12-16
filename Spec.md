@@ -4815,15 +4815,16 @@ does what the Calendar.exe text above says. Two processes:
 24/7 and files what changed on Z:. It knows no server: every server, live and backtest, reads the files.
 - **Every minute** it calls each source's `CalendarSource.DownloadChanges`, which downloads when due (Forex Factory every
   hour, NASS every day, CME's TradingSessionList.dat every hour, the weather buckets every 5 minutes; due once the
-  interval has passed since the last try, failed or not) and appends the new, amended and cancelled versions, stamped
-  with the time it saw them. It prints a line when it filed anything. Until 2026-12-16 (evening) it passed each whole
-  hour, which could not poll weather landings.
+  interval has passed since the last try, and at every pass while it is failing) and appends the new, amended and
+  cancelled versions, stamped with the time it saw them. It prints a line when it filed anything. Until 2026-12-16
+  (evening) it passed each whole hour, which could not poll weather landings.
 - **No repeats across restarts:** a source compares each download with the latest filed versions, read from the files at
   its first download, so a restart files nothing that is already there.
-- **Failures:** a failed download, or a failed write to Z:, alerts once per streak and retries at the next pass; a
-  failed write is not counted as filed, so the next try compares against the files again and files it then
-  (`_latestCalendarEvents` is reset). The streak flag is cleared only after a filed download, so a source whose download
-  works but whose filing keeps failing alerts once, not every try. One failing source does not stop the others.
+- **Failures:** a failed download, or a failed write to Z:, alerts once per streak and is tried again at every pass until
+  a download is filed; a failed write is not counted as filed, so the next try compares against the files again and
+  files it then (`_latestCalendarEvents` is reset). The streak flag is cleared only after a filed download, so a source
+  whose download works but whose filing keeps failing alerts once, not every try. One failing source does not stop the
+  others.
 - **Stale CME file:** `TradingSessionList.Download` throws when the file's last change is more than 3 days old (its
   last change is its last trade date's Friday close, and CME publishes the next file on Sunday), so a file CME stopped
   publishing alerts.
@@ -4887,15 +4888,19 @@ does what the Calendar.exe text above says. Two processes:
   - **States:** 21 PreOpen, 17 Open, 2 Halted, 26 PostClose, 4 Closed, 18 NotAvailableForTrading. Any other throws, so a new
     state is mapped rather than misread. These six were all the file held on 2026-12-13.
   - **A group's events:** each change, sorted by time (a line lists trade dates, and a day's states, out of time order); at
-    one instant the later trade date's state wins; a state equal to the one before is dropped. Groups in segment NONE (CME's
-    test groups) are skipped. `Name` is "ES PreOpen". Folder `ProductGroup/<root>`.
+    one instant the later trade date's state wins; a state equal to the one before is dropped. Test groups are skipped:
+    those in segment NONE, and those whose product complex (tag 1227) names TEST or AUTOCERT. Why the second: CME lists some
+    test groups on real segments ($E "TEST MINI S&P FUTURES" on 64, #C and #I on 88), open through the daily maintenance, so
+    until 2026-12-16 segment 64 opened at 22:01 UTC instead of 22:45 (found by ILink3). `Name` is "ES PreOpen". Folder
+    `ProductGroup/<root>`.
   - **A segment's events:** Open once any of its groups is PreOpen, Open, Halted or PostClose, Closed once none is (the iLink
     rule agreed with the CME server's session), decided once per instant so groups swapping at one time do not blink it.
     `Name` is "Segment 64 Open", `TradeDate` 0. Folder `MarketSegment/<id>`.
   - **Spans:** a group's runs from its first listed change to its last; a segment's over all its groups' changes.
   - **Folder:** `TradingSessionList.DirectoryPath`, default `Z:\SessionEvent\CME` (CME = Production): sessions are data,
     not a server's state. CalendarDownloader files them hourly; the publisher puts the allocated groups' and their
-    segments' into `<server>/SessionEvents` (2026-12-16). The CME server's own reader is still to come.
+    segments' into `<server>/SessionEvents` (2026-12-16). The CME server reads its served segments' folders itself, at start
+    and hourly, and refuses to start when one is missing or empty (ILink3, CME 75a8699).
   - **Verified 2026-12-15** on the weekly files of 11-22, 11-29 and 12-13, in a scratch harness:
     - ES in the 11-29 week gives the 15 changes of the recorded Databento status checked earlier (PreOpen Sunday 22:00 and
       weekdays 22:45, Open 23:00, Closed 22:00), each with its trade date and segment 64.

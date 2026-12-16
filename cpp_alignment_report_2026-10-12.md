@@ -2676,6 +2676,11 @@ listed.
   server allocates nothing for it. The Mirror opens it on both ends, after the other four rings, so its layout hash changes:
   box and desks deploy together. The `.sessionevent` layout the CME server's future reader reads is unchanged. See Spec.md
   "Calendar".
+- **C48. 2026-12-16, sessions skip test groups on real segments; a failing calendar source retries each pass** (C# only,
+  nothing to port). CalendarDownloader skips a group whose product complex (tag 1227) names TEST or AUTOCERT, so segment 64
+  no longer opens at 22:01 UTC in maintenance; the CME server's reader (CME 75a8699) needs no rule of its own, since it
+  reads the filed segments. A failed source is tried again at every one-minute pass. The box's CalendarDownloader
+  must be built from this commit or later. See Spec.md "Sessions", "CalendarDownloader".
 
 ---
 

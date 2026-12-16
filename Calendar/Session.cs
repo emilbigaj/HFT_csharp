@@ -7,6 +7,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Data;
 using Tools;
 
@@ -73,6 +74,10 @@ public static class TradingSessionList
     // Why 3 days: a file's last change is its last trade date's Friday close, and CME publishes the next on Sunday
     private static readonly Duration s_staleAfter = Duration.FromDays(3);
 
+    // A test product: its 1227 ProductComplex names TEST or AUTOCERT. Why: CME lists test groups on real segments ($E "TEST MINI S&P
+    // FUTURES" on 64), open through maintenance; counting them would open a segment then (ILink3's rule, see Spec.md "Sessions")
+    private static readonly Regex s_testProductComplexRegex = new(@"\bTEST\b|AUTOCERT", RegexOptions.IgnoreCase);
+
     /// The file's session events, downloaded now. Throws when it cannot be downloaded or read, or when its last change is more than
     /// 3 days before now: CME has not published the week's file.
     public static CalendarDownload<SessionEvent> Download(Timestamp now)
@@ -85,7 +90,7 @@ public static class TradingSessionList
     }
 
     /// Each group's changes and each segment's opens and closes, with each folder's span: a group's first change to its last, a
-    /// segment's over its groups'. Test groups (segment NONE) are skipped. Throws on a state it does not know.
+    /// segment's over its groups'. Test groups (segment NONE, or a TEST or AUTOCERT product complex) are skipped. Throws on a state it does not know.
     public static CalendarDownload<SessionEvent> FromText(string text)
     {
         // Step 1: each group's changes, widening its span
@@ -128,6 +133,8 @@ public static class TradingSessionList
                 case "1151":
                     _productGroupRoot = value;
                     break;
+                case "1227" when s_testProductComplexRegex.IsMatch(value):
+                    return new List<SessionEvent>();
                 case "75":
                     _tradeDate = ParseUtc(value, "yyyyMMdd");
                     break;

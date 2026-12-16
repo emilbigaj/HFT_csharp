@@ -4,6 +4,22 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Sessions skip test groups listed on real segments
+
+- Why: CME lists some test groups on real segments ($E "TEST MINI S&P FUTURES" on 64, #C and #I on 88), open through the
+  daily maintenance, so segment 64 opened at 22:01 UTC instead of 22:45. Found by ILink3 testing its reader on our files.
+- `Calendar/Session.cs`: a group whose product complex (tag 1227) names TEST or AUTOCERT is skipped, as segment NONE was.
+- History rebuilt in scratch (`sessionhistory/out5`): 179,082 events in 64,814 files; the 66 test groups' folders gone; 91
+  segment files differ, all on 2026-12-13..19 (CME's file), none built from Databento. `Z:\SessionEvent\CME` is not
+  replaced yet: it still holds the test groups until it is.
+
+## 2026-12-16 — CalendarSource: a failing source is tried again at every pass
+
+- Why: a failed source waited its full interval (NASS: a day) before the next try, and its alert flag was never cleared, so
+  a later outage never alerted. Both contradicted Spec.md "Failures".
+- `Calendar/CalendarSource.cs`: due at every one-minute pass while failing; the flag is cleared once a download is filed.
+  The alert texts say "tried again at each pass until it works".
+
 ## 2026-12-16 — Context.GetInstrumentHeaderByInstrumentId: one name for the id-to-header lookup
 
 - Why: five sites wrote the two lookups (an instrument's header id, then its header row) by hand.

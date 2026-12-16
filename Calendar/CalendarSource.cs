@@ -66,7 +66,7 @@ public sealed class CalendarSource<TEvent> where TEvent : unmanaged, ICalendarEv
     private readonly Func<Timestamp, CalendarDownload<TEvent>> _download;
     private List<TEvent>? _latestCalendarEvents;                 // the latest version of each filed event from the span on, read from the files at the first download
     private Timestamp _downloadTimestamp = Timestamp.MinValue;   // the last download tried
-    private bool _isFailing;                                     // the last download or filing failed, so the next failure is not raised again
+    private bool _isFailing;                                     // the last download or filing failed: tried again at each pass, and the next failure is not raised again
 
     public CalendarSource(FileSystemPath directoryPath, Duration downloadInterval, Func<Timestamp, CalendarDownload<TEvent>> download)
     {
@@ -76,11 +76,11 @@ public sealed class CalendarSource<TEvent> where TEvent : unmanaged, ICalendarEv
     }
 
     /// Downloads when due, files what changed and returns it; empty when not due or when the download or filing failed. A failure is
-    /// raised on Clock.Exception once per run of failures, and tried again when next due.
+    /// raised on Clock.Exception once per run of failures, and tried again at each pass until a download is filed.
     public List<TEvent> DownloadChanges(Timestamp now)
     {
-        // Step 1: due once the interval has passed since the last try
-        if (now - _downloadTimestamp < _downloadInterval)
+        // Step 1: due once the interval has passed since the last try, or at once while failing
+        if (!_isFailing && now - _downloadTimestamp < _downloadInterval)
             return new List<TEvent>();
         _downloadTimestamp = now;
 
@@ -93,7 +93,7 @@ public sealed class CalendarSource<TEvent> where TEvent : unmanaged, ICalendarEv
         catch (Exception exception)
         {
             if (!_isFailing)
-                Clock.OnException(new InvalidOperationException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: the download failed, tried again each {_downloadInterval} until it works: {exception.Message}", exception));
+                Clock.OnException(new InvalidOperationException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: the download failed, tried again at each pass until it works: {exception.Message}", exception));
             _isFailing = true;
             return new List<TEvent>();
         }
@@ -110,10 +110,11 @@ public sealed class CalendarSource<TEvent> where TEvent : unmanaged, ICalendarEv
         {
             _latestCalendarEvents = null;
             if (!_isFailing)
-                Clock.OnException(new IOException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: filing in {_directoryPath} failed, tried again each {_downloadInterval}: {exception.Message}", exception));
+                Clock.OnException(new IOException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: filing in {_directoryPath} failed, tried again at each pass until it works: {exception.Message}", exception));
             _isFailing = true;
             return new List<TEvent>();
         }
+        _isFailing = false;
 
         // Step 4: forget events before every span, which no later download changes. Why: a year of sessions would make each comparison slow
         _latestCalendarEvents.RemoveAll(latestCalendarEvent => CalendarEvents.GetReadonlyHeader(in latestCalendarEvent).Timestamp < calendarDownload.SpanStart);
