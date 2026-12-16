@@ -57,7 +57,7 @@ public class Server : IDisposable
     // off-thread writer on the same CCD, so the lock line stays CCD-resident.
     private readonly ExecutionLock[] _recvFromExchangeLocks = new ExecutionLock[8];
 
-    // Per-CoreGroup OrderTarget injection socket: off-thread cancels (client close on the listen thread, hub) EnqueueOrderTarget()
+    // Per-CoreGroup OrderTarget injection socket: the listen thread's close-out cancels EnqueueOrderTarget()
     // here, the ReadExecution(cg) thread reads and sends them, so it stays the sole order sender (see Spec.md "Socket close protocol").
     private readonly InProcessSocket<OrderTarget>?[] _orderTargetSockets = new InProcessSocket<OrderTarget>?[8];
 
@@ -191,8 +191,8 @@ public class Server : IDisposable
         _serverSocket.Listen();
     }
 
-    // Writer API for the injection socket (derives cg from the instrument). Off-thread cancels (listen thread, hub) call this
-    // instead of sending. A socket the reader fell a whole lap behind loses its oldest targets; IsClientReady's close-out sends them again.
+    // Writer API for the injection socket (derives cg from the instrument). The listen thread's close-out cancels call this
+    // instead of sending; a full socket makes it wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
     public void EnqueueOrderTarget(in OrderTarget orderTarget)
     {
         Instrument instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId);

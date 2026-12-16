@@ -2403,46 +2403,51 @@ the `Statistic` record before them, are gone. Port this version only.
 
 
 
-### P87. MUST PORT: the server's cancel injection queue is `InProcessSocket<OrderTarget>` (C# `Socket/InProcessSocket.cs`, `Provider/Server.cs`; Spec.md "The injection queue is the sockets' ring"; 2026-12-16, pushed 980b609; replaces C50)
+### P87. MUST PORT: the server's cancel injection queue is `InProcessSocket<OrderTarget>`; a full queue makes the writer wait (C# `Socket/InProcessSocket.cs`, `Provider/Server.cs`; Spec.md "The injection queue is the sockets' ring"; 2026-12-16, first pushed 980b609, amended to wait the same day; replaces C50)
 
-- **Was:** each side had its own queue for the cancels that the listen thread (a client closing) and the hub hand to a
-  CoreGroup thread. C#'s was a single-threaded `ByteQueue` that could hand over a half-written cancel (HFT_cpp's B20).
-  C++'s spins when full. C50 wrongly listed the C# fix as C# only.
+- **Was:** each side had its own queue for the cancels the listen thread hands to a CoreGroup thread when a client
+  closes. C#'s was a single-threaded `ByteQueue` that could hand over a half-written cancel (HFT_cpp's B20). C++'s spins
+  when full. C50 wrongly listed the C# fix as C# only. 980b609 overwrote the oldest value when full; the user then chose
+  waiting (2026-12-16), which is what C++ did before.
 - **Now:** one class in the Socket library, `InProcessSocket<T>` (`T` trivially copyable), and the server uses it.
   - **Constructor `(name, capacity)`:**
-    - The ring is `Protocol::GetAlignedEntryLength(sizeof(T)) * capacity` bytes, 64-byte aligned and zeroed, because the
-      ring reads sequence 0 as empty.
+    - The ring is `Protocol::GetAlignedEntryLength(sizeof(T)) * (capacity + 2)` bytes, 64-byte aligned and zeroed (the
+      ring reads sequence 0 as empty). **Why + 2:** the ring's last entry only ever holds the wrap marker, and each write
+      also clears the next entry's header, so N entries hold N − 2 unread values safely. Sized at `capacity`, a full ring
+      hung in C#'s test: the writer cleared the oldest unread value's header.
     - Over it sit one `WriteOnlySocket` and one `ReadOnlySocket`, through the sockets' view over a raw pointer, which frees
-      nothing.
-    - The destructor frees the ring.
-  - **Counts, one 192-byte block:**
+      nothing. The destructor frees the ring.
+  - **Counts, one 192-byte block (unchanged):**
     - `bool WriteLock` @64: the writers' spinlock;
-    - `int64 WrittenCount` @72: written by writers only, under the lock;
-    - `int64 ReadCount` @128: the reader only.
-
-    The padding keeps the count the reader polls on a cache line no other write touches.
+    - `int64 WrittenCount` @72: values written; writers only, under the lock;
+    - `int64 ReadCount` @128: values read; written by the reader only, read by a writer waiting for room.
   - **`Write(const T&)`, any thread:**
     1. take `WriteLock`;
-    2. write the value through the `WriteOnlySocket` (odd sequence, copy, even);
-    3. store-release `WrittenCount + 1`, after the write;
-    4. release the lock.
+    2. while `WrittenCount - load_acquire(ReadCount) == capacity`: sleep 1 ms (C# `Thread.Sleep(1)`; C++
+       `std::this_thread::sleep_for(1ms)`). Not a spin or a yield: the writer is the listen thread, normal priority on
+       the housekeeping cores it shares with Logging and the Mirror, and a full ring means the reader has stopped, so
+       speed gains nothing;
+    3. write the value through the `WriteOnlySocket` (odd sequence, copy, even);
+    4. store-release `WrittenCount + 1`, after the write;
+    5. release the lock.
   - **`TryRead(T&)`, the one reader thread:**
-    1. load-acquire `WrittenCount`; if it equals `ReadCount`, return false without touching the ring;
-    2. if the `ReadOnlySocket` reads `New`, copy the value out and return true;
-    3. otherwise set `ReadCount` to the count loaded in step 1 and return false.
-
-    Draining down to an empty ring before saving the count is what makes a write that lands mid-drain safe: either this
-    drain takes it, or its count bump is newer than the count saved, so the next call looks again.
-  - **No full check:** a writer a whole lap ahead overwrites the oldest unread values; the reader skips them, and the
-    close-out's retry (`IsClientReady`) sends them again. Delete the C++ spin-when-full.
+    1. `readCount = ReadCount` (plain: only this thread writes it); if `load_acquire(WrittenCount) == readCount`, return
+       false without touching the ring;
+    2. read the next entry through the `ReadOnlySocket`. It must be `New`: the count moved only after the value was
+       published, and no writer laps. If it is not, return false and leave `ReadCount` alone (no throw), so the next
+       call tries again rather than reading a value that is not there;
+    3. copy the value out, store-release `ReadCount = readCount + 1`, return true.
 - **Server:**
-  - One socket per execution CoreGroup (none for admin), with `OrdersCapacity` entries, named
+  - One socket per execution CoreGroup (none for admin), with `OrdersCapacity` values, named
     `<ServerName>.OrderTargets<coreGroupId>`.
-  - `EnqueueOrderTarget` writes to the socket of the instrument's CoreGroup.
+  - `EnqueueOrderTarget` writes to the socket of the instrument's CoreGroup. Its only caller is the listen thread
+    (`OnClientClosed` and `IsClientReady`, through `TryCloseOutOrders`).
   - `ReadExecution` drains it first on every pass: `while (TryRead(orderTarget)) SendServerOrderTarget(orderTarget);`.
-  - The sockets are destroyed after the server socket, once the listen thread (their writer) has stopped.
-- **Verify:** two writer threads and one reader, 5,000,000 values, every byte checked: 0 torn, 0 out of order, all read
-  (C#: 0; the old `ByteQueue`: 4,173 torn). Empty `TryRead` should cost about 0.5 ns (C# 0.53 ns; the ring alone 2.67 ns).
+  - The sockets are destroyed after the server socket. Nothing waits on the listen thread, so a writer's wait cannot
+    deadlock; the server's bounded join of the listen thread (C# `Join(500)`) bounds a shutdown while it waits.
+- **Verify:** three unpaced writers and one reader that pauses 50 ms every 200,000 values, 6,000,000 values, every byte
+  checked: 0 torn, 0 out of order, all read; then a 16-value ring with 60,000 values to hit the full boundary constantly.
+  C#: empty `TryRead` 0.37 ns (old queue 0.18 ns, same run), one write and read 13.7 ns, 0 B allocated.
 - **Not lockstep:** the memory is private to the server process, so nothing is shared with C#.
 
 ---

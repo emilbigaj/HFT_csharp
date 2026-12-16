@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — InProcessSocket: a full ring makes the writer wait
+
+- Why: the user chose waiting over overwriting the oldest unread cancel, so no cancel depends on the close-out's retry.
+- `Socket/InProcessSocket.cs`: the reader bumps `ReadCount` per value read; `Write` sleeps 1 ms while
+  `WrittenCount - ReadCount == capacity`; `TryRead` reads the next entry whenever the counts differ. The ring is sized
+  `capacity + 2` entries: the ring's last entry holds only the wrap marker, and each write clears the next entry's header.
+  `Provider/Server.cs`: comments only (the listen thread is the only writer; no "hub").
+- Found while testing: sized at `capacity`, a full ring hung (the writer cleared the oldest unread header).
+- Race test (scratch `ringrace`): 3 unpaced writers, a reader pausing 50 ms every 200,000, 6,000,000 values: 0 torn, 0 out
+  of order, all read; a 16-value ring, 60,000 values: the same. Benchmark (0 B allocated): empty check 0.37 ns (old queue
+  0.18 ns, same run), one write and read 13.7 ns.
+- Handoff: P87 amended (wait, capacity + 2) before HFT_cpp commits its port.
+
 ## 2026-12-16 — CalendarPublisher; the server, not Connect, checks for it; instrument id 16383 reserved
 
 - Why: ILink3's CmeServer now refuses to start without a `CalendarPublisher`, which C# did not have yet (P86, the user's
