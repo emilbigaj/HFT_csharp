@@ -16,21 +16,25 @@ public enum ContractEventType : byte
     FlatBy = 2,            // the last moment a market maker who never takes delivery may hold it (see Spec.md "Flat by")
 }
 
-/// One of an allocated future's own dates, from its header. Never filed: a backtest derives them from its own headers. 96 bytes.
+/// One of an allocated future's own dates, from its header. Never filed: a backtest derives them from its own headers. 64 bytes.
 /// Cold path.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 [method: MethodImpl(MethodImplOptions.AggressiveInlining)]
 public struct ContractEvent() : ICalendarEvent<ContractEvent>
 {
-    public CalendarEventHeader CalendarEventHeader = new(CalendarEventType.Contract);   // @0: Name "CL 2027-01 FlatBy"
-    public ContractEventType ContractEventType;  // @88
-    private byte _reserved0;                     // @89
+    public CalendarEventHeader CalendarEventHeader = new(CalendarEventType.Contract);   // @0
+    public ContractEventType ContractEventType;  // @24
+    private byte _reserved0;                     // @25
     private byte _reserved1;
-    private byte _reserved2;                     // @91
-    public int InstrumentId;                     // @92: the server's id, which lasts its run: safe because contract events are never filed
+    private byte _reserved2;                     // @27
+    public int InstrumentId;                     // @28: the server's id, which lasts its run: safe because contract events are never filed
+    public String8 Root;                         // @32: the future's root, "CL", for display
+    public ContractPeriod Contract;              // @40: its period, "2027-01", for display; @48-63 spare
 
     public static CalendarEventType CalendarEventType => CalendarEventType.Contract;
+
+    public readonly string GetSubdirectory() => "";
 
     /// The instrument and which date: a moved date is an amendment.
     public readonly bool IsSameEvent(in ContractEvent other) => InstrumentId == other.InstrumentId && ContractEventType == other.ContractEventType;
@@ -39,11 +43,11 @@ public struct ContractEvent() : ICalendarEvent<ContractEvent>
 /// Which contract dates a handler gets: each set left empty matches any value. Cold path.
 public struct ContractEventFilter() : ICalendarEventFilter<ContractEvent>
 {
-    public Bitset64<ContractEventType> ContractEventTypes = new();
+    public Bitset64 ContractEventTypes = new();   // bit n = ContractEventType n
     public Bitset64 InstrumentIds = new();   // e.g. the strategy's own positions (Context.PositionIds); empty = any
 
     public readonly bool IsMatch(in ContractEvent contractEvent) =>
-        ContractEventTypes.IsAnyOrContains(contractEvent.ContractEventType) && (InstrumentIds.IsEmpty || InstrumentIds[contractEvent.InstrumentId]);
+        ContractEventTypes.IsEmptyOrContains((int)contractEvent.ContractEventType) && InstrumentIds.IsEmptyOrContains(contractEvent.InstrumentId);
 }
 
 /// The allocated futures' dates, derived from their headers the same way live and in a backtest: their first position day (a
@@ -71,8 +75,7 @@ public sealed class ContractEventSource
         foreach (int instrumentId in _serverContext.InstrumentIds)
         {
             // Step 1: the instrument's header, if a future; one being written now is taken at the next pass
-            int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-            bool isFuture = _serverContext.GetInstrumentHeader(instrumentHeaderId).TryCopy(out InstrumentHeader instrumentHeader) && instrumentHeader.Definition.InstrumentType == InstrumentType.Future;
+            bool isFuture = _serverContext.GetInstrumentHeaderByInstrumentId(instrumentId).TryCopy(out InstrumentHeader instrumentHeader) && instrumentHeader.Definition.InstrumentType == InstrumentType.Future;
             if (!isFuture)
                 continue;
 
@@ -91,10 +94,9 @@ public sealed class ContractEventSource
                     continue;
 
                 // Step 3: the new or moved date
-                ContractEvent contractEvent = new() { ContractEventType = contractEventType, InstrumentId = instrumentId };
+                ContractEvent contractEvent = new() { ContractEventType = contractEventType, InstrumentId = instrumentId, Root = futureHeader.Definition.Root, Contract = futureHeader.Future.Contract };
                 contractEvent.CalendarEventHeader.Timestamp = timestamp;
                 contractEvent.CalendarEventHeader.NicTimestamp = derivedTimestamp == Timestamp.MinValue ? Timestamp.MinValue : now;
-                contractEvent.CalendarEventHeader.Name = $"{futureHeader.Definition.Root} {futureHeader.Future.Contract} {contractEventType}";
                 _changedContractEvents.Add(contractEvent);
                 derivedTimestamp = timestamp;
             }

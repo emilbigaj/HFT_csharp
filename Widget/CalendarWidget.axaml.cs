@@ -15,8 +15,8 @@ using Tools;
 
 namespace Widget;
 
-/// What a row shows beyond its event's header, by type: its kind, its impact (economic only), what it touches and its details.
-public readonly record struct CalendarEventColumns(string SubType, ImpactType? ImpactType, string Subject, string Details);
+/// What a row shows beyond its event's header, by type: its kind, its impact (economic only), its name, what it touches and its details.
+public readonly record struct CalendarEventColumns(string SubType, ImpactType? ImpactType, string Name, string Subject, string Details);
 
 /// One event's latest version as the calendar shows it: when, how long until, what kind, its name, what it touches and when it
 /// was last amended. Set on the widget's refresh timer thread; cold path.
@@ -29,7 +29,7 @@ public sealed class WidgetCalendarEvent : INotifyPropertyChanged
     private static readonly IBrush s_upcomingBrush = new ImmutableSolidColorBrush(Colors.Black);
 
     private CalendarEventHeader _calendarEventHeader;
-    private CalendarEventColumns _calendarEventColumns = new("", null, "", "");
+    private CalendarEventColumns _calendarEventColumns = new("", null, "", "", "");
     private Duration _countdown;   // the event's time less now; below zero once it has passed
     private bool _isNext;          // the first event at or after now (with any at the same time)
 
@@ -43,7 +43,7 @@ public sealed class WidgetCalendarEvent : INotifyPropertyChanged
     public string Type => CalendarEventType.ToString();
     public string SubType => _calendarEventColumns.SubType;
     public string Impact => ImpactType?.ToString() ?? "";
-    public string Name => _calendarEventHeader.Name.ToString();
+    public string Name => _calendarEventColumns.Name;
     public string Subject => _calendarEventColumns.Subject;
     public string Details => _calendarEventColumns.Details;
     public string Updated => _calendarEventHeader.NicTimestamp == Timestamp.MinValue ? "" : _calendarEventHeader.NicTimestamp.ToString("yyyy-MM-dd HH:mm");
@@ -158,7 +158,7 @@ public sealed class CalendarWidgetState
 /// a remote desk, whose Mirror copies the rings like any array. UI thread and the refresh timer's thread; cold path.
 public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
 {
-    private static readonly CalendarEventType[] s_calendarEventTypes = [CalendarEventType.Economic, CalendarEventType.Report, CalendarEventType.Holiday, CalendarEventType.Contract, CalendarEventType.Weather];
+    private static readonly CalendarEventType[] s_calendarEventTypes = [CalendarEventType.Economic, CalendarEventType.Report, CalendarEventType.Contract, CalendarEventType.Weather, CalendarEventType.Session];
 
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
@@ -216,27 +216,31 @@ public sealed partial class CalendarWidget : UserControl, IWidget, IDisposable
         CalendarRings calendarRings = new(context.Primary, Access.Read);
         _addRingRowsByType.Add(new CalendarRingRows<EconomicEvent>(calendarRings.EconomicEvents, NewEconomicColumns).AddRows);
         _addRingRowsByType.Add(new CalendarRingRows<ReportEvent>(calendarRings.ReportEvents, NewReportColumns).AddRows);
-        _addRingRowsByType.Add(new CalendarRingRows<HolidayEvent>(calendarRings.HolidayEvents, NewHolidayColumns).AddRows);
         _addRingRowsByType.Add(new CalendarRingRows<ContractEvent>(calendarRings.ContractEvents, NewContractColumns).AddRows);
         _addRingRowsByType.Add(new CalendarRingRows<WeatherEvent>(calendarRings.WeatherEvents, NewWeatherColumns).AddRows);
+        _addRingRowsByType.Add(new CalendarRingRows<SessionEvent>(calendarRings.SessionEvents, NewSessionColumns).AddRows);
 
         _refreshTimer = new WidgetRefreshTimer(nameof(CalendarWidget), 1000, Refresh);
     }
 
-    private static CalendarEventColumns NewEconomicColumns(EconomicEvent economicEvent) =>
-        new(economicEvent.EconomicEventType.ToString(), economicEvent.ImpactType, economicEvent.Currency.ToString(), $"Forecast {economicEvent.Forecast}, previous {economicEvent.Previous}");
+    // A holiday shows only its impact, title and currency: its type and values are a release's defaults
+    private static CalendarEventColumns NewEconomicColumns(EconomicEvent economicEvent) => economicEvent.ImpactType == ImpactType.Holiday
+        ? new("", economicEvent.ImpactType, economicEvent.Title.ToString(), economicEvent.Currency.ToString(), "")
+        : new(economicEvent.EconomicEventType.ToString(), economicEvent.ImpactType, economicEvent.Title.ToString(), economicEvent.Currency.ToString(), $"Forecast {economicEvent.Forecast}, previous {economicEvent.Previous}");
 
     private static CalendarEventColumns NewReportColumns(ReportEvent reportEvent) =>
-        new(reportEvent.ReportType.ToString(), null, reportEvent.Commodities.ToString(), "");
-
-    private static CalendarEventColumns NewHolidayColumns(HolidayEvent holidayEvent) =>
-        new("", null, holidayEvent.ProductGroupRoot.ToString(), $"until {holidayEvent.EndTimestamp.ToString("yyyy-MM-dd HH:mm")}");
+        new(reportEvent.ReportType.ToString(), null, "", string.Join(", ", Enumerable.Range(0, 64).Where(index => reportEvent.Commodities[index]).Select(index => ((Commodity)index).ToString())), "");
 
     private static CalendarEventColumns NewContractColumns(ContractEvent contractEvent) =>
-        new(contractEvent.ContractEventType.ToString(), null, "", "");
+        new(contractEvent.ContractEventType.ToString(), null, $"{contractEvent.Root} {contractEvent.Contract}", "", "");
 
     private static CalendarEventColumns NewWeatherColumns(WeatherEvent weatherEvent) =>
-        new(weatherEvent.WeatherModel.ToString(), null, $"{weatherEvent.RunTimestamp.Hour:00}z run", $"last data {weatherEvent.EndTimestamp.ToString("HH:mm")}");
+        new(weatherEvent.WeatherModel.ToString(), null, "", $"{weatherEvent.RunTimestamp.Hour:00}z run", $"last data {weatherEvent.EndTimestamp.ToString("HH:mm")}");
+
+    // A segment's change has no root and no trade date
+    private static CalendarEventColumns NewSessionColumns(SessionEvent sessionEvent) => sessionEvent.ProductGroupRoot == default
+        ? new(sessionEvent.TradingStatus.ToString(), null, $"Segment {sessionEvent.MarketSegmentId}", "", "")
+        : new(sessionEvent.TradingStatus.ToString(), null, sessionEvent.ProductGroupRoot.ToString(), $"segment {sessionEvent.MarketSegmentId}", $"trade date {sessionEvent.TradeDate.ToString("yyyy-MM-dd")}");
 
     /// Refreshes each ring's rows against now and posts them, in time order, to the grid through the filters.
     private void Refresh()

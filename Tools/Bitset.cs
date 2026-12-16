@@ -282,6 +282,15 @@ public struct Bitset64
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Overlaps(Bitset64 other) => (_bits & other._bits) != 0UL;
 
+    /// A copy with the bit at index set, for a set of enum values: new Bitset64().With((int)Commodity.Corn).With((int)Commodity.Wheat).
+    public readonly Bitset64 With(int index) => new(_bits | (1UL << index));
+
+    /// True when the set is empty (a filter's "any") or holds the bit at index.
+    public readonly bool IsEmptyOrContains(int index) => _bits == 0UL || (_bits & (1UL << index)) != 0UL;
+
+    /// True when the set is empty (a filter's "any") or shares a bit with other.
+    public readonly bool IsEmptyOrOverlaps(Bitset64 other) => _bits == 0UL || (_bits & other._bits) != 0UL;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsSubsetOf(Bitset64 other) => (_bits & ~other._bits) == 0UL;
 

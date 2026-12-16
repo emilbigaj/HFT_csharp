@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Provider;
 using Socket;
 using Tools;
@@ -14,23 +15,32 @@ public sealed class CalendarRings : IDisposable
 {
     public const int s_economicCapacity = 1024;   // a week of Forex Factory is about 130
     public const int s_reportCapacity = 256;      // the kept NASS releases are about 150 a year
-    public const int s_holidayCapacity = 1024;    // the server's product groups' breaks
     public const int s_contractCapacity = 256;    // three dates per allocated future, 64 at most
     public const int s_weatherCapacity = 1024;    // 17 runs a day
+    public const int s_sessionCapacity = 4096;    // an allocated group's week is about 25 changes, 64 groups and their segments
 
     public SharedArray<EconomicEvent> EconomicEvents { get; }
     public SharedArray<ReportEvent> ReportEvents { get; }
-    public SharedArray<HolidayEvent> HolidayEvents { get; }
     public SharedArray<ContractEvent> ContractEvents { get; }
     public SharedArray<WeatherEvent> WeatherEvents { get; }
+    public SharedArray<SessionEvent> SessionEvents { get; }
 
     public CalendarRings(Context context, Access access)
     {
-        EconomicEvents = context.NewSharedArray<EconomicEvent>(context.ServerName / "EconomicEvents", s_economicCapacity, access);
-        ReportEvents = context.NewSharedArray<ReportEvent>(context.ServerName / "ReportEvents", s_reportCapacity, access);
-        HolidayEvents = context.NewSharedArray<HolidayEvent>(context.ServerName / "HolidayEvents", s_holidayCapacity, access);
-        ContractEvents = context.NewSharedArray<ContractEvent>(context.ServerName / "ContractEvents", s_contractCapacity, access);
-        WeatherEvents = context.NewSharedArray<WeatherEvent>(context.ServerName / "WeatherEvents", s_weatherCapacity, access);
+        EconomicEvents = NewCalendarRing<EconomicEvent>(context, s_economicCapacity, access);
+        ReportEvents = NewCalendarRing<ReportEvent>(context, s_reportCapacity, access);
+        ContractEvents = NewCalendarRing<ContractEvent>(context, s_contractCapacity, access);
+        WeatherEvents = NewCalendarRing<WeatherEvent>(context, s_weatherCapacity, access);
+        SessionEvents = NewCalendarRing<SessionEvent>(context, s_sessionCapacity, access);
+    }
+
+    // One type's ring, <server>/<Type>Events. Throws unless the type is 64 or 128 bytes, the calendar's rule (see Spec.md "Calendar")
+    private static SharedArray<TEvent> NewCalendarRing<TEvent>(Context context, int capacity, Access access) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    {
+        int eventSize = Unsafe.SizeOf<TEvent>();
+        if (eventSize != 64 && eventSize != 128)
+            throw new InvalidOperationException($"CalendarRings.NewCalendarRing<{typeof(TEvent).Name}>: {eventSize} bytes, must be 64 or 128; pad the struct with StructLayout Size");
+        return context.NewSharedArray<TEvent>(context.ServerName / $"{TEvent.CalendarEventType}Events", capacity, access);
     }
 
     /// Empties every slot of every ring: a backtest's calendar starts from nothing, whatever an earlier run left mapped.
@@ -38,18 +48,18 @@ public sealed class CalendarRings : IDisposable
     {
         ClearSlots(EconomicEvents);
         ClearSlots(ReportEvents);
-        ClearSlots(HolidayEvents);
         ClearSlots(ContractEvents);
         ClearSlots(WeatherEvents);
+        ClearSlots(SessionEvents);
     }
 
     public void Dispose()
     {
         EconomicEvents.Dispose();
         ReportEvents.Dispose();
-        HolidayEvents.Dispose();
         ContractEvents.Dispose();
         WeatherEvents.Dispose();
+        SessionEvents.Dispose();
     }
 
     // Every slot of one ring back to unwritten

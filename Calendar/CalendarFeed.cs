@@ -115,9 +115,9 @@ public sealed class CalendarFeed
 
     public CalendarEventFeed<EconomicEvent, EconomicEventFilter> EconomicEvents { get; }
     public CalendarEventFeed<ReportEvent, ReportEventFilter> ReportEvents { get; }
-    public CalendarEventFeed<HolidayEvent, HolidayEventFilter> HolidayEvents { get; }
     public CalendarEventFeed<ContractEvent, ContractEventFilter> ContractEvents { get; }
     public CalendarEventFeed<WeatherEvent, WeatherEventFilter> WeatherEvents { get; }
+    public CalendarEventFeed<SessionEvent, SessionEventFilter> SessionEvents { get; }
 
     public CalendarFeed(Context context)
     {
@@ -125,9 +125,9 @@ public sealed class CalendarFeed
         CalendarRings calendarRings = new(context, Access.Read);
         EconomicEvents = new(calendarRings.EconomicEvents);
         ReportEvents = new(calendarRings.ReportEvents);
-        HolidayEvents = new(calendarRings.HolidayEvents);
         ContractEvents = new(calendarRings.ContractEvents);
         WeatherEvents = new(calendarRings.WeatherEvents);
+        SessionEvents = new(calendarRings.SessionEvents);
 
         // Step 2: read every minute on the clock thread
         new TickTocker(nameof(CalendarFeed), (int)ReadInterval.TotalMilliseconds, ReadNew);
@@ -138,8 +138,8 @@ public sealed class CalendarFeed
     {
         EconomicEvents.ReadNew();
         ReportEvents.ReadNew();
-        HolidayEvents.ReadNew();
         ContractEvents.ReadNew();
         WeatherEvents.ReadNew();
+        SessionEvents.ReadNew();
     }
 }

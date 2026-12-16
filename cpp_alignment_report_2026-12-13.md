@@ -25,6 +25,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P84 | `Currency` gains INR 19, BRL 20, KRW 21, IDR 22, ARS 23, RUB 24, SAR 25, TRY 26 (appended; no layout change) | PORT | none |
 | C41 | Every backtest server starts from the template server `S:\Servers\Simulation\CME_Template` (fees, exchange rates, message efficiency), copied by `Scenario` | NOTHING TO PORT (C# only) | none |
 | P85 | A live server refuses to start unless the letterbox `<server>/CalendarHeader` (`int32 CalendarProcessId @0`) names a live process; Calendar.exe starts first and posts it; read, release, `kill(pid,0)` | MUST PORT | with the L20 deploy |
+| P86 | The calendar check leaves `ServerContext.Connect`: a server that wants a calendar runs P85's check itself before posting its header (C# `Server.IsCalendarRequired`; CmeServer a setting of its own); Calendar.exe becomes `CalendarPublisher`, waits for any server header and exits with the server | MUST PORT | with the C# rename (agreed 2026-12-16, C# not built yet) |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

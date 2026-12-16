@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Data;
 using Provider;
 using Socket;
@@ -116,73 +117,55 @@ public sealed class CalendarEventWriter<TEvent> where TEvent : unmanaged, ICalen
 
 /// Publishes a server's calendar into its rings, the same class live and in a backtest: Calendar.exe runs it on a realtime clock,
 /// the ServerSimulator on the backtest's. At the clock's start it schedules every filed version from today on (in a backtest up to
-/// the run's end and the lead), each published at the later of a week before its event and when it was first seen; every hour it
-/// derives the allocated futures' dates and the weather runs, and live only first downloads each due source, filing what changed
-/// (see Spec.md "Calendar"). Holidays are published for the server's own product groups only. Cold path: the clock thread; in a
-/// backtest nothing allocates after the start but a new contract date's name.
+/// the run's end and the lead): economic, report and weather events, and the sessions of the allocated product groups and the market
+/// segments they trade in; each is published at the later of a week before its event and when it was first seen. Every hour it
+/// derives the allocated futures' dates; live it first schedules what CalendarDownloader filed since, in a backtest the sessions of a
+/// group allocated since (see Spec.md "Calendar"). Cold path: the clock thread; in a backtest nothing allocates after the start but a
+/// new contract date's name and a newly allocated group's sessions.
 public sealed class CalendarPublisher
 {
     public static Duration PublishLead { get; set; } = Duration.FromDays(7);
 
-    /// Where a backtest reads its economic events: Forex Factory's history as JSON day files, one folder for every server (see Spec.md "Calendar").
-    public static FileSystemPath EconomicEventDirectoryPath { get; set; } = @"Z:\EconomicEvent";
-
     private readonly ServerContext _serverContext;
     private readonly CalendarEventWriter<EconomicEvent> _economicEventWriter;
     private readonly CalendarEventWriter<ReportEvent> _reportEventWriter;
-    private readonly CalendarEventWriter<HolidayEvent> _holidayEventWriter;
     private readonly CalendarEventWriter<ContractEvent> _contractEventWriter;
     private readonly CalendarEventWriter<WeatherEvent> _weatherEventWriter;
-    private readonly CalendarSource<EconomicEvent> _economicEventSource;
-    private readonly CalendarSource<ReportEvent> _reportEventSource;
-    private readonly CalendarSource<HolidayEvent> _holidayEventSource;
+    private readonly CalendarEventWriter<SessionEvent> _sessionEventWriter;
+    private readonly Dictionary<string, int> _lineCountsByFilePath = new();   // each day file's lines read, every type's, so a read takes only the lines filed since
+    private readonly List<String8> _productGroupRoots = new();                 // the allocated groups, in the order first seen
+    private readonly List<byte> _marketSegmentIds = new();                     // the segments their sessions name, in the order first seen
+    private readonly List<SessionEvent> _sessionEvents = new();                // one pass's session versions; reused
     private readonly ContractEventSource _contractEventSource;
-    private readonly WeatherEventSource _weatherEventSource = new();
-    private readonly List<String8> _productGroupRoots = new();          // the server's product groups, set at the clock's start
-    private readonly List<HolidayEvent> _serverHolidayEvents = new();   // reused by ScheduleServerHolidays
-    private readonly Action<Timestamp> _onHour;                         // OnHour, made once so each hour's reminder allocates no delegate
+    private readonly Action<Timestamp> _onHour;                                // OnHour, made once so each hour's reminder allocates no delegate
+    private Timestamp _endDay = Timestamp.MaxValue;                            // the day files are read up to, not including: live none, in a backtest the day after its end and the lead
 
     public CalendarPublisher(ServerContext serverContext, CalendarRings calendarRings)
     {
         _serverContext = serverContext;
         _economicEventWriter = new(calendarRings.EconomicEvents);
         _reportEventWriter = new(calendarRings.ReportEvents);
-        _holidayEventWriter = new(calendarRings.HolidayEvents);
         _contractEventWriter = new(calendarRings.ContractEvents);
         _weatherEventWriter = new(calendarRings.WeatherEvents);
-        _economicEventSource = new(serverContext.DirectoryPath, Duration.FromHours(1), ForexFactory.Download);
-        _reportEventSource = new(serverContext.DirectoryPath, Duration.FromDays(1), Nass.Download);
-        _holidayEventSource = new(serverContext.DirectoryPath, Duration.FromDays(1), CmeTradingSchedules.Download);
+        _sessionEventWriter = new(calendarRings.SessionEvents);
         _contractEventSource = new(serverContext);
         _onHour = OnHour;
         Clock.Started += OnClockStarted;
     }
 
-    // At the clock's start (warm-up): the server's product groups, every filed version from today on, then the first hourly pass
+    // At the clock's start (warm-up): every filed version from today on, then the first hourly pass
     private void OnClockStarted(Timestamp now)
     {
-        // Step 1: the server's product groups, whose holidays are published
-        foreach (InstrumentHeader instrumentHeader in _serverContext.EnumerateInstrumentHeaders())
-        {
-            String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
-            if (!_productGroupRoots.Contains(productGroupRoot))
-                _productGroupRoots.Add(productGroupRoot);
-        }
+        // Step 1: the filed versions from the start of today, the same folders live and in a backtest
+        if (Clock.End != Timestamp.MaxValue)
+            _endDay = (Clock.End + PublishLead).Date.AddDays(1);
+        ScheduleFiledVersions(now);
 
-        // Step 2: the filed versions from the start of today; in a backtest up to the day after its end and the lead, economic events from the history folder
-        Timestamp endDay = Clock.End == Timestamp.MaxValue ? Timestamp.MaxValue : (Clock.End + PublishLead).Date.AddDays(1);
-        List<EconomicEvent> economicEvents = Clock.Mode == ClockMode.Realtime
-            ? CalendarEventFiles.ReadVersions<EconomicEvent>(_serverContext.DirectoryPath, now.Date, endDay)
-            : CalendarEventFiles.ReadJsonDayFiles<EconomicEvent>(EconomicEventDirectoryPath, now.Date, endDay);
-        _economicEventWriter.Schedule(economicEvents, now);
-        _reportEventWriter.Schedule(CalendarEventFiles.ReadVersions<ReportEvent>(_serverContext.DirectoryPath, now.Date, endDay), now);
-        ScheduleServerHolidays(CalendarEventFiles.ReadVersions<HolidayEvent>(_serverContext.DirectoryPath, now.Date, endDay), now);
-
-        // Step 3: the first hourly pass
+        // Step 2: the first hourly pass
         OnHour(now);
     }
 
-    // Every hour: the next hour's reminder first (so a failed pass does not end them), live the due downloads, then the derived dates and runs
+    // Every hour: the next hour's reminder first (so a failed pass does not end them), the versions filed since, then the derived dates
     private void OnHour(Timestamp now)
     {
         // Step 1: the next whole hour, within the run
@@ -190,28 +173,62 @@ public sealed class CalendarPublisher
         if (nextHour < Clock.End)
             Clock.AddReminder(new Reminder(nextHour, _onHour));
 
-        // Step 2: live only, each due source's changes, filed and scheduled. Why only live: a backtest replays what live filed
+        // Step 2: live the versions CalendarDownloader filed since; in a backtest only a newly allocated group's sessions. Why: a backtest's files are complete at its start
         if (Clock.Mode == ClockMode.Realtime)
-        {
-            _economicEventWriter.Schedule(_economicEventSource.DownloadChanges(now), now);
-            _reportEventWriter.Schedule(_reportEventSource.DownloadChanges(now), now);
-            ScheduleServerHolidays(_holidayEventSource.DownloadChanges(now), now);
-        }
+            ScheduleFiledVersions(now);
+        else
+            ScheduleSessionVersions(now);
 
         // Step 3: the derived ones
         _contractEventWriter.Schedule(_contractEventSource.DeriveChanges(now), now);
-        _weatherEventWriter.Schedule(_weatherEventSource.DeriveRuns(now), now);
     }
 
-    // Schedules the holidays of the server's product groups; the others' are filed for the backtests of other products
-    private void ScheduleServerHolidays(List<HolidayEvent> holidayEvents, Timestamp now)
+    // Schedules every type's versions filed from the start of today that no earlier read took
+    private void ScheduleFiledVersions(Timestamp now)
     {
-        _serverHolidayEvents.Clear();
-        foreach (HolidayEvent holidayEvent in holidayEvents)
-        {
-            if (_productGroupRoots.Contains(holidayEvent.ProductGroupRoot))
-                _serverHolidayEvents.Add(holidayEvent);
-        }
-        _holidayEventWriter.Schedule(_serverHolidayEvents, now);
+        ScheduleFiledVersions(_economicEventWriter, CalendarEventFiles.GetDirectoryPath(CalendarEventType.Economic), now);
+        ScheduleFiledVersions(_reportEventWriter, CalendarEventFiles.GetDirectoryPath(CalendarEventType.Report), now);
+        ScheduleFiledVersions(_weatherEventWriter, CalendarEventFiles.GetDirectoryPath(CalendarEventType.Weather), now);
+        ScheduleSessionVersions(now);
     }
+
+    // Schedules one folder's versions filed from the start of today that no earlier read took
+    private void ScheduleFiledVersions<TEvent>(CalendarEventWriter<TEvent> calendarEventWriter, FileSystemPath directoryPath, Timestamp now) where TEvent : unmanaged, ICalendarEvent<TEvent> =>
+        calendarEventWriter.Schedule(CalendarEventFiles.ReadVersions<TEvent>(directoryPath, now.Date, _endDay, _lineCountsByFilePath), now);
+
+    // Schedules the sessions of the allocated groups, then of the segments they trade in: live every folder's lines filed since, in a
+    // backtest only the folders of a group or segment new since the last pass
+    private void ScheduleSessionVersions(Timestamp now)
+    {
+        // Step 1: the groups allocated since
+        bool isRealtime = Clock.Mode == ClockMode.Realtime;
+        int readProductGroupCount = isRealtime ? 0 : _productGroupRoots.Count;
+        foreach (int instrumentId in _serverContext.InstrumentIds)
+        {
+            bool hasInstrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(instrumentId).TryCopy(out InstrumentHeader instrumentHeader);
+            String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
+            if (hasInstrumentHeader && productGroupRoot != default && !_productGroupRoots.Contains(productGroupRoot))
+                _productGroupRoots.Add(productGroupRoot);
+        }
+
+        // Step 2: their sessions, noting each segment they name
+        _sessionEvents.Clear();
+        for (int productGroupIndex = readProductGroupCount; productGroupIndex < _productGroupRoots.Count; productGroupIndex++)
+            _sessionEvents.AddRange(ReadSessionVersions(Path.Combine("ProductGroup", _productGroupRoots[productGroupIndex].ToString()), now));
+        int readMarketSegmentCount = isRealtime ? 0 : _marketSegmentIds.Count;
+        foreach (SessionEvent sessionEvent in _sessionEvents)
+        {
+            if (!_marketSegmentIds.Contains(sessionEvent.MarketSegmentId))
+                _marketSegmentIds.Add(sessionEvent.MarketSegmentId);
+        }
+
+        // Step 3: the segments' sessions
+        for (int marketSegmentIndex = readMarketSegmentCount; marketSegmentIndex < _marketSegmentIds.Count; marketSegmentIndex++)
+            _sessionEvents.AddRange(ReadSessionVersions(SessionEvent.GetMarketSegmentSubdirectory(_marketSegmentIds[marketSegmentIndex]), now));
+        _sessionEventWriter.Schedule(_sessionEvents, now);
+    }
+
+    // One group's or segment's session versions filed from the start of today that no earlier read took
+    private List<SessionEvent> ReadSessionVersions(string subdirectory, Timestamp now) =>
+        CalendarEventFiles.ReadVersions<SessionEvent>(TradingSessionList.DirectoryPath / subdirectory, now.Date, _endDay, _lineCountsByFilePath);
 }

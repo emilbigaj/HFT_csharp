@@ -8,20 +8,27 @@ using Tools;
 
 namespace Calendar;
 
-/// The calendar's files under a server: CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent, one per downloaded type and UTC day of the
+/// The calendar's files: under a type's folder, each event's GetSubdirectory(), then <yyyy-MM-dd>.<type>event, one per UTC day of the
 /// event, a JSON line per version, only ever appended, so a backtest replays each version when live first saw it (see Spec.md
-/// "Calendar"). Contract and weather events are derived, never filed. Cold path: Calendar.exe live, the publisher's start in a
-/// backtest; allocates freely.
+/// "Calendar"). Each type has one folder that live appends to and backtests read, Z:\EconomicEvent, Z:\ReportEvent; sessions under
+/// TradingSessionList.DirectoryPath. Contract and weather events are derived, never filed. Cold path: Calendar.exe live, the
+/// publisher's start in a backtest; allocates freely.
 public static class CalendarEventFiles
 {
-    /// A type's folder under the server's.
-    public static FileSystemPath GetDirectoryPath(FileSystemPath serverDirectoryPath, CalendarEventType calendarEventType) =>
-        serverDirectoryPath / "CalendarEvents" / calendarEventType.ToString();
+    /// The root of every type's folder, the same for live and backtests (see Spec.md "Calendar").
+    public static FileSystemPath DirectoryPath { get; set; } = @"Z:\";
+
+    /// A type's folder: Z:\EconomicEvent, Z:\ReportEvent.
+    public static FileSystemPath GetDirectoryPath(CalendarEventType calendarEventType) => DirectoryPath / $"{calendarEventType}Event";
+
+    /// A type's day-file extension: "economicevent", "sessionevent".
+    public static string GetFileExtension<TEvent>() where TEvent : unmanaged, ICalendarEvent<TEvent> =>
+        $"{TEvent.CalendarEventType.ToString().ToLowerInvariant()}event";
 
     /// Appends each version to its day file, first cutting a torn last line a crash mid-append left.
-    public static void Append<TEvent>(FileSystemPath serverDirectoryPath, List<TEvent> calendarEvents) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    public static void Append<TEvent>(FileSystemPath directoryPath, List<TEvent> calendarEvents) where TEvent : unmanaged, ICalendarEvent<TEvent>
     {
-        foreach (IGrouping<string, TEvent> dayCalendarEvents in calendarEvents.GroupBy(calendarEvent => GetFilePath<TEvent>(serverDirectoryPath, CalendarEvents.GetReadonlyHeader(in calendarEvent).Timestamp)))
+        foreach (IGrouping<string, TEvent> dayCalendarEvents in calendarEvents.GroupBy(calendarEvent => GetFilePath(directoryPath, in calendarEvent)))
         {
             Directory.CreateDirectory(Path.GetDirectoryName(dayCalendarEvents.Key)!);
             CutTornLine(dayCalendarEvents.Key);
@@ -29,63 +36,41 @@ public static class CalendarEventFiles
         }
     }
 
-    /// Every filed version of the days from firstDay up to, not including, endDay, day by day, each day's in filed order. A torn last
-    /// line is skipped; any other line that does not parse throws, naming the file and line.
-    public static List<TEvent> ReadVersions<TEvent>(FileSystemPath serverDirectoryPath, Timestamp firstDay, Timestamp endDay) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    /// Every filed version of the days from firstDay up to, not including, endDay, in every subfolder, day by day, each day's in
+    /// filed order; given the line counts of an earlier read, only the lines filed since, counted on. A last line without its
+    /// newline is not read yet; any other line that does not parse throws, naming the file and line.
+    public static List<TEvent> ReadVersions<TEvent>(FileSystemPath directoryPath, Timestamp firstDay, Timestamp endDay, Dictionary<string, int>? lineCountsByFilePath = null) where TEvent : unmanaged, ICalendarEvent<TEvent>
     {
         List<TEvent> _calendarEvents = new();
-        foreach (string filePath in GetDayFilePaths(GetDirectoryPath(serverDirectoryPath, TEvent.CalendarEventType), "*.calendarevent", firstDay, endDay))
-            ReadFile(filePath, _calendarEvents);
+        lineCountsByFilePath ??= new();
+        foreach (string filePath in GetDayFilePaths(directoryPath, $"*.{GetFileExtension<TEvent>()}", firstDay, endDay))
+            ReadFile(filePath, _calendarEvents, lineCountsByFilePath);
         return _calendarEvents;
     }
 
-    /// Every event in a folder of whole-file JSON day files, <yyyy-MM-dd>.<type>event (Z:\EconomicEvent\2026-11-12.economicevent), for the
-    /// days from firstDay up to, not including, endDay, day by day: a backtest's history (see Spec.md "Calendar"). A file that does not parse throws, naming it.
-    public static List<TEvent> ReadJsonDayFiles<TEvent>(FileSystemPath directoryPath, Timestamp firstDay, Timestamp endDay) where TEvent : unmanaged, ICalendarEvent<TEvent>
-    {
-        List<TEvent> _calendarEvents = new();
-        foreach (string filePath in GetDayFilePaths(directoryPath, $"*.{TEvent.CalendarEventType.ToString().ToLowerInvariant()}event", firstDay, endDay))
-        {
-            try
-            {
-                using JsonDocument jsonDocument = JsonDocument.Parse(File.ReadAllText(filePath));
-                foreach (JsonElement jsonElement in jsonDocument.RootElement.EnumerateArray())
-                {
-                    TEvent calendarEvent = Json.Deserialize<TEvent>(jsonElement.GetRawText());
-                    CalendarEvents.GetHeader(ref calendarEvent).Header = new(TEvent.CalendarEventType);
-                    _calendarEvents.Add(calendarEvent);
-                }
-            }
-            catch (JsonException jsonException)
-            {
-                throw new InvalidDataException($"CalendarEventFiles.ReadJsonDayFiles: {filePath} is not a JSON array of {TEvent.CalendarEventType} events: {jsonException.Message}; correct or delete the file", jsonException);
-            }
-        }
-        return _calendarEvents;
-    }
-
-    // A folder's day files matching the pattern, for the days from firstDay up to, not including, endDay, by the date in their names
+    // A folder's day files matching the pattern, in it and every subfolder, for the days from firstDay up to, not including, endDay,
+    // by the date in their names, day by day
     private static List<string> GetDayFilePaths(string directoryPath, string searchPattern, Timestamp firstDay, Timestamp endDay)
     {
         List<(Timestamp Day, string FilePath)> _dayFiles = new();
         if (!Directory.Exists(directoryPath))
             return new List<string>();
-        foreach (string filePath in Directory.EnumerateFiles(directoryPath, searchPattern))
+        foreach (string filePath in Directory.EnumerateFiles(directoryPath, searchPattern, SearchOption.AllDirectories))
         {
             bool isDayFile = DateTime.TryParseExact(Path.GetFileNameWithoutExtension(filePath), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out DateTime fileDate);
             Timestamp fileDay = Timestamp.FromDateTime(fileDate);
             if (isDayFile && fileDay >= firstDay && fileDay < endDay)
                 _dayFiles.Add((fileDay, filePath));
         }
-        _dayFiles.Sort((first, second) => first.Day.CompareTo(second.Day));
+        _dayFiles.Sort((first, second) => first.Day != second.Day ? first.Day.CompareTo(second.Day) : string.CompareOrdinal(first.FilePath, second.FilePath));
         return _dayFiles.ConvertAll(dayFile => dayFile.FilePath);
     }
 
-    /// The latest version of every filed event: the one first seen last.
-    public static List<TEvent> ReadLatest<TEvent>(FileSystemPath serverDirectoryPath) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    /// The latest version of every event filed from firstDay on: the one first seen last.
+    public static List<TEvent> ReadLatest<TEvent>(FileSystemPath directoryPath, Timestamp firstDay) where TEvent : unmanaged, ICalendarEvent<TEvent>
     {
         List<TEvent> _latestCalendarEvents = new();
-        foreach (TEvent calendarEvent in ReadVersions<TEvent>(serverDirectoryPath, Timestamp.MinValue, Timestamp.MaxValue))
+        foreach (TEvent calendarEvent in ReadVersions<TEvent>(directoryPath, firstDay, Timestamp.MaxValue))
         {
             int latestIndex = _latestCalendarEvents.FindIndex(latestCalendarEvent => latestCalendarEvent.IsSameEvent(in calendarEvent));
             if (latestIndex < 0)
@@ -96,16 +81,19 @@ public static class CalendarEventFiles
         return _latestCalendarEvents;
     }
 
-    // The day file a version is filed in: its type's, on its event's UTC day
-    private static string GetFilePath<TEvent>(FileSystemPath serverDirectoryPath, Timestamp timestamp) where TEvent : unmanaged, ICalendarEvent<TEvent> =>
-        GetDirectoryPath(serverDirectoryPath, TEvent.CalendarEventType) / $"{timestamp.ToDateTime:yyyy-MM-dd}.calendarevent";
+    // The day file a version is filed in: its type folder's, its own subfolder, on its event's UTC day
+    private static string GetFilePath<TEvent>(FileSystemPath directoryPath, in TEvent calendarEvent) where TEvent : unmanaged, ICalendarEvent<TEvent> =>
+        directoryPath / calendarEvent.GetSubdirectory() / $"{CalendarEvents.GetReadonlyHeader(in calendarEvent).Timestamp.ToDateTime:yyyy-MM-dd}.{GetFileExtension<TEvent>()}";
 
-    // A day file's versions, added in filed order; the type is stamped, since the folder names it and a hand-written line need not
-    private static void ReadFile<TEvent>(string filePath, List<TEvent> calendarEvents) where TEvent : unmanaged, ICalendarEvent<TEvent>
+    // A day file's full lines after those counted, added in filed order, and its new count. Why a last line without its newline is
+    // left: an append is writing it, or a crash left it and the next append cuts it. The type is stamped, since the folder names it
+    // and a hand-written line need not
+    private static void ReadFile<TEvent>(string filePath, List<TEvent> calendarEvents, Dictionary<string, int> lineCountsByFilePath) where TEvent : unmanaged, ICalendarEvent<TEvent>
     {
-        string[] lines = File.ReadAllLines(filePath);
-        bool isTorn = !File.ReadAllText(filePath).EndsWith('\n');
-        for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        string[] lines = File.ReadAllText(filePath).Split('\n');
+        int fullLineCount = lines.Length - 1;
+        lineCountsByFilePath.TryGetValue(filePath, out int readLineCount);
+        for (int lineIndex = readLineCount; lineIndex < fullLineCount; lineIndex++)
         {
             if (string.IsNullOrWhiteSpace(lines[lineIndex]))
                 continue;
@@ -116,14 +104,12 @@ public static class CalendarEventFiles
             }
             catch (JsonException jsonException)
             {
-                // Why skipped: a crash mid-append leaves the last line torn; the next append cuts it
-                if (isTorn && lineIndex == lines.Length - 1)
-                    continue;
                 throw new InvalidDataException($"CalendarEventFiles.ReadFile: {filePath} line {lineIndex + 1} is not a {TEvent.CalendarEventType} event: {jsonException.Message}; correct or delete the line", jsonException);
             }
             CalendarEvents.GetHeader(ref calendarEvent).Header = new(TEvent.CalendarEventType);
             calendarEvents.Add(calendarEvent);
         }
+        lineCountsByFilePath[filePath] = fullLineCount;
     }
 
     // Cuts the file back to its last full line, so a line appended next does not join a torn one

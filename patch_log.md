@@ -4,6 +4,159 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Context.GetInstrumentHeaderByInstrumentId: one name for the id-to-header lookup
+
+- Why: five sites wrote the two lookups (an instrument's header id, then its header row) by hand.
+- `Provider/Context.cs`: `GetInstrumentHeaderByInstrumentId(instrumentId)`; used by `Context.AllocatePosition(int)`,
+  `Server.OnAllocatePosition`, `Server.OnGenericTick` (hot), `CalendarPublisher.ScheduleSessionVersions` and
+  `ContractEventSource.DeriveChanges`. Behaviour unchanged. Left by hand: `AlertManager.GetSymbol` and `Context.CreateInstrument`
+  (their `.Read()` throws on an unwritten slot), `Context.AllocatePosition(int, int)` (its range check comes first).
+- Benchmark (BenchmarkDotNet 0.15.8, .NET 10, scratch `headerbench`): before 2.688 ns, after 2.545 ns, 0 B allocated both.
+
+## 2026-12-16 — Full weather, report and session history on Z:; live weather downloader; every type published
+
+- Why (the user, overnight): "full history for WeatherEvent and AgricultureEvent AND SessionEvent ... go through the full
+  generic tick history and create Session events for each product group", a live downloader for each filing the same
+  files, and one File -> SharedArray process for every type, sessions and contracts for the allocated instruments.
+- `Calendar/Weather.cs`: `WeatherEventSource` replaced by `WeatherRuns`: a timetable version 8 days ahead, then the S3
+  landing of each run's first and last file (anonymous listing of the exact key, looked for up to a day late); timetable
+  updated to the 2026 medians.
+- `CalendarDownloader/Program.cs`: weather added (every 5 minutes); the loop calls every source each minute, each due by
+  its own interval (economic 1 h, report 1 d, session 1 h, weather 5 min); a line is printed only when something was filed.
+- `Calendar/CalendarSource.cs`: the failing flag is cleared only after a successful filing (a download that worked but a
+  write that failed alerted twice); `CalendarDownload.ObservedStart` lets a source file a change that has already happened.
+- `Calendar/CalendarPublisher.cs`: live Calendar.exe and the backtest read every type from Z:; sessions for the allocated
+  instruments' product groups (`Definition.ProductGroupRoot`) and the segments their events name; contracts stay derived.
+  Live reads the lines filed since, every hour; a backtest reads once at start, then only groups allocated since.
+- Fifth ring `<server>/SessionEvents` (4,096 slots, `CalendarRings`), `CalendarFeed.SessionEvents` with `SessionEventFilter`
+  (statuses, group root, segment), and the Calendar widget's session rows.
+- `Calendar/Agriculture.cs`: NASS's 2024/2025/2027 title "Winter Wheat/Canola Seedings" maps to WinterWheatSeedings.
+- Data (new folders, nothing overwritten; builders and sources in each `Source` subfolder):
+  - `Z:\ReportEvent`: 656 versions in 428 files (600 releases standing, 28 cancelled), 2024 to 2027, from NASS's archived
+    annual calendars plus the live one; 0 missing against an independent list of 444 releases.
+  - `Z:\WeatherEvent`: 44,353 versions of 18,505 runs, 2023-12-31 to 2026-12-23, from 38,691 S3 listings replayed through
+    live's polling.
+  - `Z:\SessionEvent\CME`: 180,169 events of 206 groups in 65,200 files, from 4.3 M recorded TradingStatus ticks plus
+    CME's file of 2026-12-13; against CME's 11-22 and 11-29 files 3,054 and 3,486 changes matched, trade dates 0 wrong,
+    every other difference a limit of the four recorded states (Spec.md "Sessions", History).
+- Verified: solution build; each Z: folder md5-identical to its scratch build and read back whole; the downloader on copies
+  of the histories filed only real changes (1 economic, 3 weather) and nothing on the next pass; a one-day backtest
+  (2026-12-02, Equity group) received economic, report, weather and session events (groups YM, RY, NQ and ME, and segment
+  68; right trade dates), no exceptions.
+- Open: no sessions 2026-12-07 to 12-13 09:30 (ticks end, CME's file not yet out); options-only groups only from 12-13;
+  the downloader still needs its Telegram config, a machine and a launcher. Handoff C47 (C# only; the Mirror's layout
+  changes, box and desks deploy together).
+
+## 2026-12-16 — CalendarDownloader.exe: one 24/7 downloader files every calendar source on Z:
+
+- Why (the user, "now build the downloader"): downloading is one job, apart from publishing; every server reads the files.
+- New project `CalendarDownloader` (`Program.cs`): each whole hour every due source (Forex Factory hourly, NASS daily,
+  TradingSessionList.dat hourly) files its changes; alerts to the console and `S:\CalendarDownloader\Telegram\Alert.telegramconfig`;
+  a minute heartbeat (`Calendar/CalendarDownloaderHeartbeat.cs`) refuses a second downloader while the first is alive.
+- `Calendar/CalendarPublisher.cs`: no sources; live reads only the lines filed since its last read each hour.
+- `Calendar/CalendarEventFiles.cs`: `ReadVersions` takes the line counts of an earlier read; a last line without its newline is
+  never read (it was read when it parsed), so a line being appended is not published early and then again.
+- `Calendar/CalendarSource.cs`: a failed write to Z: alerts, resets the filed versions and leaves the source due, so the next
+  pass files what was lost; it was counted as downloaded before.
+- `Calendar/Session.cs`: `TradingSessionList.DirectoryPath` follows the calendar root; a file whose last change is more than
+  3 days old throws (CME stopped publishing).
+- Verified in scratch (Spec.md "CalendarDownloader"): first pass, restart with no repeats, second instance refused,
+  incremental read with a torn line.
+- Needs before it runs: the Telegram config file, a machine to run it on, and a launcher. Handoff C46 (C# only).
+
+## 2026-12-16 — Live and backtests read the same calendar files; holidays at Forex Factory's 8 am local
+
+- Why (the user): "live and backtest will read the same bloody files ... identical location and format", so live's
+  downloads become backtest history; and "a holiday should start at like 8 am local time".
+- `Calendar/CalendarEventFiles.cs`: `DirectoryPath` (default `Z:\`) and `GetDirectoryPath(type)` = `Z:\<type>Event`
+  (`Z:\EconomicEvent`, `Z:\ReportEvent`), replacing `<server>/CalendarEvents/<type>`; `ReadJsonDayFiles` deleted.
+- `Calendar/CalendarPublisher.cs`: live and backtest read and file the same folders; `EconomicEventDirectoryPath` and the
+  `_serverContext` field deleted.
+- `Calendar/Economic.cs`: the holiday special case deleted (`s_timeZonesByCurrency`, `NewHolidayUtcTime`); a holiday keeps
+  Forex Factory's time, 07:00 to 09:00 in its own market on the real date.
+- Data: `Z:\EconomicEvent` rewritten as one JSON line per event through live's own `Append`: 14,992 events (362 holidays)
+  in 959 files, 2023-12-31 to 2026-12-18. The arrays it replaced are in `Z:\EconomicEvent.backup-2026-12-16b` (md5-checked).
+- Verified: solution build; against the arrays only the 362 holidays moved (same local date) and 77 events of 16 to 18
+  December were added, the other 14,553 identical; Z: is byte-identical to the scratch rebuild; `ReadVersions` and
+  `ReadLatest` read 14,992 events from Z:.
+- Open: run one Calendar.exe until the single downloader or a lock exists (two would file each other's changes again).
+- Handoff C45 (C# only).
+
+## 2026-12-16 — Holidays dated in their currency's zone; Z:\EconomicEvent rebuilt from the Forex Factory scrape
+
+- Why: Forex Factory puts a holiday at about 08:00 in its own market; reading its date in New York filed Asia-Pacific
+  holidays a day early (99 in three years: Coming of Age Day, Mon 2026-01-12, landed on Sunday).
+- `Calendar/Economic.cs`: `s_timeZonesByCurrency` (the nine currencies' market zones) and `NewHolidayUtcTime`: the date in
+  the currency's zone, filed at 00:00 New York as before. A holiday in a currency without a zone throws.
+- Data (the user, "do the holiday fix and rebuild"): `Z:\EconomicEvent` rebuilt from the 155-week scrape: 14,915 events
+  (362 holidays) in 944 files, 2023-12-31 to 2026-12-15; times are Forex Factory's own and `Previous` the raw value, as
+  live's export gives them. The old 941 files are in `Z:\EconomicEvent.backup-2026-12-16` (md5-checked); `Source` untouched.
+- Verified: build; the rebuild read back identical; every difference from the old build classified in Spec.md "Economic
+  history" (nothing unexplained); the backtest reader reads 14,915 events from Z:, holidays on their real dates.
+
+## 2026-12-16 — Calendar events are 64 or 128 bytes; Name leaves the header
+
+- Why (the user): the header's 64-byte `Name` was mostly a copy of each type's own fields, and every type should be 64 bytes,
+  or 128 when it does not fit (a ring slot is 64 + the event rounded up to 64, so 65 to 128 bytes all cost 192).
+- `Calendar/CalendarEvent.cs`: `CalendarEventHeader` is 24 bytes (`Name` removed); each type's fields start @24.
+- `EconomicEvent` 128 B with `Title` (String64 @44), its identity now time, title and currency. `ReportEvent`,
+  `WeatherEvent`, `SessionEvent` 64 B. `ContractEvent` 64 B with `Root` @32 and `Contract` @40 for display. Every
+  type is padded by `StructLayout(Size = N)`; the trailing reserved bytes are gone.
+- `Calendar/CalendarRings.cs`: one `NewCalendarRing<TEvent>` opens each ring (same names) and throws unless the type is
+  64 or 128 bytes. `Calendar/Weather.cs`: the run table's names are deleted.
+- `Widget/CalendarWidget.axaml.cs`: the Name column comes from each type's columns: the economic title, the contract's
+  root and period, else empty.
+- Docs: Spec.md "Calendar" (header, the size rule, the table, widget columns), C++ handoff C44 (nothing to port).
+- Verified: the solution builds.
+- Breaks: every ring's layout, so the Mirror ends, workspaces and Calendar.exe deploy together. `Z:\EconomicEvent` holds the
+  title in the old header place, so it is rebuilt (an old line's title would be ignored and its identity lost).
+
+## 2026-12-15 — Session events from CME's TradingSessionList.dat; spans per folder; a download never changes the past
+
+- Why (the user): exchange hours become calendar events, a product group's for strategies and a market segment's for the
+  CME server's iLink session, both from TradingSessionList.dat only, filed on Z: as data.
+- `Calendar/Session.cs` (new): `SessionEvent` (112 B, `CalendarEventType.Session = 8`) and `TradingSessionList` (FTP
+  download, parse, segment Open/Closed rule, `DirectoryPath` default `Z:\SessionEvent\CME`). `CmeTradingSchedules.cs`
+  (the Reference Data API downloader) is deleted.
+- `Calendar/CalendarEvent.cs`: `ICalendarEvent.GetSubdirectory()`, the folder under the type's (empty for the other four
+  types; `ProductGroup/<root>` or `MarketSegment/<id>` for sessions). A method, not a property, so it is not serialised.
+- `Calendar/CalendarEventFiles.cs`: the caller passes the type's folder; files are `<folder>/<subdirectory>/<day>.<type>event`
+  (was `.calendarevent`; none existed); reads take every subfolder; `ReadLatest` reads from a first day.
+- `Calendar/CalendarSource.cs`: `CalendarDownload` carries a `CalendarSpan` per folder (`SpansBySubdirectory`) instead of
+  one span, because CME groups list different trade dates; the latest versions are read from, and kept from, the earliest
+  span start. A download never adds, amends or cancels an event that has happened (the user, 2026-12-15), so live
+  downloads no longer stamp "always known" (0).
+- `Calendar/Economic.cs`, `Agriculture.cs`: build the new span shape, same behaviour. `CalendarPublisher.cs` passes type
+  folders.
+- Docs: Spec.md "Calendar" (spans, the past rule, files, "Session events"), C++ handoff C43 (nothing to port).
+- Verified: the solution builds; a scratch harness on the 11-22, 11-29 and 12-13 files matched ES to the recorded
+  Databento status (15 changes), appended nothing for the same file again or after a restart, and the next week cancelled
+  only 5 trailing-edge segment events, each a day before its time.
+- Breaks / open: nothing runs the session source yet (CalendarDownloader and the CME server's reader to come). A downloader
+  started mid-week no longer files that week's past economic or NASS events. Live economic files on Z: would clash with
+  the `Z:\EconomicEvent` history arrays (same extension), so they need their own folder.
+
+## 2026-12-15 — Holidays are Forex Factory economic events; HolidayEvent removed
+
+- Why (the user): a holiday is for the trader, to see why a market is thin; algos will act only on exchange hours, which
+  become session events. Forex Factory already picks each currency's market holidays, so it is the source.
+- `Calendar/Economic.cs`: `ImpactType.Holiday = 3`. `ForexFactory.FromJson` keeps "Holiday" rows instead of skipping them,
+  filed at 00:00 New York on their date (their clock time is a placeholder); a daylight-saving shift, which the export
+  also marks Holiday, is skipped. `EconomicEventFilter` passes a holiday only when `ImpactTypes` names Holiday.
+- `Calendar/Holiday.cs` renamed `Calendar/CmeTradingSchedules.cs`: `HolidayEvent`, `HolidayEventFilter`, the holiday-break
+  rule and the Nager.Date names are deleted; `DownloadSchedules` is kept, public, for the session events to come.
+- `Calendar/CalendarEvent.cs`: `CalendarEventType.Holiday` (2) removed, its number reserved.
+- `Calendar/CalendarRings.cs`, `CalendarFeed.cs`, `CalendarPublisher.cs`: the `HolidayEvents` ring, feed, writer, source
+  and the server's product-group list are removed. Calendar.exe no longer downloads CME's trading schedules.
+- `Widget/CalendarWidget.axaml.cs`: no Holiday type; a holiday shows as an Economic row, impact Holiday, its currency as
+  the subject.
+- Docs: Spec.md "Calendar" (new "Holidays are economic events"), Simulator/spec.txt, C++ handoff C42 (nothing to port).
+- Verified: the solution builds; a scratch run of the saved 2026-12-08 export gave "Italian Bank Holiday", EUR, at
+  2026-12-08 05:00 UTC, dropped by the default filter and passed by a Holiday filter; a daylight-saving row was skipped.
+- Breaks: the ring list is in the Mirror layout, so Mirror ends, workspaces and Calendar.exe deploy together. A widget
+  layout that hid the Holiday type opens with its defaults. `Z:\EconomicEvent` has no holidays until it is rebuilt from
+  the Forex Factory scrape. Until session events exist, the calendar shows no exchange early closes or closed days.
+
 ## 2026-12-15 — A live server refuses to start without its Calendar
 
 - `Provider/Allocate.cs`: `CalendarHeader { int CalendarProcessId }` (4 bytes), posted in the letterbox `<server>/CalendarHeader`.

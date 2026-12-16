@@ -2338,7 +2338,7 @@ the `Statistic` record before them, are gone. Port this version only.
   tiers); `ProductGroupId` @60, `RawMessages` @64, `WeightedMessages` @68, `InverseQuantityTraded` @76, `QuantityTraded` @84,
   `EMTWeightedMessages` @88; 96 bytes (was 92). The `.messageefficiency` files are JSON and load unchanged.
 - **`HolidayEvent` (calendar ring):** `ProductGroupRoot` is a String8 @88, in its former reserved bytes; `EndTimestamp` stays
-  @96, 104 bytes. Only Calendar.exe writes it.
+  @96, 104 bytes. Only Calendar.exe writes it. Superseded 2026-12-15: the type and its ring were removed (C42).
 - **Lockstep:** see L20.
 
 ### P84. PORT: the rest of the G20's currencies (C# `Data/Currency.cs`; Spec.md "Template server"; 2026-12-15)
@@ -2377,6 +2377,29 @@ the `Statistic` record before them, are gone. Port this version only.
   restart. The deployed C# must include this Calendar.exe, or no CmeServer can start.
 - **Lockstep:** deploy with a Calendar.exe from C# 94a8148 or later plus this commit, in the L20 window (P73/P79/P75/P83).
 
+
+
+### P86. MUST PORT: the server decides whether it needs a calendar; the check leaves ServerContext.Connect (C# `Provider/Context.cs`, `Provider/Server.cs`, `Calendar/Program.cs`; Spec.md "Production calendar processes"; 2026-12-16; agreed, C# not built yet)
+
+- **Was (P85):** every realtime server checked `<server>/CalendarHeader` inside the shared `ServerContext.Connect`.
+- **Now (the user's):** the check belongs to the server, not the context. `ServerContext.Connect` checks nothing about the
+  calendar.
+  - A server that wants a calendar checks before posting its header, exactly as P85's steps 1 to 4: open
+    `<server>/CalendarHeader` read-only, peek (empty reads 0), close it at once, refuse to start unless `kill(pid, 0)` says
+    the process is alive. The message tells the operator to start `CalendarPublisher <ServerName>` first.
+  - A server that does not want one skips it. C#: `Server.IsCalendarRequired`, default true, realtime only.
+- **Port:** keep P85's helper (`ThrowIfCalendarNotRunning`, `Provider/Context.hpp`) as a public library function and
+  drop only its call from `ServerContext::Connect` (C# does the same). CmeServer calls it at its start, before it posts the
+  server header, behind its own setting: ILink3 plans `CmeServer.json` `IsCalendarRequired`, true for Production. One copy
+  of the check, as ILink3 asked (2026-12-16).
+- **C#-only side, nothing to port:**
+  - Calendar.exe is renamed `CalendarPublisher` (`CalendarPublisher <ServerName>`) and still posts `CalendarHeader`.
+  - It no longer needs the server to exist. Every second it peeks `<server>/ServerHeader`:
+    - empty, or naming a dead process: it keeps waiting;
+    - naming a live process: it attaches, publishes, and exits when that process exits.
+- **Unchanged:** the `CalendarHeader` layout (`int32 CalendarProcessId @0`), the region name, and the start order for a
+  server that requires a calendar: publisher first, then the server.
+- **Deploy:** the C++ change and the C# rename go together. A box launcher must start `CalendarPublisher`, not `Calendar`.
 
 ---
 
@@ -2615,6 +2638,44 @@ listed.
   `Scenario.TemplateServerName` (default `CME_Template`) names a folder under `S:\Servers\Simulation`. `Scenario.Start`
   copies in each of its files that the backtest's server lacks: fees for 495 CME Group roots, 21 exchange rates and 244
   message-efficiency files. Live servers are untouched. The currencies it needs are P84. See Spec.md "Template server".
+- **C42. 2026-12-15, holidays are economic events; the `HolidayEvents` ring is gone** (C# only, nothing to port; a C#
+  layout change to deploy together). The C++ server never created, read or wrote the calendar rings (C38), so nothing on
+  the C++ side changes.
+  - `<server>/HolidayEvents` and `HolidayEvent` are removed, so there are four rings. The Mirror's two ends, the
+    workspaces and Calendar.exe must be rebuilt together, because the ring list is part of the Mirror layout.
+  - The P83 note on `HolidayEvent`'s `ProductGroupRoot` @88 no longer applies.
+  - A Forex Factory "Holiday" row is now an `EconomicEvent` with `ImpactType.Holiday = 3`, filed at 00:00 New York on its
+    date. Reserve `CalendarEventType` 2 (was Holiday) so nothing reuses it.
+  - Calendar.exe no longer downloads CME's trading schedules. See Spec.md "Calendar", "Holidays are economic events".
+    (Superseded 2026-12-15 by C43: the API downloader is deleted, and sessions come from TradingSessionList.dat.)
+- **C43. 2026-12-15, session events from TradingSessionList.dat; spans per folder; a download never changes the past** (C#
+  only, nothing to port to HFT C++). `CalendarEventType.Session = 8`: reserve it. `SessionEvent` (112 B) is filed under
+  `Z:\SessionEvent\CME\ProductGroup\<root>\` and `...\MarketSegment\<id>\<yyyy-MM-dd>.sessionevent`, one JSON line per
+  version, no ring. The CME server's reader of the segment folders belongs to the CME repo, not this port. Calendar day
+  files are now `.<type>event` (were `.calendarevent`). See Spec.md "Calendar", "Session events".
+- **C44. 2026-12-16, calendar events are 64 or 128 bytes; `Name` left the header** (C# only, nothing to port; a C# layout
+  change to deploy together, as C42). `CalendarEventHeader` is 24 bytes; `EconomicEvent` 128 B with `Title` @44; the other
+  types 64 B (`SessionEvent`: `ProductGroupRoot` @24, `TradeDate` @32, `MarketSegmentId` @40, `TradingStatus` @41). The
+  CME server's future reader of `.sessionevent` files reads JSON by field name, so offsets do not reach it. See Spec.md
+  "Calendar", "Sizes are 64 or 128 bytes".
+- **C45. 2026-12-16, live and backtests read the same calendar files** (C# only, nothing to port; supersedes C40 and the
+  `<server>/CalendarEvents/<type>/` folder of C38). Each type has one folder, `Z:\<type>Event` (`Z:\EconomicEvent`,
+  `Z:\ReportEvent`): CalendarDownloader appends to it (C46) and every server, live or backtest, reads it. `Z:\EconomicEvent` is
+  now one JSON line per version, like every calendar file, not a JSON array per day; Forex Factory history 2023-12-31 to
+  2026-12-18. On the box `Z:` is `/mnt/Z`. See Spec.md "Calendar", "Files".
+- **C46. 2026-12-16, CalendarDownloader.exe downloads; Calendar.exe only publishes** (C# only, nothing to port; a new C#
+  process to deploy). `CalendarDownloader.exe` runs 24/7 on one machine and files Forex Factory, NASS and CME's
+  TradingSessionList.dat on Z:, including `Z:\SessionEvent\CME\MarketSegment\<id>\` that the CME server's future reader
+  reads. Calendar.exe (C38) no longer downloads; it reads the files each hour. P85's start order is unchanged. See Spec.md
+  "Calendar", "CalendarDownloader".
+- **C47. 2026-12-16, every calendar type from Z:, a fifth ring `<server>/SessionEvents`** (C# only, nothing to port). Weather
+  runs are now filed (`Z:\WeatherEvent`, CalendarDownloader every 5 minutes: the timetable, then the public buckets' landing
+  times); history was built for weather, NASS reports (`Z:\ReportEvent`) and CME sessions (`Z:\SessionEvent\CME`, from the
+  recorded Databento status). The publisher puts the allocated product groups' and their segments' session changes into a
+  new ring, `<server>/SessionEvents` (4,096 slots of `SessionEvent`, 64 B), created by whoever opens it first: the C++
+  server allocates nothing for it. The Mirror opens it on both ends, after the other four rings, so its layout hash changes:
+  box and desks deploy together. The `.sessionevent` layout the CME server's future reader reads is unchanged. See Spec.md
+  "Calendar".
 
 ---
 

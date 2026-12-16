@@ -11,6 +11,7 @@
   </Folder>
   <Project Path="Build/Build.csproj" />
   <Project Path="Calendar/Calendar.csproj" />
+  <Project Path="CalendarDownloader/CalendarDownloader.csproj" />
   <Project Path="Chart/Chart.csproj" />
   <Project Path="Data/Data.csproj" />
   <Project Path="Debug/Debug.csproj" />

@@ -39,12 +39,12 @@ internal sealed class TemplateStrategy0 : Strategy
         soybeanMeal.MarketByPriceChanged += soybeanCrush.OnBookChanged;
         soybeanOil.MarketByPriceChanged += soybeanCrush.OnBookChanged;
         soybean.TradingStatusUpdateEvent += soybeanCrush.OnTradingStatusUpdate;
-        ContractEventFilter soybeanFlatByFilter = new() { ContractEventTypes = new Bitset64<ContractEventType>().With(ContractEventType.FlatBy) };
+        ContractEventFilter soybeanFlatByFilter = new() { ContractEventTypes = new Bitset64().With((int)ContractEventType.FlatBy) };
         soybeanFlatByFilter.InstrumentIds.Set(soybean.InstrumentId);
         Scenario.CalendarFeed.ContractEvents.Subscribe(soybeanFlatByFilter, soybeanCrush.OnSoybeanFlatBy);
-        ReportEventFilter soyReportFilter = new() { Commodities = new Bitset64<Commodity>().With(Commodity.Soybeans).With(Commodity.SoybeanMeal).With(Commodity.SoybeanOil) };
+        ReportEventFilter soyReportFilter = new() { Commodities = new Bitset64().With((int)Commodity.Soybeans).With((int)Commodity.SoybeanMeal).With((int)Commodity.SoybeanOil) };
         Scenario.CalendarFeed.ReportEvents.Subscribe(soyReportFilter, soybeanCrush.OnSoyReport);
-        WeatherEventFilter weatherRunFilter = new() { WeatherModels = new Bitset64<WeatherModel>().With(WeatherModel.Gfs).With(WeatherModel.EcmwfHres) };
+        WeatherEventFilter weatherRunFilter = new() { WeatherModels = new Bitset64().With((int)WeatherModel.Gfs).With((int)WeatherModel.EcmwfHres) };
         Scenario.CalendarFeed.WeatherEvents.Subscribe(weatherRunFilter, soybeanCrush.OnWeatherRun);
     }
 

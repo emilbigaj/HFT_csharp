@@ -31,10 +31,10 @@ internal sealed class TemplateStrategy1(Scenario scenario, FileSystemPath client
         front.MarketByPriceChanged += secondMonth.OnBookChanged;
         second.MarketByPriceChanged += secondMonth.OnBookChanged;
         second.TradingStatusUpdateEvent += secondMonth.OnTradingStatusUpdate;
-        ContractEventFilter frontFlatByFilter = new() { ContractEventTypes = new Bitset64<ContractEventType>().With(ContractEventType.FlatBy) };
+        ContractEventFilter frontFlatByFilter = new() { ContractEventTypes = new Bitset64().With((int)ContractEventType.FlatBy) };
         frontFlatByFilter.InstrumentIds.Set(front.InstrumentId);
         Scenario.CalendarFeed.ContractEvents.Subscribe(frontFlatByFilter, secondMonth.OnFrontFlatBy);
-        ReportEventFilter cornReportFilter = new() { Commodities = new Bitset64<Commodity>().With(Commodity.Corn) };
+        ReportEventFilter cornReportFilter = new() { Commodities = new Bitset64().With((int)Commodity.Corn) };
         Scenario.CalendarFeed.ReportEvents.Subscribe(cornReportFilter, secondMonth.OnCornReport);
         return second;
     }

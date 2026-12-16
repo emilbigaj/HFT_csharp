@@ -4552,80 +4552,125 @@ contract it hedges with: `Scenario.GetProfitSeries(strategy).AddGroup("M6E+6E", 
 The calendar warns a strategy that something which moves or stops its market is near:
 - an economic release;
 - a USDA report;
-- an exchange holiday;
+- a currency's bank holiday, for the trader only (see "Holidays are economic events" below);
 - one of its contracts' dates;
-- a weather model run.
+- a weather model run;
+- a CME product group's or market segment's change of trading state (see "Session events" below).
 
 It carries what the sources publish ahead, such as an economic release's forecast and previous figure. It has no actuals.
 
 The code is in the `Calendar` project. It holds the event types, the files, the rings, the publisher, the strategy feed and
-`Calendar.exe`.
+`Calendar.exe`; `CalendarDownloader.exe` is its own project.
 
-**Event types.** Each type is its own struct, and each starts with `CalendarEventHeader` (88 bytes):
+**Event types.** Each type is its own struct, and each starts with `CalendarEventHeader` (24 bytes):
 - the type @0;
 - `IsCancelled` @4;
 - `Timestamp` @8: when it happens, in UTC;
-- `NicTimestamp` @16: when this version was first seen; 0 means always known;
-- `Name` @24.
+- `NicTimestamp` @16: when this version was first seen; 0 means always known (history files only: a live download never
+  stamps 0 since 2026-12-15).
+
+**Sizes are 64 or 128 bytes** (the user, 2026-12-16): 64 when the type fits, else 128, padded with `StructLayout(Size = N)`.
+A ring slot is the 64-byte row header plus the event, rounded up to 64, so a type of 65 to 128 bytes costs a 192-byte slot
+whatever its size; the rule leaves each type room to grow without a layout change. `CalendarRings.NewCalendarRing` throws
+on any other size. The header had a `Name` (String64 @24) until 2026-12-16: only an economic event's title is the event,
+so it moved into `EconomicEvent.Title`; a contract carries its root and period for display; every other type's name was a
+copy of its own fields.
 
 | Type | Size | Its own fields | Same event when | From |
 |---|---|---|---|---|
-| `EconomicEvent` | 108 B | `EconomicEventType` (Release, Speech, Testimony, Decision, Meeting, Auction), `ImpactType` (Low, Medium, High), `Currency`, `Previous`, `Forecast` | same `Timestamp`, `Name` and `Currency` | Forex Factory, hourly |
-| `ReportEvent` | 104 B | `ReportType` (18 NASS reports), `ReleaseId`, `Commodities` | same `ReleaseId` | NASS, daily |
-| `HolidayEvent` | 104 B | `ProductGroupRoot` (MDP3 tag 1151), `EndTimestamp` (trading resumes) | same `Timestamp` and group | CME trading schedules, daily |
-| `ContractEvent` | 96 B | `ContractEventType` (FirstPosition, LastTrade, FlatBy), `InstrumentId` | same instrument and date type | the allocated futures' headers, hourly |
-| `WeatherEvent` | 112 B | `WeatherModel` (Gfs, Gefs, EcmwfHres, EcmwfEnsemble, CpcOutlook), `RunTimestamp`, `EndTimestamp` (last data out) | same model and run | a fixed timetable |
+| `EconomicEvent` | 128 B | `EconomicEventType` @24 (Release, Speech, Testimony, Decision, Meeting, Auction), `ImpactType` @25 (Low, Medium, High, Holiday), `Currency` @26, `Previous` @28, `Forecast` @36, `Title` @44 (String64) | same `Timestamp`, `Title` and `Currency` | Forex Factory, hourly |
+| `ReportEvent` | 64 B | `ReportType` @24 (18 NASS reports), `ReleaseId` @28, `Commodities` @32 | same `ReleaseId` | NASS, daily |
+| `ContractEvent` | 64 B | `ContractEventType` @24 (FirstPosition, LastTrade, FlatBy), `InstrumentId` @28, `Root` @32, `Contract` @40 (`ContractPeriod`) | same instrument and date type | the allocated futures' headers, hourly |
+| `WeatherEvent` | 64 B | `WeatherModel` @24 (Gfs, Gefs, EcmwfHres, EcmwfEnsemble, CpcOutlook), `RunTimestamp` @32, `EndTimestamp` @40 (last data out) | same model and run | the timetable, then the public buckets' landings, every 5 minutes |
+| `SessionEvent` | 64 B | `ProductGroupRoot` @24 (tag 1151; empty on a segment's event), `TradeDate` @32 (tag 75; 0 on a segment's), `MarketSegmentId` @40 (tag 1300), `TradingStatus` @41 | same `Timestamp`, `ProductGroupRoot` and `MarketSegmentId` | CME TradingSessionList.dat, hourly |
 
 - An economic event has one type, even when two things happen together. A press conference is a Speech.
 - `Currency.All` marks an event that moves every currency (OPEC).
 - `Previous` and `Forecast` are kept as the source shows them, up to 8 characters ("3.85|3.4" means revised|first).
-- `Commodities` is a `Bitset64<Commodity>`: a report can cover several (Grain Stocks covers corn, soybeans and wheat).
+- `Commodities` is a `Bitset64` (bit n = `Commodity` n), filed as its bare number (`"Commodities":32` is Wheat): a report can
+  cover several (Grain Stocks covers corn, soybeans and wheat). Filters are plain `Bitset64` too, read with `IsEmptyOrContains`
+  and `IsEmptyOrOverlaps`; the typed `Bitset64<TEnum>` was dropped on 2026-12-16 (it filed `{"Bitset":32}`).
 - A weather run has no commodities. Which ones a run matters to depends on the month the strategy trades, so the strategy
   decides.
-- Every enum value is a file and shared-memory value, so never renumber one. `CalendarEventType` 3 and 4 were Corporate
-  and Index.
+- Every enum value is a file and shared-memory value, so never renumber one. `CalendarEventType` 2 was Holiday (until
+  2026-12-15), and 3 and 4 were Corporate and Index.
 
 **Versions.** A change is never an edit. It is a new version of the event: new, amended or cancelled.
-- A cancel is a copy with `IsCancelled` set. It is made for a filed event inside the span the download covers that the
-  download no longer lists. A later version without the flag restores the event.
+- A cancel is a copy with `IsCancelled` set. It is made for a filed event inside the span the download covers in that
+  event's folder that the download no longer lists. A later version without the flag restores the event.
+- **Spans are per folder** (`CalendarDownload.SpansBySubdirectory`, keyed by `GetSubdirectory()`; 2026-12-15). Forex Factory
+  and NASS have one, the root folder (""). CME's session file needs one per product group and segment, because each group
+  lists its own trade dates: in the 2026-12-13 file NY lists 15–18 Dec and the test group $TNDF only the 13th, so no window
+  is common to all, and one span would cancel real events of the groups that stop early.
 - `NicTimestamp` is when the version was first seen. It lets a strategy tell a release known for a week from one announced
   this morning.
-- A new event first seen after it happened is stamped 0 (always known). It was missed, not announced late.
+- **A download never changes the past** (the user, 2026-12-15). An event that has already happened is never added, amended
+  or cancelled, so what live saw then stands. Why: a source's view of the past is partial or late. A new CME file starts a
+  day or two back with only some groups listed, so the segment state it gives there is wrong; before the rule, the 11-29 file
+  cancelled segment 68's real Friday 22:00 close and added "always known" opens and closes that contradicted it. The cost:
+  a downloader started mid-week does not file the week's earlier events, and history before it ran comes from the history
+  folders (Forex Factory scrape, Databento sessions).
+  A source can move that line back (`CalendarDownload.ObservedStart`, default: no move): weather does, by a day, because a
+  run's landing is only seen after it happens.
+- **No repeats.** A source keeps the latest filed version of each event from the earliest span start on, read from the files
+  at its first download. An event listed again with the same bytes (ignoring `NicTimestamp`) writes nothing, so the same
+  download an hour later, or after a restart, appends nothing (verified on three CME weeks, below).
 
-**Files.** `<server>/CalendarEvents/<type>/<yyyy-MM-dd>.calendarevent` (`CalendarEventFiles`):
-- There is one file per downloaded type and UTC day of the event, with one JSON line per version, only ever appended.
+**Files.** `<type folder>/<GetSubdirectory()>/<yyyy-MM-dd>.<type>event` (`CalendarEventFiles`), e.g.
+`Z:\EconomicEvent\2026-12-15.economicevent` or `Z:\SessionEvent\CME\ProductGroup\ES\2026-12-15.sessionevent`.
+The extension was `.calendarevent` until 2026-12-15; no such files existed.
+- **Live and backtests read the same files (2026-12-16, the user's rule).** Each type has one folder,
+  `CalendarEventFiles.GetDirectoryPath(type)` = `CalendarEventFiles.DirectoryPath` (default `Z:\`) / `<type>Event`:
+  `Z:\EconomicEvent`, `Z:\ReportEvent`, `Z:\WeatherEvent`, and `Z:\SessionEvent\CME`. CalendarDownloader appends there, and every server, live or backtest, reads
+  there, in the one format, so what live downloads is backtest history as soon as it is filed. Until 2026-12-16 live filed
+  under `<server>/CalendarEvents/<type>`, and the economic history was a different format (a whole-file JSON array per
+  day, read by its own `ReadJsonDayFiles`, now deleted), which nothing could append to.
+- There is one file per downloaded type, folder and UTC day of the event, with one JSON line per version, only ever
+  appended. Reads take every subfolder.
 - They are the history a backtest replays: each version appears when live first saw it.
 - A torn last line, left by a crash mid-append, is skipped on reading and cut by the next append. Any other line that does
   not parse throws, naming the file and line.
-- Contract and weather events are derived, never filed.
-- A backtest server reads its own folder for reports and holidays. To replay live's, copy the live server's
-  `CalendarEvents` folder into it.
+- Contract events are derived, never filed: a backtest derives them from its own headers. Weather events are filed since
+  2026-12-16 (they were derived from the timetable before).
+- **One writer:** only CalendarDownloader writes, one at a time (see "CalendarDownloader" below). Two writers would each
+  file the other's changes again, since a source reads the filed versions only at its first download.
 
-**Economic history (2026-12-15).** A backtest reads its economic events from one folder for every server,
-`CalendarPublisher.EconomicEventDirectoryPath` (default `Z:\EconomicEvent`), never from its own server's folder. Live is
-unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`.
-- **Layout (the user's):** `Z:\EconomicEvent\<yyyy-MM-dd>.economicevent`, one per UTC day of the event, each a whole-file
-  JSON array of `EconomicEvent`, read by `CalendarEventFiles.ReadJsonDayFiles`. The file is never amended, so it is a
-  plain JSON document, not appended lines. The extension comes from the type (`<type>event`), so a later history of
-  another type needs no new code. A file that does not parse throws, naming it.
-- **Content:** Forex Factory from 2024-01-02 to 2026-12-14, 14,484 events in 941 files. It was converted from two
-  archive CSVs that Codex downloaded (from GitHub archives of Forex Factory, not from Forex Factory itself). The CSVs and
-  the converter are in `Z:\EconomicEvent\Source`.
-  - Each New York week went through live's own parser, `ForexFactory.FromJson`, so the event type, currency and
-    holiday skip are live's.
+**Economic history (2026-12-15).** `Z:\EconomicEvent` holds Forex Factory's history, and live appends to the same folder
+(see "Files" above).
+- **Layout:** every type's: `Z:\EconomicEvent\<yyyy-MM-dd>.economicevent`, one per UTC day of the event, one JSON line per
+  version. Written 2026-12-16 by live's own `CalendarEventFiles.Append`, read by `ReadVersions`.
+- **Content (rebuilt 2026-12-16):** Forex Factory from 2023-12-31 to 2026-12-18 (the scrape's end), 14,992 events
+  (362 holidays) in 959 files, from a slow scrape of Forex Factory's own week pages (155 weeks, 2026-12-15; raw pages,
+  JSON and a CSV in `Z:\EconomicEvent\Source\ForexFactoryScrape`). The first build (2026-12-15, 14,484 events from two
+  archive CSVs that Codex downloaded) is kept in `Z:\EconomicEvent.backup-2026-12-16`; the arrays of the morning of
+  2026-12-16 (holidays at 00:00 New York, to 2026-12-15) in `Z:\EconomicEvent.backup-2026-12-16b`.
+  - Each New York week went through live's own parser, `ForexFactory.FromJson`, so the event type, currency and holiday
+    date are live's.
   - `NicTimestamp` is the Sunday 00:00 New York that starts the event's week, when live's weekly export first lists it.
     So the publisher shows each event when live would have.
-  - A row with no clock time ("All Day", "Tentative", "Day 2", "Oct Data") is placed at 00:00 of its date, in the
-    archive's time zone (London for 2024-25, UTC for 2026).
-  - A label other than All Day or Tentative is kept in the name ("PPI Input m/m (Feb Data)"). Catch-up releases put
+  - The time is Forex Factory's own (`dateline`), which is what live's export gives, including for a row with no clock
+    time ("All Day", "Day 2", "Oct Data": OPEC-JMMC at 09:15 UTC, a catch-up release a minute or two before its slot).
+  - `Previous` is Forex Factory's raw previous value, which the live export shows (20 of 20 revised rows checked on the
+    export of 2026-12-08); the first build held the revised one.
+  - A label other than All Day or Tentative is kept in the title ("PPI Input m/m (Feb Data)"). Catch-up releases put
     several months on one day (GBP PPI on 2025-10-22: Feb to Aug Data), and without the label they would share one
-    identity (time, name, currency) and replay as versions of one event.
+    identity (time, title, currency) and replay as versions of one event.
   - Actual values are not kept: `EconomicEvent` has no field for them, and the live export has none, so a strategy
     cannot see a release before it happens.
   - History has one version per event and no cancels.
-- **Accepted residuals:**
-  - The archive's "previous" may be the revised value rather than the one shown before the release.
-  - Nothing extends the folder past 2026-12-14. Backtests of later days get no economic events until it is topped up.
+- **The rebuild against the first build**, every difference classified (`Z:\EconomicEvent\Source\ForexFactoryScrapeConvert.cs`, its diff beside it, 2026-12-16): 14,090 events
+  matched by identity. Of those, previous differs on 3,900 (revised to raw) plus 1 that was empty; forecast on 61 that
+  were empty and 5 changed (December 2026, where the old 2026 CSV was out of date); impact on 2 (RBA Press Conference,
+  Unemployment Claims, December 2026). 382 labelled rows moved from 00:00 London or UTC to Forex Factory's time, and 2
+  clock times changed (Lloyds HPI 07:00 to 07:04, Federal Budget Balance 19:00 to 18:58). Added: 362 holidays, 25 HMRC
+  Payrolls Change (missing from the archive), 17 December 2026 changes, 37 outside the old range. Removed: 10 December
+  2026 rows Forex Factory no longer lists there. Nothing unexplained.
+- **The line rewrite against the arrays** (2026-12-16, same converter): the 362 holidays moved to Forex Factory's time on
+  the same local date (USD +8 h, CAD +8 h, GBP +3 h, CHF +1 h, EUR +1 to +2 h, JPY −5 h, CNY −4 to −5 h, AUD −7 or −8 h,
+  NZD −8 or −9 h from 00:00 New York), 77 events of 16 to 18 December were added, and the other 14,553 are identical in
+  every field. Read back through `ReadVersions` from Z: 14,992 events.
+- **Accepted residual:** days between the scrape's end (2026-12-18) and live's first download are filled only by a
+  top-up scrape: a download never files the past.
 - **Tested 2026-12-15:** a scratch backtest of ES on 2026-12-10 quoted a tick either side of mid and pulled
   (`AlgoBehaviour.Pull`, reason `EconomicEvent`) from a minute before to a minute after each high-impact USD event.
   The four CPI events (13:30 UTC, first seen Sun 2026-12-06 05:00) reached the strategy when the clock started.
@@ -4634,15 +4679,37 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
   0 of 236 window seconds had orders resting, and none of the day's 10,493 fills fell inside a window. The first fills
   came 42 ms after quoting resumed at 19:01:00.
 
-**Rings.** There are five shared arrays under the server's name, one per type:
+**Report history (2026-12-16).** `Z:\ReportEvent` holds NASS's releases of the 18 kept reports from 2024 on, built from
+NASS's own calendars (`Z:\ReportEvent\Source`: the builder, the calendars, the checked release list and its report).
+- **Sources:** each year's annual .ics as archived by the Wayback Machine (2024: 2 versions, 2025: 4), the 2026 annual
+  and the live .ics of 2026-12-15 (2026 and 2027). NASS no longer serves past years. Every file went through live's own
+  `Nass.FromIcs`, so types and commodities are live's. The archived files are New York local times, converted to UTC.
+- **When known:** a year's first calendar at its `DTSTAMP` (2024: 2023-10-13, 2025: 2024-10-15, 2026: 2025-12-04).
+  Each later calendar's added and dropped releases at its own `DTSTAMP`, or at the NASS notice that announced them, if
+  earlier: Cold Storage moved (2024-02-23), July Cattle cancelled (2024-04-09), the 2025 shutdown (2025-10-01 00:01 ET
+  for releases to 12 November), NASS's November plan (2025-10-31, to the end of November), rescheduled releases (the
+  notice of 2025-11-19), and the moved December Livestock Slaughter (2025-12-22). As live, nothing is changed after it
+  happened. A release first listed only after its own time is filed as known at that time.
+- **Ids:** 2026 on keeps the live calendar's `nass-release-N` ids, so live files no duplicate. The archived calendars
+  have a new GUID per version, so 2024 and 2025 use `-(yyyyMMdd * 100 + ReportType)` of the release's date: a moved
+  release there is a cancel and a new release.
+- **Content:** 656 versions, 28 of them cancels, 600 releases standing (2024: 153, 2025: 139, 2026 and 2027 from the live
+  calendar: 308). Against the checked list (444 releases, each date confirmed in ESMIS or by a notice): 0 missing, and 2
+  more: the slash-titled Winter Wheat seedings of 2024-01-12 and 2025-01-10, real releases (ESMIS 768626 and 768625).
+- **Release times** are NASS's scheduled ones: 12:00 ET for Crop Production, Grain Stocks, Acreage, Prospective
+  Plantings, Small Grains Summary, Rice Stocks and the seedings, 16:00 ET for Crop Progress, 15:00 ET for the rest. ESMIS
+  times are all 12:00+0000, so it gave dates only.
+
+**Rings.** There are five shared arrays under the server's name, one per type (`<server>/HolidayEvents` was removed on
+2026-12-15; `<server>/SessionEvents` added 2026-12-16, after the others, so the Mirror's layout hash changes):
 
 | Ring | Slots |
 |---|---|
 | `<server>/EconomicEvents` | 1,024 |
 | `<server>/ReportEvents` | 256 |
-| `<server>/HolidayEvents` | 1,024 |
 | `<server>/ContractEvents` | 256 |
 | `<server>/WeatherEvents` | 1,024 |
+| `<server>/SessionEvents` | 4,096 (the allocated groups and their segments: about 25 changes a group a week) |
 
 - The server allocates none of them. The first process to open one creates it, through `CalendarRings` and
   `Context.NewSharedArray`, which is now public so that each ring registers with that context for the Mirror.
@@ -4668,20 +4735,25 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
 **The publisher** (`CalendarPublisher`) is the same class live and in a backtest.
 - Each version is published at the later of two times: a week before its event (`PublishLead`) and when it was first
   seen. So the ring holds what a trader knew then: a release appears a week ahead, and an amendment when it was made.
-- **At the clock's start** it schedules every filed version from the start of today (UTC). In a backtest it stops at the
-  day after the run's end plus the lead. Then it runs the first hourly pass.
+- **At the clock's start** it schedules every filed version from the start of today (UTC): economic, report and weather
+  events, and the sessions of the allocated product groups (`ProductGroup/<root>`, the root from each allocated instrument's
+  `Definition.ProductGroupRoot`) and of the segments their events name (`MarketSegment/<id>`). In a backtest it stops at
+  the day after the run's end plus the lead. Then it runs the first hourly pass.
 - **Every whole hour:**
-  1. Live only, it downloads each source that is due: Forex Factory every hour, NASS and CME every day. It files what
-     changed and schedules it.
-  2. It derives the allocated futures' dates and the weather runs, and schedules them.
-- Live and a backtest differ in two conditions only. Only a realtime clock downloads, and a backtest replays what live
-  filed, except economic events, which it reads from the economic history folder (above).
-- A failed download alerts once per streak of failures and retries each hour.
-- Holidays are published only for the server's own product groups: those of its instrument headers when the clock starts.
-  Every group is filed.
+  1. Live, it schedules the versions CalendarDownloader filed since its last read, a group allocated since included. In
+     a backtest it reads only the sessions of a group allocated since (once, whole), and of a segment new with it. It keeps each day file's count of
+     full lines read, and reads only the lines after it (`ReadVersions` with `lineCountsByFilePath`). A last line without
+     its newline is not read yet: the downloader is writing it, or a crash left it and the next append cuts it.
+  2. It derives the allocated futures' dates and schedules them.
+- Live and a backtest differ in one condition only: a backtest's files are complete at its start, so it reads them once.
+  It never downloads; neither does live since 2026-12-16 (see "CalendarDownloader" below).
 - **Restart.** A publisher may start on a ring that still holds entries: Calendar.exe restarted while a strategy or the
   Mirror kept the ring mapped. It then carries on after the newest entry. It skips any version the ring already holds,
   meaning one with the same bytes apart from `NicTimestamp`.
+- **Verified 2026-12-16** in a scratch one-day backtest (2026-12-02, the Equity group: YM, RTY, NQ, NKD, EMD) reading the
+  new Z: folders: a test strategy received 7 high-impact economic events, 1 report (DairyProducts 12-03), 40 GFS runs and
+  33 session changes (groups YM, RY, NQ and ME, and segment 68; right trade dates); no exceptions. NKD got none: its
+  recorded status ends 2026-11-27.
 
 **Calendar.exe** (`Calendar <ServerName>`) runs beside a live server, and starts **before** it (the user, 2026-12-15).
 - At start it posts its process id in the letterbox `<server>/CalendarHeader` (`CalendarHeader`, `Provider/Allocate.cs`:
@@ -4695,7 +4767,8 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
   A backtest is not checked; its ServerSimulator publishes.
 - Start order live: Calendar, then the server. Each server restart needs a Calendar started first, because Calendar exits
   with the server.
-- It alerts as `<server>/Calendar.alert` and runs the publisher on a realtime clock.
+- It alerts as `<server>/Calendar.alert` and runs the publisher on a realtime clock. It downloads nothing: it publishes
+  what CalendarDownloader files (since 2026-12-16).
 - It exits when the server process exits.
 - Residual: the server checks only at its start. If Calendar dies later, the server keeps trading without calendar updates.
   Calendar's own alerts stop with it.
@@ -4708,61 +4781,205 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
 - A backtest needs no Calendar.exe. The ServerSimulator clears the rings, so an earlier run's entries are gone, and runs
   the publisher on the backtest's clock.
 
+**Production calendar processes (the user's design, 2026-12-16; agreed, not built yet).** Until it is built, the code
+does what the Calendar.exe text above says. Two processes:
+1. **CalendarDownloader** (below): one, running 24/7, downloading every source to files.
+2. **CalendarPublisher** (`CalendarPublisher <ServerName>`, the `Calendar` project's program, renamed from Calendar.exe):
+   one per server that wants a calendar. It publishes the files into that server's rings.
+- **The publisher.**
+  - At start it posts its process id in `<server>/CalendarHeader` (`CalendarProcessId`, unchanged). A second publisher for
+    the same server is refused while the first is alive.
+  - Every second it peeks `<server>/ServerHeader`:
+    - Empty: no server yet. It keeps running and peeks again, so it can start before the server.
+    - A header naming a live process: it attaches read-only, starts publishing, and from then on watches that process.
+    - A header naming a process that has exited (a stale header that another process, e.g. the Mirror, still maps): treated
+      as empty, so it keeps waiting. Today's Calendar.exe stops instead.
+  - When the watched server process exits, the publisher exits. A restarted server posts a new header, so it needs a new
+    publisher.
+- **The server decides, outside the context.** `ServerContext.Connect` no longer checks anything about the calendar.
+  - A server that wants a calendar checks before posting its header. If `<server>/CalendarHeader` does not name a live
+    process, it throws: start `CalendarPublisher <ServerName>` first. As today it opens the box, peeks (empty reads 0),
+    closes it at once and tests the process. The check stays one library helper, `ServerContext.ThrowIfCalendarNotRunning`,
+    made public: `Connect` stops calling it and the server calls it (C++ the same, P86; ILink3's request).
+  - A server that does not want one skips the check, and a publisher started later still attaches to its live header.
+  - C#: `Server.IsCalendarRequired` (static, default true, checked in realtime only: a backtest's ServerSimulator
+    publishes itself). C++: CmeServer's own setting (P86).
+- **Start orders:**
+  - Publisher, then a server that requires one: works.
+  - A server that requires one, with no publisher: refused.
+  - A server that does not require one: either order works.
+- Residual, unchanged: the server checks only at its start, so a publisher that dies later leaves the server trading
+  without calendar updates.
+
+**CalendarDownloader** (`CalendarDownloader.exe`, no arguments; 2026-12-16, the user's design) downloads every source
+24/7 and files what changed on Z:. It knows no server: every server, live and backtest, reads the files.
+- **Every minute** it calls each source's `CalendarSource.DownloadChanges`, which downloads when due (Forex Factory every
+  hour, NASS every day, CME's TradingSessionList.dat every hour, the weather buckets every 5 minutes; due once the
+  interval has passed since the last try, failed or not) and appends the new, amended and cancelled versions, stamped
+  with the time it saw them. It prints a line when it filed anything. Until 2026-12-16 (evening) it passed each whole
+  hour, which could not poll weather landings.
+- **No repeats across restarts:** a source compares each download with the latest filed versions, read from the files at
+  its first download, so a restart files nothing that is already there.
+- **Failures:** a failed download, or a failed write to Z:, alerts once per streak and retries at the next pass; a
+  failed write is not counted as filed, so the next try compares against the files again and files it then
+  (`_latestCalendarEvents` is reset). The streak flag is cleared only after a filed download, so a source whose download
+  works but whose filing keeps failing alerts once, not every try. One failing source does not stop the others.
+- **Stale CME file:** `TradingSessionList.Download` throws when the file's last change is more than 3 days old (its
+  last change is its last trade date's Friday close, and CME publishes the next file on Sunday), so a file CME stopped
+  publishing alerts.
+- **Alerts** go to the console and to its own Telegram, `<DirectoriesRoot>/CalendarDownloader/Telegram/Alert.telegramconfig`
+  (S:\CalendarDownloader\Telegram\Alert.telegramconfig). The file must exist: the downloader does not start without it.
+- **One at a time.** Every minute it rewrites `<DirectoriesRoot>/CalendarDownloader/CalendarDownloader.heartbeat`
+  (`CalendarDownloaderHeartbeat`: machine, process id, time; whole-file JSON written through a temporary file). A second
+  downloader refuses to start while the first is alive: on the same machine, while its process is alive; on another
+  machine, while its heartbeat is less than 10 minutes old. A heartbeat that cannot be written (S: away) alerts once per
+  streak and the downloads go on. Residual: two started on different machines within the same minute both run.
+- **Verified 2026-12-16** in a scratch harness compiling the real `Program.cs` with Z: and S: pointed at a copy (the real
+  economic history, empty report and session folders):
+  - First pass: 6 economic versions, 14,918 session versions, NASS failed (a passing DNS failure, alerted, retried).
+  - Restart: 0 economic and 0 session versions; NASS then filed 158 reports in 112 day files.
+  - A second downloader on the same machine was refused, naming the first.
+  - The publisher's hourly read took exactly one appended version, skipped a torn line after it, and read the line once
+    the next append cut and rewrote it.
+
 **Sources.**
 - **Forex Factory** (`ForexFactory.ThisWeekUrl`): this week's export.
-  - The title becomes `Name`, cut to 64 characters. The time is converted to UTC from the feed's offset.
+  - The title becomes `Title`, cut to 64 characters (the longest in three years is 40). The time is converted to UTC from the feed's offset.
   - The country becomes `Currency`. `CNY` (18) and `All` (255) were added on 2026-12-07. An unknown code throws, so it is
     added to `Currency` rather than dropped, and the next hour retries.
-  - The impact is High, Medium or Low. The feed's Holiday rows are skipped: exchange holidays come from CME.
+  - The impact is High, Medium, Low or Holiday (see "Holidays are economic events").
   - The type comes from a table of title words in `Economic.cs`: "Speaks" and "Press Conference" are Speech.
   - The span is the New York Sunday-to-Sunday week of its first event.
+- **Holidays are economic events (2026-12-15).** The user's decision: a holiday is for the trader, who sees why a market
+  is thin; algos act only on exchange hours, which become session events. So a Forex Factory "Holiday" row is kept as an
+  `EconomicEvent` with `ImpactType.Holiday` (3), and `HolidayEvent` (CME breaks named from Nager.Date) is gone.
+  - Forex Factory gives a currency and a title such as "Bank Holiday" or "Italian Bank Holiday", and no type. The day it
+    picks is the currency's market holiday (US Thanksgiving 2025-11-27 is "US Bank Holiday", USD).
+  - A holiday starts at about 8 am local (the user's rule, 2026-12-16), which is Forex Factory's own time, kept as it is:
+    07:00 to 09:00 in the currency's market on the real holiday date (US 08:00 New York, Japan 09:00 Tokyo, Italy 08:03
+    Rome). Before, it was filed at 00:00 New York: first on the New York date, which put 99 Asia-Pacific holidays in three
+    years a day early, then on the currency's date. The export's span holds every row it lists, so no holiday falls
+    before it.
+  - The export also marks a daylight-saving shift Holiday. A Holiday row whose title lacks "Holiday" is skipped.
+  - `EconomicEventFilter` passes a holiday only when its `ImpactTypes` names Holiday; an empty set (any impact) excludes
+    it, so an algo's subscription never gets one.
+  - In the widget a holiday is an Economic row with impact Holiday, its currency as the subject, and no type or values.
+  - Verified 2026-12-15 on the saved export of 2026-12-08: "Italian Bank Holiday", EUR, at 2026-12-08 05:00 UTC; the
+    default filter dropped it and a Holiday filter passed it; a daylight-saving row was skipped; the span was unchanged.
 - **NASS** (`Nass.ReleaseCalendarUrl`): the release calendar (.ics).
-  - 18 reports are kept by their exact titles, each with its commodities. The rest are skipped.
+  - 18 reports are kept by their exact titles, each with its commodities. The rest are skipped. Winter Wheat and Canola
+    Seedings has two titles: NASS wrote "Winter Wheat/Canola Seedings" in 2024, 2025 and 2027 (added 2026-12-16).
   - The span runs from the first release to the last.
-- **CME trading schedules** (Reference Data API).
-  - The credentials are read from `S:\CME\Config\ReferenceDataApi.json` (`Production`) into memory only.
-  - Test schedules are skipped.
-  - In each schedule, an open period runs from an "open" to the next event that is not.
-  - A break between two open periods is a holiday when it is not the normal week's: in the 12 weeks around it (6 each
-    side, within the schedule), fewer than a third as many breaks stop on its Chicago weekday with a length within an hour
-    of its own.
-  - **Why the weeks around it:** schedules change their hours. The crypto products went 24/7 in May 2026, the Bloomberg
-    index changed in October 2026, and Black Sea wheat dropped a mid-session break in July 2026. Over the 2.4 years the API
-    returns, an old week's breaks are rare and would all look like holidays.
-  - **Why within an hour:** on a daylight-saving weekend the weekend break is an hour shorter or longer.
-  - **Why lengths, not clock times:** a schedule kept in another zone moves against Chicago's for the weeks their daylight
-    saving differs.
-  - **Why not a fixed count:** "fewer than 10" (the first rule) missed ES's Monday holidays, which come 11 times in 2.4
-    years.
-  - Names come from Nager.Date's US holidays, in this order:
-    1. a nationwide holiday on a Chicago day the break covers;
-    2. a state holiday on such a day (Good Friday is one);
-    3. a nationwide holiday the day before the break stops, plus " (early close)";
-    4. otherwise "Holiday". These are other countries' holidays and unusual maintenance windows.
-  - Each break becomes one event per product group (codes of up to 4 characters).
-  - The cancel span is the range that every schedule running now covers. Schedules that have ended or not yet begun are
-    left out, because a group moves to a new schedule on a date.
+- **Session events (2026-12-15)** (`Session.cs`: `SessionEvent`, `TradingSessionList`). The user's decision: one source,
+  CME's TradingSessionList.dat, for both kinds; the Reference Data API is not used (`CmeTradingSchedules`, its downloader,
+  was deleted, and with it the holiday rule that read breaks from it).
+  - **The file:** `TradingSessionList.Url`, `ftp://ftp.cmegroup.com/SBEFix/Production/TradingSessionList.dat`, anonymous FTP
+    (it does not answer over HTTPS), read with `FtpWebRequest`, which is obsolete but .NET's only FTP client. CME publishes
+    it weekly (the copy of 2026-12-15 was last modified Sunday 2026-12-13 09:31 UTC): one FIX 35=BJ line per product group,
+    SOH-separated. Tags: 1300 segment, 1151 group, 75 trade date, then 336 state and 341 its start (UTC,
+    yyyyMMddHHmmss plus 6 fraction digits); 625=30 (no-cancel) is dropped.
+  - **One folder for every CME environment** (the user, 2026-12-16): only Production's file is downloaded, into
+    `Z:\SessionEvent\CME`, which backtests and every live server read, CME_Production and CME_NewRelease alike. NewRelease
+    therefore gates its gateway logons on Production's hours; its own file (`SBEFix/NRCert/`) is not downloaded.
+    Per-environment folders were declined to keep it simple. Checked by ILink3 on NRCert's file of the week of 2026-11-08:
+    the same 28 segments, and NewRelease's six served segments (64, 68, 70, 71, 78, 88) have the same live spans as
+    Production's. NewRelease's own maintenance windows (Wednesday 05:00-12:00 CT, daily 16:15-17:00 CT) are in neither file.
+  - **States:** 21 PreOpen, 17 Open, 2 Halted, 26 PostClose, 4 Closed, 18 NotAvailableForTrading. Any other throws, so a new
+    state is mapped rather than misread. These six were all the file held on 2026-12-13.
+  - **A group's events:** each change, sorted by time (a line lists trade dates, and a day's states, out of time order); at
+    one instant the later trade date's state wins; a state equal to the one before is dropped. Groups in segment NONE (CME's
+    test groups) are skipped. `Name` is "ES PreOpen". Folder `ProductGroup/<root>`.
+  - **A segment's events:** Open once any of its groups is PreOpen, Open, Halted or PostClose, Closed once none is (the iLink
+    rule agreed with the CME server's session), decided once per instant so groups swapping at one time do not blink it.
+    `Name` is "Segment 64 Open", `TradeDate` 0. Folder `MarketSegment/<id>`.
+  - **Spans:** a group's runs from its first listed change to its last; a segment's over all its groups' changes.
+  - **Folder:** `TradingSessionList.DirectoryPath`, default `Z:\SessionEvent\CME` (CME = Production): sessions are data,
+    not a server's state. CalendarDownloader files them hourly; the publisher puts the allocated groups' and their
+    segments' into `<server>/SessionEvents` (2026-12-16). The CME server's own reader is still to come.
+  - **Verified 2026-12-15** on the weekly files of 11-22, 11-29 and 12-13, in a scratch harness:
+    - ES in the 11-29 week gives the 15 changes of the recorded Databento status checked earlier (PreOpen Sunday 22:00 and
+      weekdays 22:45, Open 23:00, Closed 22:00), each with its trade date and segment 64.
+    - No two events of one download share an identity.
+    - Each week: the first download appended its future events (19,478, 21,778, 21,948); the same file an hour later and a
+      restart appended nothing.
+    - The 11-29 file cancelled 5 events, all a segment's Closed or Open at the trailing edge of the 11-22 file (segment 38,
+      CME's internal test segment, Sun 17:00 and Mon 10:00; 68 Mon 14:30; 88 Mon 15:40; 74 Mon 22:00). There the older
+      file lists only some of a segment's groups, so the segment state it gives is wrong. Each was cancelled a day before it
+      would have happened.
+    - Times: parsing a week 0.14 s; the hourly compare about 2 s (it is quadratic); a restart 3.5 s, but 33 s when the
+      files were written seconds before (measured twice in one process: 33 s, then 3.5 s for the same read).
+  - **Residual:** a segment event at the trailing edge of a file can be wrong until the next weekly file cancels it. That is
+    safe only while CME publishes on Sunday; an alert for a file older than 7 days by Monday is proposed, not built.
+  - **History (2026-12-16)** in `Z:\SessionEvent\CME`, built from the recorded Databento status (`Z:\TickHistory\Databento`,
+    the outright futures' `TradingStatus` tick files; builder, log and diffs in `Z:\SessionEvent\Source`):
+    - A group's change is a (time, state) pair that at least half of the day's busiest count of its contracts carry, on a
+      whole second (CME's schedule is whole seconds; a velocity-logic pause, e.g. ES Mon 07:55:48.084545 CT, is market data
+      and is dropped: 10,531 such pairs), then live's rules: the last state at one instant wins, a repeated state is dropped.
+      The group root comes from the catalog (`Z:\InstrumentDetails\Databento`), the segment from CME's file of 2026-12-13.
+    - **Trade date:** the first CME business day on or after the Chicago date of the group's next Closed. Business days come
+      from the data: a Chicago date on which at least half the groups trading that week close (in 2024-09 to 2026-12 every
+      weekday but the holidays; Labor Day 2026 and Thanksgiving 2026 have one group closing and are not). Past the data's
+      last business day, the next weekday.
+    - Segment events by live's own `TradingSessionList.AddMarketSegmentEvents`. Each event first seen when CME's weekly file
+      listed it: the Sunday 09:30 UTC at or before it.
+    - After the ticks end (2026-12-06 23:00), CME's file of 2026-12-13 as live would have filed it: what it lists after it
+      came out (21,948 events, first seen 2026-12-13 09:30). The days 2026-12-07 to 12-13 09:30 have no sessions.
+    - **Content:** 180,169 events (148,898 group, 31,271 segment) of 206 groups, 2024-09-01 to 2026-12-21, in 65,200 files;
+      read back whole; no two share an identity.
+    - **Against CME's own files** (11-22 and 11-29 weeks, the history's groups, each group over its own span): 3,054 and
+      3,486 changes matched; trade dates differ on 0 and 0. Every other difference is a limit of the recorded status, which
+      has four states only (Open, PreOpen, Closed, Halted): CME's NotAvailableForTrading shows as Closed (63 and 109: the
+      grains' 13:30 CT break, the crypto groups' Saturday 08:00 maintenance, Thanksgiving); the PostClose and the 22:00
+      Closed that follow it are missing (90 and 165); the trade-at-settlement groups (TA, TP, TW...) pre-open at a random
+      second after 22:45, recorded as Halted at 22:45:00 and PreOpen at 00:00 (41 and 51 missing, 12 and 15 extra);
+      the crypto groups' staggered pre-opens show the same (6 and 9, 2 of them Thanksgiving closes at 21:00); a Saturday
+      08:00 NotAvailableForTrading after a Friday Closed is a repeat in the recorded status (17 in the 11-22 week); NKD's
+      recorded status stops on 2026-11-27 (15). That accounts for all 154 and 240 of CME's changes not in the history.
+    - Not covered: groups with no outright future in the recorded data (options-only groups), before 2026-12-13. So a
+      segment's Open and Closed before then are computed over the history's groups only, a subset of the segment's; a backtest
+      reading segment hours from that period sees the rule over that subset (ILink3, 2026-12-16).
 - **Contract dates:** derived every hour from the allocated futures' headers: FirstPosition (physically settled only),
   LastTrade and FlatBy. A new date is always known (0); a moved one is first seen now. They are in the calendar for the
   GUI: a strategy reads its own contract's dates straight from its header (`Future.FlatByTimestamp`), with no wait.
-- **Weather:** a fixed timetable of the runs' usual first and last data. It is derived for each day up to the lead ahead,
-  the same live and in a backtest. Delays are after the run time (UTC):
+- **Weather** (`WeatherRuns`, 2026-12-16; derived from the timetable until then). CalendarDownloader files each run in
+  `Z:\WeatherEvent` every 5 minutes: from 8 days ahead (`Lookahead`) at its timetable's times, then, once its first or last
+  file lands in the public bucket (AWS S3, anonymous listing of the exact key), at the landing time. Landings are looked
+  for from an hour before the timetable's time until a day after it (`LandingWindow`, also the download's `ObservedStart`,
+  so a landing is filed although it has happened); a run whose data lands more than a day late keeps its timetable time.
+  - Keys: GFS `noaa-gfs-bdp-pds` `gfs.t<HH>z.pgrb2.0p25.f000` and `.f384`; GEFS `noaa-gefs-pds` `gec00 ... f000` and
+    `geavg ... f384`; ECMWF `ecmwf-forecasts` `<day>/<HH>z/ifs/0p25/oper` (HRES) and `/enfo` (ENS, the `ef` files), last
+    step 360 h at 00z and 12z, 144 h at 06z and 18z. ECMWF's first data goes to its paid feeds first and is never seen, so
+    its time stays the timetable's; CPC's outlooks are never seen either.
+  - **Timetable** (`s_weatherRuns`): median first and last landings in 2026 (ECMWF last since its 2025-10-01 schedule;
+    ECMWF first is its dissemination timetable). Delays after the run time (UTC):
 
 | Run | GFS | GEFS | ECMWF HRES | ECMWF ENS |
 |---|---|---|---|---|
-| 00z | 3:34 / 5:15 | 3:47 / 6:33 | 5:45 / 7:34 | 6:40 / 7:40 |
-| 06z | 3:31 / 5:14 | 3:46 / 6:32 | 5:45 / 6:27 | 6:40 / 7:04 |
-| 12z | 3:33 / 5:20 | 3:49 / 6:34 | 5:45 / 7:34 | 6:40 / 7:40 |
-| 18z | 3:32 / 5:13 | 3:50 / 7:08 | 5:45 / 6:27 | 6:40 / 7:04 |
+| 00z | 3:35 / 5:16 | 3:46 / 6:31 | 5:45 / 7:35 | 6:40 / 7:46 |
+| 06z | 3:32 / 5:13 | 3:46 / 6:31 | 5:45 / 6:27 | 6:40 / 7:08 |
+| 12z | 3:33 / 5:14 | 3:47 / 6:32 | 5:45 / 7:35 | 6:40 / 7:46 |
+| 18z | 3:36 / 5:16 | 3:47 / 7:07 | 5:45 / 6:27 | 6:40 / 7:08 |
 
-  The CPC outlook comes at 15:00 New York time.
+  The CPC outlook comes at 15:00 New York time, every day.
+  - **History (2026-12-16)** in `Z:\WeatherEvent` (builder, landings and the collector's report in `Z:\WeatherEvent\Source`):
+    every S3 landing of the four models' first and last files, 2023-12-31 00z to 2026-12-15 06z (17,312 runs, 38,691
+    anonymous listings, 12 runs hand-checked to the second), replayed through live's polling: a timetable version 8 days
+    ahead, a version at the first 5-minute poll after each landing (no earlier than an hour before the timetable's time),
+    the same window and never-change-the-past rule. 44,353 versions of 18,505 runs (CPC included), read back whole; 4
+    landings fell outside the window (ECMWF runs up to 38 hours late in September 2024) and were not filed, as live would
+    not. Three landings are later overwrites, not the run's (GFS 2026-02-21 00z first, ECMWF ENS 2024-01-31 00z last, HRES
+    2026-10-22 00z last): left out, so those runs keep their timetable time.
+  - Verified 2026-12-16: the downloader started on a copy of the history filed only real changes: GFS 12z's first file at
+    15:33:58, the runs that entered the 8-day window, and nothing again on the next pass.
 
 **Strategies** (`CalendarFeed`). Each Scenario builds one feed, as `Scenario.CalendarFeed`, before its strategies.
 - There is one feed per type. A strategy calls `Subscribe(filter, handler)`.
 - Every minute on the clock thread, live and in a backtest, each ring's new versions go to every handler whose filter
   matches.
 - A filter is a struct holding one bitset per field. An empty bitset matches any value, and `Currency.All` matches any
-  currency filter. `HolidayEventFilter` takes product group roots, and `ContractEventFilter` takes instrument ids.
+  currency filter. A holiday passes only a filter that names `ImpactType.Holiday`. `ContractEventFilter` takes instrument
+  ids. `SessionEventFilter` takes trading statuses, one group root (empty: any group and the segments) and one segment
+  (0: any).
 - A handler subscribed before the clock starts gets every entry still in the ring first.
 - Handlers run on the clock thread, not the strategy thread. Anything the strategy thread needs, a handler must hand
   across itself.
@@ -4781,12 +4998,13 @@ unchanged: Calendar.exe still files and reads `<server>/CalendarEvents/Economic`
 - Every second it copies every slot of the five rings and keeps each event's latest version, the one with the highest
   `NicTimestamp`.
 - It drops cancelled events and those before yesterday (UTC), and lists the rest by time.
-- Columns: time, countdown, type, sub-type, impact, name, subject, details, and updated (the `NicTimestamp`).
+- Columns: time, countdown, type, sub-type, impact, name (an economic title, a contract's root and period, a session's group root or "Segment 64", else empty), subject, details, and updated (the `NicTimestamp`).
 - Filters: toggles by type and by impact, plus the column regex filters.
 - Past rows are grey and the next event is yellow. "Now" is `Clock.Now` live, and the latest market-data timestamp in a
   backtest.
 - It is on the phone as well.
-- A layout saved with the old types (Corporate, Index) no longer parses, so the widget opens with its defaults.
+- A layout saved with the old types (Corporate, Index, and Holiday since 2026-12-15) hidden no longer parses, so the widget
+  opens with its defaults.
 
 **Removed:**
 - the 2026-12-07 window: `CalendarEvent128` and its `<server>/CalendarEvents` array;
@@ -4801,18 +5019,18 @@ No files of the old layout existed, locally or on the box.
 from the definition alone. `Future.FlatByTimestamp` forwards to it, and the behaviour is unchanged.
 
 **Residuals.**
-- A late weather run shows at its usual time. A strategy that needs the real landing must check for itself.
-- Holidays of product groups added to the server mid-run are not published until Calendar.exe or the backtest restarts.
 - A reader lapped by the publisher skips the entries overwritten in between, and `LappedCount` counts each lap.
-- Backtests use today's weather timetable. Historical ECMWF timetable changes are not modelled.
+- A weather run's first version, filed 8 days ahead, uses today's timetable, in history too; its landed versions replace it.
+  ECMWF's first data is never seen (it goes to paid feeds first), so its time is the timetable's, in history too.
 - Forex Factory has no ids. A moved release is a cancel of the old one and a new event.
-- Names of other countries' holidays are not looked up. They show as "Holiday".
-- Nothing starts Calendar.exe on the box yet. It has to be started before the live server (see the C++ handoff, C38 and P85).
+- A holiday's name is Forex Factory's ("Bank Holiday"), not the day's own ("Thanksgiving"), and it has no type.
+- Nothing starts Calendar.exe or CalendarDownloader.exe on the box yet. Calendar.exe has to be started before the live
+  server (see the C++ handoff, C38 and P85); CalendarDownloader runs on one machine at all times.
 
 **Verified** in a scratch harness against the real files saved on 2026-12-08: the NASS calendar, the 187 CME trading
 schedules, and one live Forex Factory download. 26 checks passed:
 - **NASS:** every kept release has a type and an id.
-- **CME:** 17,265 holiday events, with a cancel span of 2026-12-06 to 2027-02-28.
+- **CME** (the holiday rule, removed 2026-12-15): 17,265 holiday events, with a cancel span of 2026-12-06 to 2027-02-28.
   - ES and ZC list exactly CME's US holidays, 2025-12 to 2028-04: Christmas, New Year, MLK, Presidents, Good Friday,
     Memorial, Juneteenth, Independence, Labor, Thanksgiving and its Friday early close.
   - No daylight-saving weekend appears.

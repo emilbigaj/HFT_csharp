@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\HFT.targets" />
+
+	<!-- CalendarDownloader.exe: downloads the calendar's sources 24/7 and files them on Z: for every server, live and backtest -->
+	<ItemGroup>
+		<ProjectReference Include="..\Calendar\Calendar.csproj" />
+	</ItemGroup>
+
+</Project>

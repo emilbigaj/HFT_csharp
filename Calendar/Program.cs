@@ -5,8 +5,8 @@ using Provider;
 using Socket;
 using Tools;
 
-// Calendar <ServerName>: starts before a live server, which refuses to start without it; downloads the calendar's sources, files what
-// changed and publishes the calendar into the server's rings; exits with the server (see Spec.md "Calendar"). A backtest needs no
+// Calendar <ServerName>: starts before a live server, which refuses to start without it; publishes the calendar CalendarDownloader
+// files on Z: into the server's rings, and what it files since each hour; exits with the server (see Spec.md "Calendar"). A backtest needs no
 // Calendar.exe: its ServerSimulator publishes.
 Clock.Mode = ClockMode.Realtime;
 if (args.Length != 1)

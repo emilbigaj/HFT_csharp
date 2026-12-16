@@ -55,21 +55,23 @@ public enum Commodity : byte
     NonfatDryMilk = 15,
 }
 
-/// A scheduled USDA report on a market CME trades. 104 bytes. Cold path.
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+/// A scheduled USDA report on a market CME trades. 64 bytes. Cold path.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
 [method: MethodImpl(MethodImplOptions.AggressiveInlining)]
 public struct ReportEvent() : ICalendarEvent<ReportEvent>
 {
-    public CalendarEventHeader CalendarEventHeader = new(CalendarEventType.Report);   // @0: Timestamp = released; Name = NASS's title
-    public ReportType ReportType;                     // @88
-    private byte _reserved0;                          // @89
+    public CalendarEventHeader CalendarEventHeader = new(CalendarEventType.Report);   // @0: Timestamp = released
+    public ReportType ReportType;                     // @24
+    private byte _reserved0;                          // @25
     private byte _reserved1;
-    private byte _reserved2;                          // @91
-    public int ReleaseId;                             // @92: NASS's id for the release (its .ics UID nass-release-6687)
-    public Bitset64<Commodity> Commodities = new();   // @96: what the report covers, from its type
+    private byte _reserved2;                          // @27
+    public int ReleaseId;                             // @28: NASS's id for the release (its .ics UID nass-release-6687)
+    public Bitset64 Commodities = new();   // @32: what the report covers, from its type (bit n = Commodity n); @40-63 spare
 
     public static CalendarEventType CalendarEventType => CalendarEventType.Report;
+
+    public readonly string GetSubdirectory() => "";
 
     /// NASS's own id: a moved release is an amendment.
     public readonly bool IsSameEvent(in ReportEvent other) => ReleaseId == other.ReleaseId;
@@ -78,11 +80,11 @@ public struct ReportEvent() : ICalendarEvent<ReportEvent>
 /// Which reports a handler gets: each set left empty matches any value. Cold path.
 public struct ReportEventFilter() : ICalendarEventFilter<ReportEvent>
 {
-    public Bitset64<ReportType> ReportTypes = new();
-    public Bitset64<Commodity> Commodities = new();   // matches a report about any of them
+    public Bitset64 ReportTypes = new();   // bit n = ReportType n
+    public Bitset64 Commodities = new();   // bit n = Commodity n; matches a report about any of them
 
     public readonly bool IsMatch(in ReportEvent reportEvent) =>
-        ReportTypes.IsAnyOrContains(reportEvent.ReportType) && Commodities.IsAnyOrOverlaps(reportEvent.Commodities);
+        ReportTypes.IsEmptyOrContains((int)reportEvent.ReportType) && Commodities.IsEmptyOrOverlaps(reportEvent.Commodities);
 }
 
 /// The agricultural reports' source: NASS's release calendar (.ics), the year's releases with NASS's own ids. Only the titles in
@@ -92,29 +94,30 @@ public static class Nass
 {
     public static string ReleaseCalendarUrl { get; set; } = "https://www.nass.usda.gov/data-and-statistics/calendar/release-calendar.ics";
 
-    private static readonly Bitset64<Commodity> s_grains = new Bitset64<Commodity>().With(Commodity.Corn).With(Commodity.Soybeans).With(Commodity.Wheat).With(Commodity.Oats).With(Commodity.Rice);
+    private static readonly Bitset64 s_grains = new Bitset64().With((int)Commodity.Corn).With((int)Commodity.Soybeans).With((int)Commodity.Wheat).With((int)Commodity.Oats).With((int)Commodity.Rice);
 
     // Each kept title, its report and what it covers
-    private static readonly Dictionary<string, (ReportType ReportType, Bitset64<Commodity> Commodities)> s_reportsByTitle = new()
+    private static readonly Dictionary<string, (ReportType ReportType, Bitset64 Commodities)> s_reportsByTitle = new()
     {
         ["Crop Production"] = (ReportType.CropProduction, s_grains),
         ["Crop Progress"] = (ReportType.CropProgress, s_grains),
-        ["Grain Stocks"] = (ReportType.GrainStocks, new Bitset64<Commodity>().With(Commodity.Corn).With(Commodity.Soybeans).With(Commodity.Wheat).With(Commodity.Oats)),
+        ["Grain Stocks"] = (ReportType.GrainStocks, new Bitset64().With((int)Commodity.Corn).With((int)Commodity.Soybeans).With((int)Commodity.Wheat).With((int)Commodity.Oats)),
         ["Acreage"] = (ReportType.Acreage, s_grains),
         ["Prospective Plantings"] = (ReportType.ProspectivePlantings, s_grains),
-        ["Small Grains Summary"] = (ReportType.SmallGrainsSummary, new Bitset64<Commodity>().With(Commodity.Wheat).With(Commodity.Oats)),
-        ["Winter Wheat and Canola Seedings"] = (ReportType.WinterWheatSeedings, new Bitset64<Commodity>().With(Commodity.Wheat)),
-        ["Grain Crushings"] = (ReportType.GrainCrushings, new Bitset64<Commodity>().With(Commodity.Corn).With(Commodity.Soybeans).With(Commodity.SoybeanOil).With(Commodity.SoybeanMeal)),
-        ["Fats & Oils"] = (ReportType.FatsAndOils, new Bitset64<Commodity>().With(Commodity.Soybeans).With(Commodity.SoybeanOil).With(Commodity.SoybeanMeal)),
-        ["Rice Stocks"] = (ReportType.RiceStocks, new Bitset64<Commodity>().With(Commodity.Rice)),
-        ["Flour Milling"] = (ReportType.FlourMilling, new Bitset64<Commodity>().With(Commodity.Wheat)),
-        ["Cattle on Feed"] = (ReportType.CattleOnFeed, new Bitset64<Commodity>().With(Commodity.LiveCattle).With(Commodity.FeederCattle)),
-        ["Hogs and Pigs"] = (ReportType.HogsAndPigs, new Bitset64<Commodity>().With(Commodity.LeanHogs)),
-        ["Livestock Slaughter"] = (ReportType.LivestockSlaughter, new Bitset64<Commodity>().With(Commodity.LiveCattle).With(Commodity.LeanHogs)),
-        ["Cold Storage"] = (ReportType.ColdStorage, new Bitset64<Commodity>().With(Commodity.LeanHogs).With(Commodity.Butter).With(Commodity.Cheese)),
-        ["Cattle"] = (ReportType.Cattle, new Bitset64<Commodity>().With(Commodity.LiveCattle).With(Commodity.FeederCattle)),
-        ["Milk Production"] = (ReportType.MilkProduction, new Bitset64<Commodity>().With(Commodity.Milk)),
-        ["Dairy Products"] = (ReportType.DairyProducts, new Bitset64<Commodity>().With(Commodity.Butter).With(Commodity.Cheese).With(Commodity.DryWhey).With(Commodity.NonfatDryMilk)),
+        ["Small Grains Summary"] = (ReportType.SmallGrainsSummary, new Bitset64().With((int)Commodity.Wheat).With((int)Commodity.Oats)),
+        ["Winter Wheat and Canola Seedings"] = (ReportType.WinterWheatSeedings, new Bitset64().With((int)Commodity.Wheat)),
+        ["Winter Wheat/Canola Seedings"] = (ReportType.WinterWheatSeedings, new Bitset64().With((int)Commodity.Wheat)),   // NASS's title in 2024, 2025 and 2027
+        ["Grain Crushings"] = (ReportType.GrainCrushings, new Bitset64().With((int)Commodity.Corn).With((int)Commodity.Soybeans).With((int)Commodity.SoybeanOil).With((int)Commodity.SoybeanMeal)),
+        ["Fats & Oils"] = (ReportType.FatsAndOils, new Bitset64().With((int)Commodity.Soybeans).With((int)Commodity.SoybeanOil).With((int)Commodity.SoybeanMeal)),
+        ["Rice Stocks"] = (ReportType.RiceStocks, new Bitset64().With((int)Commodity.Rice)),
+        ["Flour Milling"] = (ReportType.FlourMilling, new Bitset64().With((int)Commodity.Wheat)),
+        ["Cattle on Feed"] = (ReportType.CattleOnFeed, new Bitset64().With((int)Commodity.LiveCattle).With((int)Commodity.FeederCattle)),
+        ["Hogs and Pigs"] = (ReportType.HogsAndPigs, new Bitset64().With((int)Commodity.LeanHogs)),
+        ["Livestock Slaughter"] = (ReportType.LivestockSlaughter, new Bitset64().With((int)Commodity.LiveCattle).With((int)Commodity.LeanHogs)),
+        ["Cold Storage"] = (ReportType.ColdStorage, new Bitset64().With((int)Commodity.LeanHogs).With((int)Commodity.Butter).With((int)Commodity.Cheese)),
+        ["Cattle"] = (ReportType.Cattle, new Bitset64().With((int)Commodity.LiveCattle).With((int)Commodity.FeederCattle)),
+        ["Milk Production"] = (ReportType.MilkProduction, new Bitset64().With((int)Commodity.Milk)),
+        ["Dairy Products"] = (ReportType.DairyProducts, new Bitset64().With((int)Commodity.Butter).With((int)Commodity.Cheese).With((int)Commodity.DryWhey).With((int)Commodity.NonfatDryMilk)),
     };
 
     /// The calendar's kept releases, downloaded now, and the span they cover: its first release to its last. Throws when the
@@ -125,19 +128,16 @@ public static class Nass
     public static CalendarDownload<ReportEvent> FromIcs(string ics)
     {
         // Step 1: each release's UID, start and title, the span over all of them
-        List<ReportEvent> _reportEvents = new();
-        Timestamp _spanStart = Timestamp.MaxValue;
-        Timestamp _spanEnd = Timestamp.MinValue;
+        CalendarDownload<ReportEvent> _calendarDownload = new(new(), new());
         foreach (string eventText in ics.Split("BEGIN:VEVENT")[1..])
         {
             string uid = GetIcsValue(eventText, "UID");
             Timestamp releaseTimestamp = Timestamp.FromDateTime(DateTime.ParseExact(GetIcsValue(eventText, "DTSTART"), "yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal));
-            _spanStart = _spanStart.Min(releaseTimestamp);
-            _spanEnd = _spanEnd.Max(releaseTimestamp + Duration.FromNanoseconds(1));
+            _calendarDownload.WidenSpan("", releaseTimestamp);
 
             // Step 2: a kept title as a report
             string title = GetIcsValue(eventText, "SUMMARY").Replace("\\,", ",");
-            if (!s_reportsByTitle.TryGetValue(title, out (ReportType ReportType, Bitset64<Commodity> Commodities) report))
+            if (!s_reportsByTitle.TryGetValue(title, out (ReportType ReportType, Bitset64 Commodities) report))
                 continue;
             ReportEvent reportEvent = new()
             {
@@ -146,10 +146,9 @@ public static class Nass
                 Commodities = report.Commodities,
             };
             reportEvent.CalendarEventHeader.Timestamp = releaseTimestamp;
-            reportEvent.CalendarEventHeader.Name = CalendarSources.NewString64(title);
-            _reportEvents.Add(reportEvent);
+            _calendarDownload.CalendarEvents.Add(reportEvent);
         }
-        return _spanStart == Timestamp.MaxValue ? new CalendarDownload<ReportEvent>(_reportEvents, Timestamp.MinValue, Timestamp.MinValue) : new CalendarDownload<ReportEvent>(_reportEvents, _spanStart, _spanEnd);
+        return _calendarDownload;
     }
 
     // The value of one "NAME:value" line of an event; throws when the event has none
