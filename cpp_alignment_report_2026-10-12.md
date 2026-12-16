@@ -2490,6 +2490,18 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Exit codes, measured:** Ctrl+C with Cancel = false exits 130 after the chain; SIGTERM 143. Nothing in C# sets 1.
 - **Not lockstep.**
 
+### P91. MUST PORT: `PinCurrentThreadToCore` and `SetThreadPriorityCritical` return bool (C# `Tools/LowLatency.cs`, `Strategy/Scenario.cs`; Spec.md "The strategy loop's thread"; 2026-12-16)
+
+- **LowLatency:** both return false when the OS refused real-time priority, after printing
+  `"LowLatency.SetThreadPriorityCritical: the OS refused real-time priority, error <errno>; on Linux run as root or with
+  CAP_SYS_NICE"`. An affinity failure still throws. `PinCurrentThreadToCoreRange` stays void (it sets no priority).
+  CME alerts on false.
+- **C#-only, recorded for CME:** the C# strategy's socket loop now runs on its own thread pinned to the strategy core,
+  and the main thread pins to the housekeeping cores, because .NET gives each new thread the MAIN thread's affinity.
+  C++ `std::thread` inherits its creator's affinity instead, so a C++ process that pins worker threads (not main) is not
+  affected; one that pins and spins on main would strand every later thread the same way.
+- **Not lockstep.**
+
 ---
 
 ## 8. Do not port (C#-only)

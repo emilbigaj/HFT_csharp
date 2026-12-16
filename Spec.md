@@ -1688,6 +1688,22 @@ change. No harm was found on disk or in memory before it: the server overwrites 
 site sets its strings, and the 9,581 segment session events all hold an empty `ProductGroupRoot`. Sizes and layouts are
 unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports C++ as not affected (nothing to port).
 
+## The strategy loop's thread (2026-12-16)
+
+A realtime strategy's socket loop spins at SCHED_FIFO 99 on its CoreGroup's strategy core. It used to spin on the main
+thread, pinned there by `Scenario.Start`. But .NET (CoreCLR's PAL) gives every thread it creates the *process's*
+affinity, which Linux reads from the main thread, whichever thread asks for it (measured on .NET 10: a thread created by a
+helper pinned to core 0, while main was pinned to core 63, came up on core 63). So every runtime thread made after the
+pin (a thread-pool worker, a timer thread) came up on the strategy core behind the spinning loop and never ran, and its
+creator waited in `Thread.Start` for ever. On the box (NewReleaseCheck, 2026-12-16) the Clock thread was the creator, so
+every timer stopped: no server-alive poll, so the strategy outlived its server, and Ctrl+C did nothing.
+
+Now the main thread pins itself to the housekeeping cores before building anything (as the Mirror does), so every thread
+the runtime makes lands there, and the loop runs on a thread of its own (`Scenario.RunLoop`, named after the first
+client) that pins itself to the strategy core. Main joins it, then runs the exit as before. `PinCurrentThreadToCore`
+returns false when the OS refused the priority (it prints why); the loop then alerts once and runs anyway. Hot path
+unchanged: the same loop body on a different thread.
+
 ## Names are ASCII (2026-12-16)
 
 A shared region and its lock are keyed by the region's name after `Sanitize`, which keeps `[A-Za-z0-9_-.]` and turns

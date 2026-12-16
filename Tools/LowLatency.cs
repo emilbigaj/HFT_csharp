@@ -157,15 +157,16 @@ public static class LowLatency
         }
     }
 
-    public static void PinCurrentThreadToCore(int core)
+    /// Pins the calling thread to one core, blocks the interrupt signals on it and raises it to real-time priority. Throws if the
+    /// affinity is refused; returns false if only the priority was (see SetThreadPriorityCritical). Startup.
+    public static bool PinCurrentThreadToCore(int core)
     {
         if (core < 0 || core >= CoreCount)
             throw new ArgumentOutOfRangeException(nameof(core));
 
         ApplyAffinityMask(1UL << core);
         BlockInterruptSignalsCurrentThread();
-        SetThreadPriorityCritical();
-
+        return SetThreadPriorityCritical();
     }
 
     /// The cores that share a last-level cache with this one: on an AMD part its four-core complex, on an Intel part its socket.
@@ -287,32 +288,27 @@ public static class LowLatency
         return cores.ToArray();
     }
 
-    public static void SetThreadPriorityCritical()
+    /// Raises the calling thread to the top real-time priority: SCHED_FIFO on Linux, time-critical in the realtime class on
+    /// Windows. Returns false, and prints why, when the OS refuses (Linux: not root and no CAP_SYS_NICE). Startup.
+    public static bool SetThreadPriorityCritical()
     {
-        try
+        // Step 1: ask the OS
+        bool isSet = true;
+        if (OperatingSystem.IsWindows())
         {
-            if (OperatingSystem.IsWindows())
-            {
-                if (!SetPriorityClass(GetCurrentProcess(), s_realtimePriorityClass))
-                    throw new InvalidOperationException($"Failed to set REALTIME_PRIORITY_CLASS. Error: {Marshal.GetLastPInvokeError()}");
-
-                if (!SetThreadPriority(GetCurrentThread(), s_threadPriorityTimeCritical))
-                    throw new InvalidOperationException($"Failed to set THREAD_PRIORITY_TIME_CRITICAL. Error: {Marshal.GetLastPInvokeError()}");
-            }
-            else if (OperatingSystem.IsLinux())
-            {
-                SchedParam parameter = new SchedParam();
-                parameter.SchedPriority = s_fifoMaxPriority;
-
-                if (sched_setscheduler(0, s_schedFifo, ref parameter) != 0)
-                    throw new InvalidOperationException($"Failed to set SCHED_FIFO priority on Linux. Error: {Marshal.GetLastPInvokeError()}. Ensure you are running as root or have CAP_SYS_NICE.");
-            }
+            isSet = SetPriorityClass(GetCurrentProcess(), s_realtimePriorityClass) && SetThreadPriority(GetCurrentThread(), s_threadPriorityTimeCritical);
         }
-        catch(Exception ex)
+        else if (OperatingSystem.IsLinux())
         {
-            Console.WriteLine($"LowLatency::SetThreadPriorityCritical() Failed to set thread priority to critical{Environment.NewLine}{ex.Message}");
+            SchedParam parameter = new SchedParam();
+            parameter.SchedPriority = s_fifoMaxPriority;
+            isSet = sched_setscheduler(0, s_schedFifo, ref parameter) == 0;
         }
 
+        // Step 2: a refusal is printed for the operator; the caller decides whether to alert
+        if (!isSet)
+            Console.WriteLine($"LowLatency.SetThreadPriorityCritical: the OS refused real-time priority, error {Marshal.GetLastPInvokeError()}; on Linux run as root or with CAP_SYS_NICE");
+        return isSet;
     }
 
     public static void SetThreadPriorityNormal()

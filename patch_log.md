@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — A realtime strategy's loop gets its own thread; the main thread stays on housekeeping cores (P91)
+
+- Why: ILink3's NewReleaseCheck on the box ignored Ctrl+C and outlived its server. .NET gives each new thread the main
+  thread's affinity (measured in WSL), and `Scenario.Start` had pinned main to the strategy core at FIFO 99. A thread
+  made 8 s in came up on that core, never ran (utime 0), and its creator, the Clock thread, waited for it for ever, so
+  every timer stopped.
+- `Scenario.Start` pins main to `HouseKeepingCores` first; `RunLoop` runs the socket loop on its own thread pinned to
+  the strategy core; main joins it, then disposes the AlertManager and runs the exit chain as before.
+- `LowLatency.PinCurrentThreadToCore` and `SetThreadPriorityCritical` return false when the OS refuses real-time
+  priority (no more exception caught and printed); `RunLoop` alerts once on false.
+- Not yet run live: ILink3 reruns NewReleaseCheck on the box. Spec.md "The strategy loop's thread"; handoff P91.
+
 ## 2026-12-16 — Names are ASCII; SIGTERM runs the exit chain (P90)
 
 - `Tools.Sanitize` throws on a non-ASCII character. It keys shared regions and their locks, and C++ replaced per UTF-8

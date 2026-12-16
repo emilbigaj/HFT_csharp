@@ -33,6 +33,7 @@ public class Scenario
     public string TemplateServerName { get; set; } = "CME_Template";   // the simulated server a backtest's server starts from: its files are copied in at start (see Spec.md "Template server")
     public ServerSimulator? ServerSimulator { get; private set; }
     private volatile bool _isServerAlive = true;   // cleared once by the clock thread when the server goes; the strategy thread's loop ends on it
+    private int _strategyCoreId;   // the chosen CoreGroup's strategy core, where the realtime loop runs; set at start, before the loop
 
     public virtual FileSystemPath DefaultTickHistoryDirectoryPath { get; } = "D:\\Cold0\\TickHistoryStaging\\Backtest-NoSchedule-20261213";   // labelled trades + generic ticks; Databento staging, read-only
     public virtual FileSystemPath DefaultInstrumentDetailsDirectoryPath { get; } = "D:\\Cold1\\InstrumentDetailsStaging\\Databento-NoSchedule";
@@ -49,11 +50,13 @@ public class Scenario
         if (Clock.Mode == ClockMode.Realtime)
         {
             Thread.CurrentThread.Name = Name;
+            // Why: .NET gives every thread it creates the MAIN thread's affinity, so main stays on the housekeeping cores and the loop gets its own thread (see Spec.md "The strategy loop's thread")
+            LowLatency.PinCurrentThreadToCoreRange(LowLatency.HouseKeepingCores);
             BuildRealtime();
 
-            // The server assigned the cores in the CoreGroup's file; pin to the strategy core of the one chosen. Unknown name or unset core throws.
+            // The server assigned the cores in the CoreGroup's file; the loop pins to the strategy core of the one chosen. Unknown name or unset core throws.
             int coreGroupId = ContextManager.ServerContext.GetCoreGroupId(CoreGroupName);
-            LowLatency.PinCurrentThreadToCore(ContextManager.ServerContext.GetCoreGroup(coreGroupId).GetReadonlyRef().StrategyCoreId);
+            _strategyCoreId = ContextManager.ServerContext.GetCoreGroup(coreGroupId).GetReadonlyRef().StrategyCoreId;
         }
         else if (Clock.Mode == ClockMode.Simulation)
         {
@@ -87,22 +90,10 @@ public class Scenario
 
             if (!GC.TryStartNoGCRegion(64L * 1024 * 1024, disallowFullBlockingGC: true))
                 throw new InvalidOperationException("NoGC region not entered");
-            
 
-
-            Thread.CurrentThread.Name = Clients[0].ClientName;
-            while (!Application.IsExiting && _isServerAlive)
-            {
-                try
-                {
-                    ReadSockets();
-                }
-                catch(Exception exception)
-                {
-                    AlertManager.OnException(exception);
-                }
-                X86BaseWrapper.Pause();
-            }
+            Thread loopThread = new Thread(RunLoop) { Name = Clients[0].ClientName };
+            loopThread.Start();
+            loopThread.Join();
 
             // Why dispose first: it sends the queued alert (the server's end) before the exit actions tear the process down
             AlertManager.Dispose();
@@ -136,6 +127,27 @@ public class Scenario
             _profitSeriesByClient.Add(strategy.Client, profitSeries);
         }
         return profitSeries;
+    }
+
+    /// The realtime loop, on a thread of its own pinned to the strategy core at real-time priority: reads the sockets until the
+    /// process exits or the server goes. A failed priority alerts once and the loop runs anyway. Hot path.
+    private void RunLoop()
+    {
+        if (!LowLatency.PinCurrentThreadToCore(_strategyCoreId))
+            AlertManager.OnException(new InvalidOperationException($"Scenario.RunLoop: core {_strategyCoreId} pinned but not at real-time priority; run the strategy with CAP_SYS_NICE (see its console)"));
+
+        while (!Application.IsExiting && _isServerAlive)
+        {
+            try
+            {
+                ReadSockets();
+            }
+            catch (Exception exception)
+            {
+                AlertManager.OnException(exception);
+            }
+            X86BaseWrapper.Pause();
+        }
     }
 
     /// One pass over every client of the process: each client's orders and fills, the process's market data once, then one

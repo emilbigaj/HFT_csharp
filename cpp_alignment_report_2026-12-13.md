@@ -30,6 +30,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P88 | `Quote::MicroPrice` multiplies in int64 (the int32 products overflowed); a `MarketByPrice` constructor that accepts Snapshot, Update, PartialUpdate and Delta and throws "Invalid mbpType" otherwise (C# had refused Delta); C# `CopyToSnapshot` now takes `ref Span<byte>` as C++ already did | MUST PORT | none |
 | P89 | A refused AllocateInstrument/AllocatePosition replies with InstrumentId -1 (the request otherwise as sent) and the client throws "refused by server"; the server's success reply is its last step | MUST PORT | none |
 | P90 | Sanitize refuses a non-ASCII name (C++ replaced per UTF-8 byte, C# per char: different regions); SIGTERM runs the exit chain (.NET 10 raises no ProcessExit on it) | MUST PORT | none |
+| P91 | PinCurrentThreadToCore/SetThreadPriorityCritical return false when real-time priority is refused (affinity failure still throws); C# strategy loop on its own thread (.NET threads take the main thread's affinity) | MUST PORT | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 
