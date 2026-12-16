@@ -72,14 +72,6 @@ namespace Data
             get => _bitset.IsEmpty;
         }
 
-        /// <summary>Mask of valid indices for current capacity.</summary>
-        private ulong ActiveMask
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => (Capacity >= 64) ? ~0UL : ((1UL << Capacity) - 1UL);
-        }
-
-
         public override string ToString()
         {
             if (_bitset.Raw == 0UL) return "[]";
@@ -414,45 +406,6 @@ namespace Data
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Enumerator GetEnumerator() => new Enumerator(in this);
-
-        public unsafe ref struct SideByPrice64PtrEnumerator
-        {
-            private readonly SideByPrice64* _src;
-            private Bitset64 _rotatedBitset;
-            private Level _current;
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public SideByPrice64PtrEnumerator(SideByPrice64* src)
-            {
-                _src = src;
-                _current = default;
-                _rotatedBitset = src->Bitset.RotateRight(src->_bestIndex);
-            }
-
-            public Level Current => _current;
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext()
-            {
-                if (_rotatedBitset.Raw == 0UL)
-                    return false;
-
-                int bestOffset = BitOperations.TrailingZeroCount(_rotatedBitset.Raw);
-                _rotatedBitset.Raw &= ~(1UL << bestOffset);
-
-                int ringIndex = _src->MapBestOffsetToRingIndex(bestOffset);
-
-                // Now this is safe: _src is unmanaged/pinned by design
-                int qty = _src->_quantities[ringIndex];
-
-                int ticks = _src->MapBestOffsetToTicks(bestOffset);
-                _current = new Level(ticks, qty);
-                return true;
-            }
-
-            public SideByPrice64PtrEnumerator GetEnumerator() => this;
-        }
-
     }
 
     // ─────────────────────────────────────────────────────────────────────────

@@ -266,19 +266,6 @@ public static class LowLatency
         return isSet;
     }
 
-    private static int[] DecodeMask(ulong mask)
-    {
-        List<int> cores = new List<int>();
-
-        for (int i = 0; i < CoreCount; i++)
-        {
-            if ((mask & (1UL << i)) != 0)
-                cores.Add(i);
-        }
-
-        return cores.ToArray();
-    }
-
     /// Raises the calling thread to the top real-time priority: SCHED_FIFO on Linux, time-critical in the realtime class on
     /// Windows. Returns false, and prints why, when the OS refuses (Linux: not root and no CAP_SYS_NICE). Startup.
     public static bool SetThreadPriorityCritical()

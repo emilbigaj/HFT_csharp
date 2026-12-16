@@ -44,10 +44,6 @@ public sealed class SharedMemoryView : IDisposable
 /// </summary>
 public sealed class SharedMemory : IDisposable
 {
-    // Forwarders kept for source compatibility — prefer Tools.Memory.X at new call sites.
-    public const int HugePageLength = Tools.Memory.HugePageLength;
-    public const int SmallPageLength = Tools.Memory.SmallPageLength;
-
     private readonly Tools.Memory _memory;
     private bool _disposed;
 

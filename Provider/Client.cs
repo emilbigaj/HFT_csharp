@@ -363,7 +363,7 @@ public abstract class Client
         _clientId = _socket.Connect();
 
         // Why: once connected, the server holds this name's socket open and answers no second connect under the name
-        // until it closes; a throw below must close it, or a retry in the same process hangs (see Spec.md "Remote workspaces")
+        // until it closes; a throw below must close it, or a retry in the same process is refused AlreadyConnected (see Spec.md "Remote workspaces")
         try
         {
             Context = new ClientContext(ClientName, ServerName, Access.Write);

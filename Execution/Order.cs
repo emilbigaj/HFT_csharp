@@ -99,15 +99,6 @@ public enum TimeInForce : byte
 }
 
 [RegisterJson]
-public enum OrderStateDoneReason : byte
-{
-    None = 0,
-    Filled = 1,
-    Canceled = 2,
-    Rejected = 3,
-}
-
-[RegisterJson]
 public enum OrderStateStatus : byte
 {
     Done = 0,

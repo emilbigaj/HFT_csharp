@@ -69,6 +69,7 @@ public static class AggressorSides
 }
 
 // dont ever edit this! TickHistory will break.
+// Values overlap OrderType's (10..20; GenericTick and PositionOrderState are both 20), so a tick must never reach a switch on an order record's first byte; none does: ticks live on instrument data rings and in tick history, which Logging never reads
 [RegisterJson]
 public enum TickType : byte
 {
