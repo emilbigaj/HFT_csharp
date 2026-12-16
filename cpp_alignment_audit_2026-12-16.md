@@ -776,9 +776,10 @@ C# working tree at 72565c1 against HFT_cpp main 5617900. 43 file pairs plus the 
 
 ## Tools/Json.cs <-> Tools/Json.hpp
 
-- **J1** [major, confirmed] C# Tools/Json.cs:318-321 (and 363-366 for float) | C++ Tools/Json.hpp:1153-1186 with ParseFloat 655-661
+- **J1** [REFUTED 2026-12-16, A28] C# Tools/Json.cs:318-321 (and 363-366 for float) | C++ Tools/Json.hpp:1153-1186 with ParseFloat 655-661
   - Difference: A JSON number token beyond the type's range (1e400 for double; 1e39 for float) makes C#'s Utf8JsonReader.GetDouble/GetSingle throw: Utf8JsonReader refuses an infinite result. C++ runs number tokens through ParseFloat, which follows double.Parse and gives +/-infinity. C++ reads such a file as Infinity where C# throws. For quoted strings (double.Parse) both give infinity, which is correct.
   - Fix: In floating_point_from_json, number-token branch: if ParseFloat returns an infinity, set JsonError and ctx.error (parse_number_failure), as C# throws. Leave the string branch as it is.
+  - Refuted: measured on .NET 10, Utf8JsonReader.GetDouble gives +/-Infinity on 1e400 and 0 on 1e-400, GetSingle Infinity on 1e39; nothing throws, so C# and C++ already agree. No change on either side (open-items A28).
 - **J2** [major, confirmed] C# absent in Tools/Json.cs (C# Serialize throws out; getter e.g. Data/Instrument.cs:382 `Symbology => Future.NewSymbology(in Definition)`) | C++ Tools/Json.hpp:692-706 (used by Data/Instrument.hpp:640,679,718,760,827)
   - Difference: When a header's Symbology getter throws (a definition it cannot name), C# Json.Serialize throws to the caller. C++ NullIfThrows swallows the exception and writes "Symbology": null, so serialization succeeds with different text. Callers that write files or messages from it go on with null where C# would have failed loudly. Json.hpp already has a way to stop a write with an error without ending the process: JsonTextValue sets JsonError and ctx.error.
   - Fix: Replace NullIfThrows with a wrapper that catches, sets Tools::JsonError and ctx.error in a to_json specialisation, as to_json<JsonTextValue> does. Json::Serialize then throws, as C# does. Update the comment.
