@@ -72,7 +72,7 @@ public struct EconomicEventFilter() : ICalendarEventFilter<EconomicEvent>
 
 /// The economic calendar's source: Forex Factory's free weekly export, this week's releases, speeches, decisions and bank holidays
 /// with their impact, forecast and previous value (it has no next week and no actuals). The export changes hourly and refuses a
-/// caller who asks more often. Cold path: Calendar.exe's clock thread; allocates freely.
+/// caller who asks more often. Cold path: CalendarPublisher's clock thread; allocates freely.
 public static class ForexFactory
 {
     public static string ThisWeekUrl { get; set; } = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";

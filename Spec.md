@@ -1670,6 +1670,14 @@ change. No harm was found on disk or in memory before it: the server overwrites 
 site sets its strings, and the 9,581 segment session events all hold an empty `ProductGroupRoot`. Sizes and layouts are
 unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports C++ as not affected (nothing to port).
 
+## Instrument id 16383 is reserved (2026-12-16)
+
+An order id carries a 14-bit instrument id. Its all-ones value, 16383 (`OrderIdAllocator.NoInstrumentId`), means "no
+instrument": it is CME iLink 3's mass-cancel `OrderRequestId` sentinel, and the C++ server reserves it. So
+`MaxInstrumentId` is 16382, and `ThrowIfInstrumentIdOutOfRange` refuses 16383 on both sides. No server reaches it today
+(`InstrumentsCapacity` is 4,096); the change makes both sides refuse the same ids. Hot path: the same one compare against
+a different constant, no latency or allocation change.
+
 ## Spread names
 
 A spread's `Symbol` names its instrument's risk-limit, position and fill files, so it must differ between spreads. The
@@ -4586,7 +4594,7 @@ The calendar warns a strategy that something which moves or stops its market is 
 It carries what the sources publish ahead, such as an economic release's forecast and previous figure. It has no actuals.
 
 The code is in the `Calendar` project. It holds the event types, the files, the rings, the publisher, the strategy feed and
-`Calendar.exe`; `CalendarDownloader.exe` is its own project.
+`CalendarPublisher.exe`; `CalendarDownloader.exe` is its own project.
 
 **Event types.** Each type is its own struct, and each starts with `CalendarEventHeader` (24 bytes):
 - the type @0;
@@ -4773,7 +4781,7 @@ NASS's own calendars (`Z:\ReportEvent\Source`: the builder, the calendars, the c
   2. It derives the allocated futures' dates and schedules them.
 - Live and a backtest differ in one condition only: a backtest's files are complete at its start, so it reads them once.
   It never downloads; neither does live since 2026-12-16 (see "CalendarDownloader" below).
-- **Restart.** A publisher may start on a ring that still holds entries: Calendar.exe restarted while a strategy or the
+- **Restart.** A publisher may start on a ring that still holds entries: CalendarPublisher restarted while a strategy or the
   Mirror kept the ring mapped. It then carries on after the newest entry. It skips any version the ring already holds,
   meaning one with the same bytes apart from `NicTimestamp`.
 - **Verified 2026-12-16** in a scratch one-day backtest (2026-12-02, the Equity group: YM, RTY, NQ, NKD, EMD) reading the
@@ -4781,52 +4789,28 @@ NASS's own calendars (`Z:\ReportEvent\Source`: the builder, the calendars, the c
   33 session changes (groups YM, RY, NQ and ME, and segment 68; right trade dates); no exceptions. NKD got none: its
   recorded status ends 2026-11-27.
 
-**Calendar.exe** (`Calendar <ServerName>`) runs beside a live server, and starts **before** it (the user, 2026-12-15).
-- At start it posts its process id in the letterbox `<server>/CalendarHeader` (`CalendarHeader`, `Provider/Allocate.cs`:
-  `CalendarProcessId` int @0, 4 bytes). If the box already names a live process, a second Calendar for the server is
-  refused.
-- It then waits for the server to post its header, and attaches read-only. If the posted header names a process that has
-  exited (a stale header that other processes still map), it stops.
-- **A realtime server refuses to start without it.** `ServerContext.Connect`, before posting the server header, opens the
-  box, reads `CalendarProcessId`, releases the box, and throws unless that process is alive. No Calendar at all reads 0.
-  Releasing at once matters: the box disappears with its last user, so a Calendar started after a crash finds it empty.
-  A backtest is not checked; its ServerSimulator publishes.
-- Start order live: Calendar, then the server. Each server restart needs a Calendar started first, because Calendar exits
-  with the server.
-- It alerts as `<server>/Calendar.alert` and runs the publisher on a realtime clock. It downloads nothing: it publishes
-  what CalendarDownloader files (since 2026-12-16).
-- It exits when the server process exits.
-- Residual: the server checks only at its start. If Calendar dies later, the server keeps trading without calendar updates.
-  Calendar's own alerts stop with it.
-- Verified 2026-12-15 on Windows, in a scratch harness calling `ServerContext.Connect` in realtime mode:
-  - With no Calendar, the start was refused (process 0).
-  - With a box naming an exited process, it was refused, naming that process.
-  - The real Calendar.exe started first: a second Calendar was refused, and the server started.
-  - After that Calendar was killed, the next start was refused (process 0), because the box had gone with it.
-  - Not run on Linux, where the region goes when the last process holding its lock lets go.
-- A backtest needs no Calendar.exe. The ServerSimulator clears the rings, so an earlier run's entries are gone, and runs
-  the publisher on the backtest's clock.
-
-**Production calendar processes (the user's design, 2026-12-16; agreed, not built yet).** Until it is built, the code
-does what the Calendar.exe text above says. Two processes:
+**Production calendar processes (the user's design, 2026-12-16; built 2026-12-16, P86).** Until then Calendar.exe
+(`Calendar <ServerName>`, P85) had to start before the server, and `ServerContext.Connect` refused a realtime server
+without it. Two processes:
 1. **CalendarDownloader** (below): one, running 24/7, downloading every source to files.
 2. **CalendarPublisher** (`CalendarPublisher <ServerName>`, the `Calendar` project's program, renamed from Calendar.exe):
-   one per server that wants a calendar. It publishes the files into that server's rings.
+   one per server that wants a calendar. It publishes the files into that server's rings on a realtime clock, alerts as
+   `<server>/Calendar.alert`, and downloads nothing.
 - **The publisher.**
-  - At start it posts its process id in `<server>/CalendarHeader` (`CalendarProcessId`, unchanged). A second publisher for
-    the same server is refused while the first is alive.
+  - At start it posts its process id in the letterbox `<server>/CalendarHeader` (`CalendarHeader`, `Provider/Allocate.cs`:
+    `CalendarProcessId` int @0, 4 bytes). A second publisher for the same server is refused while the first is alive.
   - Every second it peeks `<server>/ServerHeader`:
     - Empty: no server yet. It keeps running and peeks again, so it can start before the server.
     - A header naming a live process: it attaches read-only, starts publishing, and from then on watches that process.
     - A header naming a process that has exited (a stale header that another process, e.g. the Mirror, still maps): treated
-      as empty, so it keeps waiting. Today's Calendar.exe stops instead.
+      as empty, so it keeps waiting.
   - When the watched server process exits, the publisher exits. A restarted server posts a new header, so it needs a new
     publisher.
 - **The server decides, outside the context.** `ServerContext.Connect` no longer checks anything about the calendar.
   - A server that wants a calendar checks before posting its header. If `<server>/CalendarHeader` does not name a live
-    process, it throws: start `CalendarPublisher <ServerName>` first. As today it opens the box, peeks (empty reads 0),
+    process, it throws: start `CalendarPublisher <ServerName>` first. It opens the box, peeks (empty reads 0),
     closes it at once and tests the process. The check stays one library helper, `ServerContext.ThrowIfCalendarNotRunning`,
-    made public: `Connect` stops calling it and the server calls it (C++ the same, P86; ILink3's request).
+    public: `Connect` does not call it, the server does (C++ the same, P86; ILink3's request).
   - A server that does not want one skips the check, and a publisher started later still attaches to its live header.
   - C#: `Server.IsCalendarRequired` (static, default true, checked in realtime only: a backtest's ServerSimulator
     publishes itself). C++: CmeServer's own setting (P86).
@@ -4836,6 +4820,15 @@ does what the Calendar.exe text above says. Two processes:
   - A server that does not require one: either order works.
 - Residual, unchanged: the server checks only at its start, so a publisher that dies later leaves the server trading
   without calendar updates.
+- **Verified 2026-12-16** on Windows, in a scratch harness running the real CalendarPublisher.exe:
+  - `Connect` alone posts a header with no publisher.
+  - The server's check with no publisher is refused (process 0).
+  - A stale server header naming an exited process keeps the publisher waiting.
+  - With the publisher running, the check passes; a second publisher is refused.
+  - A server started after the publisher ends its wait, and the publisher attaches.
+  - After the publisher is killed, the next check is refused (process 0): the box went with it.
+  - Not run on Linux, where the region goes when the last process holding its lock lets go. Not run against a full server:
+    the fake server had no Logging, so the publisher's alerts never connected.
 
 **CalendarDownloader** (`CalendarDownloader.exe`, no arguments; 2026-12-16, the user's design) downloads every source
 24/7 and files what changed on Z:. It knows no server: every server, live and backtest, reads the files.
@@ -5055,8 +5048,8 @@ from the definition alone. `Future.FlatByTimestamp` forwards to it, and the beha
   ECMWF's first data is never seen (it goes to paid feeds first), so its time is the timetable's, in history too.
 - Forex Factory has no ids. A moved release is a cancel of the old one and a new event.
 - A holiday's name is Forex Factory's ("Bank Holiday"), not the day's own ("Thanksgiving"), and it has no type.
-- Nothing starts Calendar.exe or CalendarDownloader.exe on the box yet. Calendar.exe has to be started before the live
-  server (see the C++ handoff, C38 and P85); CalendarDownloader runs on one machine at all times.
+- Nothing starts CalendarPublisher or CalendarDownloader on the box yet. For a server that requires a calendar the
+  publisher starts first (see the C++ handoff, P85 and P86); CalendarDownloader runs on one machine at all times.
 
 **Verified** in a scratch harness against the real files saved on 2026-12-08: the NASS calendar, the 187 CME trading
 schedules, and one live Forex Factory download. 26 checks passed:

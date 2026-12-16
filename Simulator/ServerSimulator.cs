@@ -1508,7 +1508,7 @@ public class ServerSimulator
         Init();
 
         // After Init: the clock's start runs its handlers in order, and Init's waits until the clients have allocated their instruments.
-        // Why only a backtest: live, Calendar.exe publishes; the rings are cleared since an earlier run's may still be mapped (see Spec.md "Calendar")
+        // Why only a backtest: live, CalendarPublisher publishes; the rings are cleared since an earlier run's may still be mapped (see Spec.md "Calendar")
         if (Clock.Mode == ClockMode.Simulation)
         {
             CalendarRings calendarRings = new(ServerContext, Access.Write);

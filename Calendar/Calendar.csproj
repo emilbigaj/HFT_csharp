@@ -2,7 +2,11 @@
 
 	<Import Project="..\HFT.targets" />
 
-	<!-- Calendar.exe live; Simulator, Strategy, Widget and Mirror reference it for the event types, the rings and the publisher -->
+	<PropertyGroup>
+		<AssemblyName>CalendarPublisher</AssemblyName>
+	</PropertyGroup>
+
+	<!-- CalendarPublisher live; Simulator, Strategy, Widget and Mirror reference it for the event types, the rings and the publisher -->
 	<ItemGroup>
 		<ProjectReference Include="..\Data\Data.csproj" />
 		<ProjectReference Include="..\Provider\Provider.csproj" />

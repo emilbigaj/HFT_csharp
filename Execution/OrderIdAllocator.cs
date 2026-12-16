@@ -25,7 +25,8 @@ namespace Execution
         public const int OrdersPerClientBitShift = LocalIndexBits;
         public const int MaxClientId = (1 << ClientBits) - 1;         // 63
         public const int MaxStrategyId = (1 << StrategyBits) - 1;     // 63
-        public const int MaxInstrumentId = (1 << InstrumentBits) - 1; // 16 383
+        public const int NoInstrumentId = (1 << InstrumentBits) - 1;  // 16 383, reserved: CME iLink 3's mass-cancel OrderRequestId sentinel (see Spec.md)
+        public const int MaxInstrumentId = NoInstrumentId - 1;        // 16 382
 
         // The ServerStrategy: the StrategyId every order originated from a server workspace is
         // attributed to. It is a RESERVED clientId — ServerContext.Connect pre-sets bit 0 in

@@ -5,35 +5,38 @@ using Provider;
 using Socket;
 using Tools;
 
-// Calendar <ServerName>: starts before a live server, which refuses to start without it; publishes the calendar CalendarDownloader
-// files on Z: into the server's rings, and what it files since each hour; exits with the server (see Spec.md "Calendar"). A backtest needs no
-// Calendar.exe: its ServerSimulator publishes.
+// CalendarPublisher <ServerName>: publishes the calendar CalendarDownloader files on Z: into the server's rings, and what it files
+// since. It may start before or after the server, and exits with the server it attached to; a server that requires a calendar
+// refuses to start without one (see Spec.md "Production calendar processes"). A backtest needs none: its ServerSimulator publishes.
 Clock.Mode = ClockMode.Realtime;
 if (args.Length != 1)
 {
-    Console.Error.WriteLine("Calendar.Main: usage: Calendar <ServerName>");
+    Console.Error.WriteLine("CalendarPublisher.Main: usage: CalendarPublisher <ServerName>");
     return;
 }
 
-// Step 1: post this process as the server's calendar; a second Calendar for the same server is refused
+// Step 1: post this process as the server's calendar; a second publisher for the same server is refused
 FileSystemPath serverName = ServerContext.GetDirectoryPath(args[0]);
 using LetterBox<CalendarHeader> calendarHeaderBox = new LetterBox<CalendarHeader>(serverName / "CalendarHeader", Access.Write);
 if (!calendarHeaderBox.TryStore(new CalendarHeader() { CalendarProcessId = Environment.ProcessId }))
 {
     int previousCalendarProcessId = calendarHeaderBox.GetReadonlyRef().CalendarProcessId;
     Console.Error.WriteLine(ProcessId.IsAlive(previousCalendarProcessId)
-        ? $"Calendar.Main: {serverName} already has a Calendar, process {previousCalendarProcessId}; stop it before starting another"
-        : $"Calendar.Main: {serverName}'s previous Calendar (process {previousCalendarProcessId}) has exited, but a process still maps its header; stop the server and start again");
+        ? $"CalendarPublisher.Main: {serverName} already has a CalendarPublisher, process {previousCalendarProcessId}; stop it before starting another"
+        : $"CalendarPublisher.Main: {serverName}'s previous CalendarPublisher (process {previousCalendarProcessId}) has exited, but a process still maps its header; stop the server and start again");
     return;
 }
 
-// Step 2: wait for the server to post its header, then attach read-only
+// Step 2: wait for a server header naming a live process, peeking each second; empty or stale (its process exited) means no server yet
+Console.WriteLine($"CalendarPublisher.Main: waiting for server {serverName}");
+while (!ProcessId.IsAlive(PeekServerProcessId(serverName)))
+    Thread.Sleep(1000);
 ServerContext serverContext = new(serverName, Access.Read);
 int serverProcessId = serverContext.ServerHeader.GetReadonlyRef().ServerProcessId;
-// Why check before the AlertManager: it waits forever for the dead server's Logging, which exits with that server
+// Why check again: a server that exited since the peek would leave the AlertManager waiting forever for its Logging
 if (!ProcessId.IsAlive(serverProcessId))
 {
-    Console.Error.WriteLine($"Calendar.Main: the posted server header names process {serverProcessId}, which has exited; stop the processes that still map that server, then start Calendar and the server again");
+    Console.Error.WriteLine($"CalendarPublisher.Main: server process {serverProcessId} exited while attaching; start CalendarPublisher again");
     return;
 }
 
@@ -42,11 +45,19 @@ AlertManager alertManager = new(serverContext, serverContext.DirectoryPath / "Ca
 Clock.Exception += alertManager.OnException;
 CalendarPublisher calendarPublisher = new(serverContext, new CalendarRings(serverContext, Access.Write));
 LowLatency.StartBackgroundThread("Clock", Clock.Start);
+Console.WriteLine($"CalendarPublisher.Main: publishing to server process {serverProcessId}");
 
 // Step 4: exit with the server. Why: a restarted server posts a new header, which this process would never read
 while (ProcessId.IsAlive(serverProcessId))
     Thread.Sleep(1000);
-Console.WriteLine($"Calendar.Main: server process {serverProcessId} has exited; Calendar exits with it");
+Console.WriteLine($"CalendarPublisher.Main: server process {serverProcessId} has exited; CalendarPublisher exits with it");
 Clock.Stop();
 GC.KeepAlive(calendarPublisher);
 alertManager.Dispose();
+
+// The process id <server>/ServerHeader names, 0 when none is posted; the box is released at once, as the server's calendar check does
+static int PeekServerProcessId(FileSystemPath serverName)
+{
+    using LetterBox<ServerHeader> serverHeaderBox = new LetterBox<ServerHeader>(serverName / "ServerHeader", Access.Read);
+    return serverHeaderBox.TryPeek(out ServerHeader serverHeader) ? serverHeader.ServerProcessId : 0;
+}

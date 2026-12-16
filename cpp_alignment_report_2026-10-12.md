@@ -2379,7 +2379,7 @@ the `Statistic` record before them, are gone. Port this version only.
 
 
 
-### P86. MUST PORT: the server decides whether it needs a calendar; the check leaves ServerContext.Connect (C# `Provider/Context.cs`, `Provider/Server.cs`, `Calendar/Program.cs`; Spec.md "Production calendar processes"; 2026-12-16; agreed, C# not built yet)
+### P86. MUST PORT: the server decides whether it needs a calendar; the check leaves ServerContext.Connect (C# `Provider/Context.cs`, `Provider/Server.cs`, `Calendar/Program.cs`; Spec.md "Production calendar processes"; 2026-12-16; C# built 2026-12-16)
 
 - **Was (P85):** every realtime server checked `<server>/CalendarHeader` inside the shared `ServerContext.Connect`.
 - **Now (the user's):** the check belongs to the server, not the context. `ServerContext.Connect` checks nothing about the
@@ -2400,6 +2400,50 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Unchanged:** the `CalendarHeader` layout (`int32 CalendarProcessId @0`), the region name, and the start order for a
   server that requires a calendar: publisher first, then the server.
 - **Deploy:** the C++ change and the C# rename go together. A box launcher must start `CalendarPublisher`, not `Calendar`.
+
+
+
+### P87. MUST PORT: the server's cancel injection queue is `InProcessSocket<OrderTarget>` (C# `Socket/InProcessSocket.cs`, `Provider/Server.cs`; Spec.md "The injection queue is the sockets' ring"; 2026-12-16, pushed 980b609; replaces C50)
+
+- **Was:** each side had its own queue for the cancels that the listen thread (a client closing) and the hub hand to a
+  CoreGroup thread. C#'s was a single-threaded `ByteQueue` that could hand over a half-written cancel (HFT_cpp's B20).
+  C++'s spins when full. C50 wrongly listed the C# fix as C# only.
+- **Now:** one class in the Socket library, `InProcessSocket<T>` (`T` trivially copyable), and the server uses it.
+  - **Constructor `(name, capacity)`:**
+    - The ring is `Protocol::GetAlignedEntryLength(sizeof(T)) * capacity` bytes, 64-byte aligned and zeroed, because the
+      ring reads sequence 0 as empty.
+    - Over it sit one `WriteOnlySocket` and one `ReadOnlySocket`, through the sockets' view over a raw pointer, which frees
+      nothing.
+    - The destructor frees the ring.
+  - **Counts, one 192-byte block:**
+    - `bool WriteLock` @64: the writers' spinlock;
+    - `int64 WrittenCount` @72: written by writers only, under the lock;
+    - `int64 ReadCount` @128: the reader only.
+
+    The padding keeps the count the reader polls on a cache line no other write touches.
+  - **`Write(const T&)`, any thread:**
+    1. take `WriteLock`;
+    2. write the value through the `WriteOnlySocket` (odd sequence, copy, even);
+    3. store-release `WrittenCount + 1`, after the write;
+    4. release the lock.
+  - **`TryRead(T&)`, the one reader thread:**
+    1. load-acquire `WrittenCount`; if it equals `ReadCount`, return false without touching the ring;
+    2. if the `ReadOnlySocket` reads `New`, copy the value out and return true;
+    3. otherwise set `ReadCount` to the count loaded in step 1 and return false.
+
+    Draining down to an empty ring before saving the count is what makes a write that lands mid-drain safe: either this
+    drain takes it, or its count bump is newer than the count saved, so the next call looks again.
+  - **No full check:** a writer a whole lap ahead overwrites the oldest unread values; the reader skips them, and the
+    close-out's retry (`IsClientReady`) sends them again. Delete the C++ spin-when-full.
+- **Server:**
+  - One socket per execution CoreGroup (none for admin), with `OrdersCapacity` entries, named
+    `<ServerName>.OrderTargets<coreGroupId>`.
+  - `EnqueueOrderTarget` writes to the socket of the instrument's CoreGroup.
+  - `ReadExecution` drains it first on every pass: `while (TryRead(orderTarget)) SendServerOrderTarget(orderTarget);`.
+  - The sockets are destroyed after the server socket, once the listen thread (their writer) has stopped.
+- **Verify:** two writer threads and one reader, 5,000,000 values, every byte checked: 0 torn, 0 out of order, all read
+  (C#: 0; the old `ByteQueue`: 4,173 torn). Empty `TryRead` should cost about 0.5 ns (C# 0.53 ns; the ring alone 2.67 ns).
+- **Not lockstep:** the memory is private to the server process, so nothing is shared with C#.
 
 ---
 
@@ -2685,13 +2729,10 @@ listed.
   reconciliation item D). A C# struct's parameterless constructor never zeroed a `fixed byte` buffer, so `new() { ... }`
   in a reused slot kept the last value's strings. `String4`..`String512` now hold an `ArrayN<byte>`. Sizes and layouts are
   unchanged. See Spec.md "Fixed-size strings hold their bytes in an inline array".
-- **C50. 2026-12-16, the server's cancel injection queue is the sockets' seqlocked ring** (C# only, nothing to port;
-  HFT_cpp's reconciliation item B20). C# `Server.EnqueueOrderTarget` wrote into a single-threaded `ByteQueue` that the
-  CoreGroup thread read, so it could send a half-written cancel; it now writes an `InProcessSocket<OrderTarget>`
-  (Socket/InProcessSocket.cs: a `WriteOnlySocket` over private memory that a `ReadOnlySocket` reads, plus a written count
-  so the reader's empty check skips the ring). C++'s own queue is unchanged. One difference stays: C++ spins when its queue is full, C#'s
-  ring overwrites its oldest entry after a whole lap (`OrdersCapacity` entries), and the close-out's retry sends it again.
-  See Spec.md "The injection queue is the sockets' ring".
+- **C50. Moved to P87 (MUST PORT).** It was wrongly listed here: C++ must use the same `InProcessSocket` as C#.
+- **C51. 2026-12-16, C# reserves instrument id 16383 as C++ does** (nothing to port: C# now matches C++). C#
+  `OrderIdAllocator.NoInstrumentId = 16383` (CME iLink 3's mass-cancel `OrderRequestId` sentinel) and
+  `MaxInstrumentId = NoInstrumentId - 1`, as C++ `BusinessLayer.hpp`. See Spec.md "Instrument id 16383 is reserved".
 
 ---
 

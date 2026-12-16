@@ -9,7 +9,7 @@ using Tools;
 namespace Calendar;
 
 /// One ring's writer: holds each scheduled version until its publish time, then appends it in the slot after the last, wrapping,
-/// never rewriting one. Started on a ring that still holds entries (Calendar.exe restarted while a strategy or the Mirror kept it
+/// never rewriting one. Started on a ring that still holds entries (CalendarPublisher restarted while a strategy or the Mirror kept it
 /// mapped), it continues after the newest entry, finishes a slot a killed writer left mid-write, and skips a version the ring
 /// already holds (see Spec.md "Calendar"). Cold path: the clock thread; nothing allocates while the pending list keeps its capacity.
 public sealed class CalendarEventWriter<TEvent> where TEvent : unmanaged, ICalendarEvent<TEvent>
@@ -115,7 +115,7 @@ public sealed class CalendarEventWriter<TEvent> where TEvent : unmanaged, ICalen
     }
 }
 
-/// Publishes a server's calendar into its rings, the same class live and in a backtest: Calendar.exe runs it on a realtime clock,
+/// Publishes a server's calendar into its rings, the same class live and in a backtest: CalendarPublisher runs it on a realtime clock,
 /// the ServerSimulator on the backtest's. At the clock's start it schedules every filed version from today on (in a backtest up to
 /// the run's end and the lead): economic, report and weather events, and the sessions of the allocated product groups and the market
 /// segments they trade in; each is published at the later of a week before its event and when it was first seen. Every hour it

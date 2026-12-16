@@ -89,7 +89,7 @@ public struct ReportEventFilter() : ICalendarEventFilter<ReportEvent>
 
 /// The agricultural reports' source: NASS's release calendar (.ics), the year's releases with NASS's own ids. Only the titles in
 /// the table are kept: the others (peanuts, eggs, poultry, annual summaries) move no CME future. WASDE has no schedule of its own
-/// here yet (see Spec.md "Calendar"). Cold path: Calendar.exe's clock thread; allocates freely.
+/// here yet (see Spec.md "Calendar"). Cold path: CalendarPublisher's clock thread; allocates freely.
 public static class Nass
 {
     public static string ReleaseCalendarUrl { get; set; } = "https://www.nass.usda.gov/data-and-statistics/calendar/release-calendar.ics";

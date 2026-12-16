@@ -1145,9 +1145,6 @@ public sealed class ServerContext : Context
     public static LetterBox<ServerHeader> Connect(in ServerHeader serverHeader)
     {
         FileSystemPath serverName = serverHeader.ServerName.ToString();
-        // Why before the header: a live server without its calendar must not post a header for clients to attach to (see Spec.md "Calendar")
-        if (Clock.Mode == ClockMode.Realtime)
-            ThrowIfCalendarNotRunning(serverName);
         // Path-joined, matching Context's _serverHeaderBox. Concatenating here names a different
         // region, and Context.EnsureConnected() then spins forever on a box nobody writes.
         LetterBox<ServerHeader> serverHeaderBox = new LetterBox<ServerHeader>(serverName / "ServerHeader", Access.Write);
@@ -1174,14 +1171,14 @@ public sealed class ServerContext : Context
         return serverHeaderBox;
     }
 
-    // Live, Calendar.exe starts first and posts its process id; throws unless that process is alive. The box is released at once,
-    // so a restarted Calendar finds it gone. Startup.
-    private static void ThrowIfCalendarNotRunning(FileSystemPath serverName)
+    // Throws unless <server>/CalendarHeader names a live CalendarPublisher; a server that requires a calendar calls it before posting
+    // its header. The box is released at once, so a restarted publisher finds it gone (see Spec.md "Production calendar processes"). Startup.
+    public static void ThrowIfCalendarNotRunning(FileSystemPath serverName)
     {
         using LetterBox<CalendarHeader> calendarHeaderBox = new LetterBox<CalendarHeader>(serverName / "CalendarHeader", Access.Read);
         int calendarProcessId = calendarHeaderBox.TryPeek(out CalendarHeader calendarHeader) ? calendarHeader.CalendarProcessId : 0;
         if (!ProcessId.IsAlive(calendarProcessId))
-            throw new InvalidOperationException($"ServerContext.ThrowIfCalendarNotRunning: {serverName} has no running Calendar (posted process {calendarProcessId}), must have one; start Calendar {Path.GetFileName(serverName.ToString())} first, then the server.");
+            throw new InvalidOperationException($"ServerContext.ThrowIfCalendarNotRunning: {serverName} has no running CalendarPublisher (posted process {calendarProcessId}), must have one; start CalendarPublisher {Path.GetFileName(serverName.ToString())} first, then the server.");
     }
 
     // --- Global Implementations ---

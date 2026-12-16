@@ -4,6 +4,20 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — CalendarPublisher; the server, not Connect, checks for it; instrument id 16383 reserved
+
+- Why: ILink3's CmeServer now refuses to start without a `CalendarPublisher`, which C# did not have yet (P86, the user's
+  design), and C++ reserves instrument id 16383 where C# did not.
+- `Calendar/Calendar.csproj`: the program is `CalendarPublisher.exe` (was `Calendar.exe`). `Calendar/Program.cs`: it may
+  start before the server: it peeks `<server>/ServerHeader` each second and attaches once it names a live process; a stale
+  header keeps it waiting (it used to stop).
+- `Provider/Context.cs`: `Connect` no longer checks the calendar; `ThrowIfCalendarNotRunning` is public.
+  `Provider/Server.cs`: `IsCalendarRequired` (static, default true) and the check before `Connect`, realtime only.
+- `Execution/OrderIdAllocator.cs`: `NoInstrumentId = 16383`, `MaxInstrumentId = 16382` (C51). Hot path: same compare.
+- Verified: a scratch harness with the real CalendarPublisher.exe ran six start orders, each as designed (Spec.md
+  "Production calendar processes"). Not run on Linux or against a full server.
+- Handoff: P86 marked built; C50 was wrong ("C# only") and is now P87, MUST PORT: C++ uses `InProcessSocket` too.
+
 ## 2026-12-16 — Server's cancel injection queue is the sockets' seqlocked ring
 
 - Why: the `ByteQueue` the listen thread filled with a gone client's cancels is single-threaded. Its writer advanced the

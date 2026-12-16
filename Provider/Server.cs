@@ -83,6 +83,9 @@ public class Server : IDisposable
 
     public ServerContext Context => _serverContext;
 
+    // Whether a live server refuses to start without its CalendarPublisher; a backtest's ServerSimulator publishes itself (see Spec.md "Production calendar processes")
+    public static bool IsCalendarRequired { get; set; } = true;
+
     public static readonly ServerHeader DefaultServerHeader = new ServerHeader()
     {
         ServerName = new String256("ServerName"),
@@ -111,6 +114,10 @@ public class Server : IDisposable
     {
         ServerName = serverHeader.ServerName.ToString();
         InitDirectories();
+
+        // Why before the header: a live server without its calendar must not post a header for clients to attach to (see Spec.md "Production calendar processes")
+        if (IsCalendarRequired && Clock.Mode == ClockMode.Realtime)
+            ServerContext.ThrowIfCalendarNotRunning(ServerName);
 
         // Publish the header before the context is built: Context.EnsureConnected spins on this box.
         _serverHeaderBox = ServerContext.Connect(in serverHeader);
