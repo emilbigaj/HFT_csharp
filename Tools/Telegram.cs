@@ -141,5 +141,7 @@ public sealed class Telegram : IDisposable
 
         _http.Dispose();
         _queue.Dispose();
+        // The owner's Logger may be gone once this returns; a thread still running reports to the console instead
+        Logger = null;
     }
 }

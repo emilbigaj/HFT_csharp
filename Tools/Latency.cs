@@ -140,7 +140,7 @@ public ref struct Latency
         if (s_records == null)
             Initialize();
 
-        _startTicks = Stopwatch.GetTimestamp();
+        _startTicks = GetTimestamp();
 
         _recordIndex = s_count++;
         s_stackDepth++;
@@ -155,6 +155,20 @@ public ref struct Latency
             record.ChildrenTicks = 0;
             record.TotalTicks = 0;
         }
+    }
+
+    /// The probe clock, in Stopwatch ticks (NanosPerTick converts them).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long GetTimestamp() => Stopwatch.GetTimestamp();
+
+    /// Hands OnFlush a duration measured elsewhere (e.g. from message timestamps) as one record of its own, apart from any open probe.
+    public static void Record(int callId, Duration duration)
+    {
+        if (OnFlush == null)
+            return;
+
+        LatencyRecord record = new LatencyRecord { CallId = callId, StartTicks = GetTimestamp(), TotalTicks = (long)(duration.TotalNanoseconds / NanosPerTick) };
+        OnFlush(new ReadOnlySpan<LatencyRecord>(in record));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -186,7 +200,7 @@ public ref struct Latency
             return;
         }
 
-        long endTicks = Stopwatch.GetTimestamp();
+        long endTicks = GetTimestamp();
         long totalTicks = endTicks - _startTicks;
 
         if (_recordIndex < MaxRecords)
@@ -212,7 +226,7 @@ public ref struct Latency
     private static void FlushAndClear()
     {
         if (OnFlush != null && s_count > 0)
-            OnFlush(new ReadOnlySpan<LatencyRecord>(s_records, 0, s_count));
+            OnFlush(new ReadOnlySpan<LatencyRecord>(s_records, 0, Math.Min(s_count, MaxRecords)));   // Why Min: probes past MaxRecords were counted but not stored
 
         s_count = 0;
         s_currentParentIndex = -1;

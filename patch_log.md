@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Tools: C# adopts what C++ added for CME (alignment items 3, 4, 5, 7)
+
+- `Latency.Record(callId, Duration)` hands OnFlush one record for a duration measured elsewhere; `Latency.GetTimestamp`
+  is public (Stopwatch ticks). No allocation: the record is a local, flushed as a one-element span.
+- `Latency.FlushAndClear` passes at most `MaxRecords`: more than 1,024 probes under one root threw before (the span ran
+  past the array); C++ clamps too.
+- `LowLatency.GetCoresSharingLastLevelCache(core)`: the cores sharing the deepest cache, from /sys; empty without it.
+  Startup only.
+- `Telegram.Dispose` clears `Logger` after the join, so a thread still running reports to the console, not a disposed
+  logger.
+- Scratch check (`latencycheck`): Record of 5,000 ns flushes one record of 5,000 ns; 1,101 probes flush 1,024 records;
+  the cache list is empty on Windows. Agreed with HFT_cpp and ILink3; C++ already matches.
+
 ## 2026-12-16 — Three Data fixes from the C++ reconciliation
 
 - `MarketByPrice64.CopyToSnapshot` takes `ref Span<byte> dst`, so shortening it to the snapshot reaches the caller (the

@@ -165,7 +165,42 @@ public static class LowLatency
         ApplyAffinityMask(1UL << core);
         BlockInterruptSignalsCurrentThread();
         SetThreadPriorityCritical();
-        
+
+    }
+
+    /// The cores that share a last-level cache with this one: on an AMD part its four-core complex, on an Intel part its socket.
+    /// One pipeline's threads belong on one such list, so their hand-offs stay in that cache. Empty when the kernel publishes
+    /// no cache topology, so a caller can tell "not on this complex" from "nothing to check against". Startup.
+    public static List<int> GetCoresSharingLastLevelCache(int core)
+    {
+        // Step 1: walk this core's cache levels and keep the list from the deepest one the kernel names
+        string _sharedCoreList = "";
+        int _deepestLevel = 0;
+        for (int index = 0; index < 16; index++)
+        {
+            string directoryPath = $"/sys/devices/system/cpu/cpu{core}/cache/index{index}/";
+            if (!File.Exists(directoryPath + "level") || !File.Exists(directoryPath + "shared_cpu_list"))
+                continue;
+
+            int levelNumber = int.Parse(File.ReadAllText(directoryPath + "level").Trim());
+            if (levelNumber <= _deepestLevel)
+                continue;
+
+            _deepestLevel = levelNumber;
+            _sharedCoreList = File.ReadAllText(directoryPath + "shared_cpu_list").Trim();
+        }
+
+        // Step 2: expand what the kernel writes: comma-separated cores and dashed ranges, "8-11" or "0,2,4-5"
+        List<int> cores = new List<int>();
+        foreach (string part in _sharedCoreList.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int dashIndex = part.IndexOf('-');
+            int first = int.Parse(dashIndex < 0 ? part : part.Substring(0, dashIndex));
+            int last = dashIndex < 0 ? first : int.Parse(part.Substring(dashIndex + 1));
+            for (int sharingCore = first; sharingCore <= last; sharingCore++)
+                cores.Add(sharingCore);
+        }
+        return cores;
     }
 
     public static void PinCurrentThreadToCoreRange(int[] cores)
