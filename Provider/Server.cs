@@ -61,9 +61,9 @@ public class Server : IDisposable
     // here, the ReadExecution(cg) thread reads and sends them, so it stays the sole order sender (see Spec.md "Socket close protocol").
     private readonly InProcessSocket<OrderTarget>?[] _orderTargetSockets = new InProcessSocket<OrderTarget>?[8];
 
-    // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set on
-    // the admin thread at instrument allocation, read on the exec threads => atomic ops. Indexed by
-    // CoreGroupId; a set bit is a clientId. Sized to highest CoreGroupId + 1 in the ctor.
+    // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set at position allocation
+    // (admin thread) and when a client opens, cleared when it closes (listen thread); read on the CoreGroup threads =>
+    // atomic ops. Indexed by CoreGroupId; a set bit is a clientId. One slot per channel.
     private readonly Bitset64[] _clientIdsByCoreGroupId;
 
     // A long padded to a cache line, so nothing after it shares its line: a drain counter one thread writes must not share another's.

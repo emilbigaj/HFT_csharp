@@ -594,7 +594,7 @@ public abstract class Context
         return ref _rateLimits.GetEntry(coreGroupId);
     }
 
-    // One per CoreGroup, server-written at AllocateCoreGroup: the name and the cores its threads pin to.
+    // One per CoreGroup, server-written when it loads the CoreGroup's file: the name and the cores its threads pin to.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<CoreGroup> GetCoreGroup(int coreGroupId)
     {

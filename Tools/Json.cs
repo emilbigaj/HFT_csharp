@@ -102,7 +102,7 @@ public static class Json
             IncludeFields = true,
 
             // Output format
-            WriteIndented = true,                // flat (no pretty-print)
+            WriteIndented = true,                // pretty-printed, two-space indent
             // Default encoder escapes HTML/URL-sensitive ASCII ('+' becomes the u002B escape); our
             // JSON goes to consoles and data files, never web pages. Old escaped files parse fine.
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
