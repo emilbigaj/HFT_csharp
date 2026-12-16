@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Names are ASCII; SIGTERM runs the exit chain (P90)
+
+- `Tools.Sanitize` throws on a non-ASCII character. It keys shared regions and their locks, and C++ replaced per UTF-8
+  byte where C# replaced per char, so `Café` mapped `Caf_` here and `Caf__` there (audit TLS-1). No server or strategy
+  folder on S: has a non-ASCII name.
+- `Application` registers SIGTERM on Linux (exit actions, then exit 143). Measured on .NET 10.0.1 in WSL: unregistered,
+  SIGTERM exits 143 and ProcessExit never fires, so `kill` and systemd stop skipped every exit action; the comment that
+  said ProcessExit handles SIGTERM was wrong. Ctrl+C (Cancel = false) exits 130 after the chain.
+
 ## 2026-12-16 — A refused allocation replies, so the client throws instead of waiting forever (P89)
 
 - Why: `GetInstrument`/`GetPosition` block on the server's admin reply; a server that threw while allocating alerted but

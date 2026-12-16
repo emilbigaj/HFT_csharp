@@ -1688,6 +1688,15 @@ change. No harm was found on disk or in memory before it: the server overwrites 
 site sets its strings, and the 9,581 segment session events all hold an empty `ProductGroupRoot`. Sizes and layouts are
 unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports C++ as not affected (nothing to port).
 
+## Names are ASCII (2026-12-16)
+
+A shared region and its lock are keyed by the region's name after `Sanitize`, which keeps `[A-Za-z0-9_-.]` and turns
+everything else into `_`. C# replaced per UTF-16 character and C++ per UTF-8 byte, so `Café` was `Caf_` in C# and
+`Caf__` in C++, and a C# and a C++ process given the same non-ASCII server, client or strategy name would have mapped
+different regions. Both now refuse a non-ASCII name in `Sanitize`: `"Tools.Sanitize: '<name>' holds non-ASCII '<char>',
+must be ASCII; rename the server, client or strategy"`. ASCII names sanitise identically on both sides, as before.
+Startup only (a region is opened once).
+
 ## Instrument id 16383 is reserved (2026-12-16)
 
 An order id carries a 14-bit instrument id. Its all-ones value, 16383 (`OrderIdAllocator.NoInstrumentId`), means "no

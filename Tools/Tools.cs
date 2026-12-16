@@ -193,21 +193,22 @@ namespace Tools
     {
 
 
+        /// The name with every character but [A-Za-z0-9_-.] replaced by '_', as C++ does. Throws on a non-ASCII character:
+        /// C++ replaces per UTF-8 byte, so such a name would key a different shared region there (see Spec.md "Names are ASCII").
         public static string Sanitize(this string input)
         {
             char[] result = input.ToCharArray();
 
-            for (int i = 0; i < result.Length; i++)
+            for (int charIndex = 0; charIndex < result.Length; charIndex++)
             {
-                char c = result[i];
+                char character = result[charIndex];
+                if (character > 127)
+                    throw new ArgumentException($"Tools.Sanitize: '{input}' holds non-ASCII '{character}', must be ASCII; rename the server, client or strategy", nameof(input));
 
-                // ASCII-only [A-Za-z0-9] to match C++ isalnum (default "C" locale). char.IsLetterOrDigit is
-                if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.')
-                {
-                    continue;
-                }
-
-                result[i] = '_';
+                // ASCII-only [A-Za-z0-9] to match C++ isalnum (default "C" locale)
+                bool isKept = (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || character == '_' || character == '-' || character == '.';
+                if (!isKept)
+                    result[charIndex] = '_';
             }
 
             return new string(result);

@@ -51,8 +51,9 @@ namespace Tools
         // Keep a reference to the delegate to prevent GC collection
         private static readonly ConsoleCtrlDelegate _ctrlHandler = ConsoleCtrlHandler;
 
-        // Keep a reference to the registration: once collected, the SIGHUP handler is unregistered
+        // Keep references to the registrations: once collected, the handler is unregistered
         private static PosixSignalRegistration? s_hangUpRegistration;
+        private static PosixSignalRegistration? s_terminateRegistration;
 
         [DllImport("libc", SetLastError = true, EntryPoint = "sigaction")]
         private static extern unsafe int LinuxSigaction(int signal, void* action, void* oldAction);
@@ -69,7 +70,7 @@ namespace Tools
 
         static Application()
         {
-            // Cross-Platform: Handles AppDomain unload / normal exit / SIGTERM (Linux)
+            // Cross-Platform: normal exit and unhandled exceptions (not SIGTERM on Linux: see below)
             AppDomain.CurrentDomain.ProcessExit += (s, e) =>
             {
                 // Unhandled exceptions and standard framework exits trigger this
@@ -85,17 +86,28 @@ namespace Tools
             {
                 SetConsoleCtrlHandler(_ctrlHandler, true);
             }
-            else if (!IsHangUpIgnored())
+            else
             {
-                // Linux: a closed terminal or dropped ssh session sends SIGHUP, whose default action kills the process without the exit actions
-                s_hangUpRegistration = PosixSignalRegistration.Create(PosixSignal.SIGHUP, context =>
+                // Linux: .NET 10 raises no ProcessExit on SIGTERM (measured: exit 143, no exit actions), so `kill` and systemd stop need their own handler
+                s_terminateRegistration = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
                 {
-                    Console.WriteLine("Hang-up Signal (SIGHUP) Captured. Shutting down...");
+                    Console.WriteLine("Terminate Signal (SIGTERM) Captured. Shutting down...");
                     OnExit(null, null);
-
-                    // Allow the process to terminate naturally after cleanup
                     context.Cancel = false;
                 });
+
+                // Linux: a closed terminal or dropped ssh session sends SIGHUP, whose default action kills the process without the exit actions
+                if (!IsHangUpIgnored())
+                {
+                    s_hangUpRegistration = PosixSignalRegistration.Create(PosixSignal.SIGHUP, context =>
+                    {
+                        Console.WriteLine("Hang-up Signal (SIGHUP) Captured. Shutting down...");
+                        OnExit(null, null);
+
+                        // Allow the process to terminate naturally after cleanup
+                        context.Cancel = false;
+                    });
+                }
             }
 
             // Cross-Platform: Handles Ctrl+C

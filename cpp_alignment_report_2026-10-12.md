@@ -2479,6 +2479,17 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Layout:** unchanged. **Not lockstep** strictly, but a C# client against a C++ server that does not reply still hangs:
   port before the next CME deploy.
 
+### P90. MUST PORT: names are ASCII; SIGTERM runs the exit chain (C# `Tools/Tools.cs`, `Tools/Application.cs`; Spec.md "Names are ASCII"; 2026-12-16)
+
+- **`Tools::Sanitize`:** throw `std::invalid_argument("Tools.Sanitize: '<name>' holds non-ASCII '<char>', must be ASCII;
+  rename the server, client or strategy")` on any byte above 127, before replacing. C# throws on any UTF-16 char above
+  127. Before, C++ replaced per UTF-8 byte and C# per UTF-16 char, so a non-ASCII name keyed different regions (audit TLS-1).
+- **SIGTERM:** C# now registers `PosixSignalRegistration(SIGTERM)` -> `OnExit`, Cancel = false (exit 143 after the chain),
+  always on Linux; SIGHUP stays conditional on not being ignored. Measured on .NET 10.0.1: without it SIGTERM exits 143
+  and ProcessExit never fires, so no exit action ran. C++ runs the chain on SIGTERM too (HFT_cpp finding 1).
+- **Exit codes, measured:** Ctrl+C with Cancel = false exits 130 after the chain; SIGTERM 143. Nothing in C# sets 1.
+- **Not lockstep.**
+
 ---
 
 ## 8. Do not port (C#-only)
