@@ -4,6 +4,23 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Server's cancel injection queue is the sockets' seqlocked ring
+
+- Why: the `ByteQueue` the listen thread filled with a gone client's cancels is single-threaded. Its writer advanced the
+  count before copying the cancel in, so the CoreGroup thread could send a half-written cancel, and a queue that grew
+  freed its memory under the reader. Found by HFT_cpp's reconciliation (B20).
+- `Socket/InProcessSocket.cs` (new): `InProcessSocket<T>`, a `WriteOnlySocket` and a `ReadOnlySocket` over one zeroed,
+  64-byte aligned block of private memory. `Write` (any thread, spinlock) publishes then bumps a written count;
+  `TryRead` (one reader, no lock) looks at the ring only when the count moved. Lock and counts on their own cache lines.
+- `Provider/Server.cs`: one `InProcessSocket<OrderTarget>` per execution CoreGroup, `OrdersCapacity` entries (512 KB at
+  64 clients), disposed after the server socket. `_sendToExchangeLocks` and the `ByteQueue` fields are gone.
+- Race test (scratch `ringrace`, 5,000,000 targets, every byte checked): old queue 4,173 torn; `InProcessSocket` with two
+  writers and one reader 0 torn, 0 out of order, all 5,000,000 read.
+- Benchmark (BenchmarkDotNet 0.15.8, .NET 10, scratch `ringbench`, 0 B allocated in all): empty check per CoreGroup loop
+  (hot path) 0.32 ns queue, 2.67 ns ring alone, 0.53 ns `InProcessSocket`; one target written and read 6.4 ns queue,
+  17.2 ns `InProcessSocket` (cold: only a gone client's cancels; includes the spinlock and the empty read ending the drain).
+- Not unit-tested in a running server: a client close-out with working orders should be run in a sim.
+
 ## 2026-12-16 — Fixed-size strings hold their bytes in an inline array
 
 - Why: a struct's parameterless constructor never zeroed a `fixed byte` buffer, so `new() { ... }` in a reused stack slot

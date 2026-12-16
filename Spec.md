@@ -1091,6 +1091,19 @@ not from the action byte. An exchange adapter maps Reduce to the venue's quantit
   cancels the order, or is refused harmlessly if there was none. Draining only decides the bookkeeping below. Never wait
   for it on the listen thread: with the simulation clock paused the CoreGroup threads do not run, and every connect and
   dead-client check would stop.
+- **The injection queue is the sockets' ring (2026-12-16).** Each execution CoreGroup's queue is an
+  `InProcessSocket<OrderTarget>` (Socket/InProcessSocket.cs): a `WriteOnlySocket` and a `ReadOnlySocket` over one block of
+  private memory, so it uses Protocol.cs's seqlocked ring: the writer marks an entry odd, copies it, then publishes it even,
+  and the reader takes an entry only once it is published whole. Writers serialise on its spinlock. Until 2026-12-16 it was
+  a `ByteQueue`, a single-threaded class: the writer advanced its count before copying the cancel in, so the CoreGroup
+  thread could send a half-written one (a two-thread test: 4,173 of 5,000,000 torn; the ring: 0), and a queue that grew
+  freed its memory under the reader. Found by HFT_cpp's reconciliation (its B20). The ring holds every order slot
+  (`OrdersCapacity` entries of 128 B: 512 KB per CoreGroup at 64 clients). It has no full check: a writer a whole lap
+  ahead overwrites the oldest unread cancels, which the reader skips, and `IsClientReady`'s close-out sends them again.
+  Why a written count: the ring's own empty check costs 2.67 ns, paid on every CoreGroup loop, so each write bumps a count
+  after it publishes and the reader looks at the ring only when the count moved: 0.53 ns empty (the queue's was 0.32 ns).
+  Draining down to an empty ring before saving the count is what makes a write that lands mid-drain safe: either the
+  drain takes it, or its count bump is newer than the count saved, so the next loop looks again.
 - **A Create is "unread" only once the client is drained.** At close a CoreGroup thread may be part-way through a Create it
   read just before the client was marked Detached; until it has finished, that Create's row keeps Active + Cancel. The proof
   is a handshake, not a timing margin: `OnClientClosed` bumps a drain request with `Interlocked.Increment` (a full fence, so a

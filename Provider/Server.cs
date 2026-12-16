@@ -57,15 +57,9 @@ public class Server : IDisposable
     // off-thread writer on the same CCD, so the lock line stays CCD-resident.
     private readonly ExecutionLock[] _recvFromExchangeLocks = new ExecutionLock[8];
 
-    // Guards the PRODUCER end of the injection queue below. Only off-thread writers contend (client
-    // close on the listen thread, hub); the ReadExecution(cg) thread is the sole reader and takes no
-    // lock (ByteQueue SPSC read side).
-    private readonly ExecutionLock[] _sendToExchangeLocks = new ExecutionLock[8];
-
-    // Per-CoreGroup OrderTarget injection queue: off-thread cancels (client close on the listen
-    // thread, hub) EnqueueOrderTarget() here, the ReadExecution(cg) thread drains and sends, so it
-    // stays the sole order sender.
-    private readonly ByteQueue?[] _orderTargetQueues = new ByteQueue?[8];
+    // Per-CoreGroup OrderTarget injection socket: off-thread cancels (client close on the listen thread, hub) EnqueueOrderTarget()
+    // here, the ReadExecution(cg) thread reads and sends them, so it stays the sole order sender (see Spec.md "Socket close protocol").
+    private readonly InProcessSocket<OrderTarget>?[] _orderTargetSockets = new InProcessSocket<OrderTarget>?[8];
 
     // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set on
     // the admin thread at instrument allocation, read on the exec threads => atomic ops. Indexed by
@@ -136,11 +130,11 @@ public class Server : IDisposable
         _drainAcknowledgedByCoreGroupId = new PaddedLong[SocketChannel.ChannelCount];
         _drainRequestAtCloseByClientId = new long[serverHeader.ClientIds.Length];
 
-        // One OrderTarget injection queue per EXECUTION CoreGroup (admin carries no order targets).
+        // One OrderTarget injection socket per EXECUTION CoreGroup (admin carries none). Why every order slot: every client's close-out fits
         foreach (int coreGroupId in serverHeader.CoreGroupIds)
         {
             if (coreGroupId != SocketChannel.Admin)
-                _orderTargetQueues[coreGroupId] = new ByteQueue(Tools.Memory.SmallPageLength);
+                _orderTargetSockets[coreGroupId] = new InProcessSocket<OrderTarget>($"{ServerName}.OrderTargets{coreGroupId}", serverHeader.OrdersCapacity);
         }
 
         _serverSocket.AllocateClientId = _serverContext.AllocateClientId;
@@ -190,43 +184,31 @@ public class Server : IDisposable
         _serverSocket.Listen();
     }
 
-    // Producer API for the injection queue (derives cg from the instrument). Off-thread cancels (listen
-    // thread, hub) call this instead of sending; writers serialise on _sendToExchangeLocks, full queue
-    // spins (never drops).
+    // Writer API for the injection socket (derives cg from the instrument). Off-thread cancels (listen thread, hub) call this
+    // instead of sending. A socket the reader fell a whole lap behind loses its oldest targets; IsClientReady's close-out sends them again.
     public void EnqueueOrderTarget(in OrderTarget orderTarget)
     {
         Instrument instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId);
-        int coreGroupId = instrument.Header.State.CoreGroupId;
-        ByteQueue queue = _orderTargetQueues[coreGroupId]!;
-
-        using RAIISpinLock spinLock = new(ref _sendToExchangeLocks[coreGroupId].Flag);
-        Span<byte> dst = queue.Enqueue(Unsafe.SizeOf<OrderTarget>());
-        MemoryMarshal.Write(dst, in orderTarget);
+        _orderTargetSockets[instrument.Header.State.CoreGroupId]!.Write(in orderTarget);
     }
 
     // Per-CoreGroup hot loop: ONE thread per CoreGroup runs ReadFromIlink() then this with its own
     // coreGroupId, so exchange fills/states/rejects and every connected client's targets and controls
     // for THIS segment apply on the same thread — every row the segment owns has exactly one writer.
     // One reader thread per (client, channel) => SPSC-safe; different segments touch different
-    // ReadOnlySockets. It also drains the injection queue first (off-thread cancels).
+    // ReadOnlySockets. It also drains the injection socket first (off-thread cancels).
     // Realtime: the caller wraps this in try/catch -> AlertManager.OnException (as Scenario's ReadSocket loop); simulation: the Clock's exceptions go to the AlertManager.
     /// Drains the injected targets and every client's channel for this CoreGroup. Returns true if it read anything.
     public bool ReadExecution(int coreGroupId)
     {
         bool isRead = false;
 
-        // Drain injected OrderTargets first (off-thread cancels): sole reader, no lock. Copy out and
-        // Dequeue before sending so the slot frees ahead of a slow SendOrder.
-        ByteQueue? injected = _orderTargetQueues[coreGroupId];
-        if (injected != null)
+        // Drain injected OrderTargets first (off-thread cancels): sole reader, no lock
+        InProcessSocket<OrderTarget>? orderTargetSocket = _orderTargetSockets[coreGroupId];
+        while (orderTargetSocket != null && orderTargetSocket.TryRead(out OrderTarget orderTarget))
         {
-            while (injected.TryPeek(out Span<byte> qsrc))
-            {
-                OrderTarget orderTarget = MemoryMarshal.Read<OrderTarget>(qsrc);
-                injected.Dequeue();
-                SendServerOrderTarget(in orderTarget);
-                isRead = true;
-            }
+            SendServerOrderTarget(in orderTarget);
+            isRead = true;
         }
 
         Bitset64 clientIds = new Bitset64(_clientIdsByCoreGroupId[coreGroupId].AtomicLoad());
@@ -1100,6 +1082,10 @@ public class Server : IDisposable
 
         foreach (WriteOnlySocket? instrumentData in _instrumentData)
             instrumentData?.Dispose();
+
+        // Why after the server socket: its listen thread, the injection sockets' writer, has stopped
+        foreach (InProcessSocket<OrderTarget>? orderTargetSocket in _orderTargetSockets)
+            orderTargetSocket?.Dispose();
 
         // Why after the server socket: its admin thread, the admin channel's only other writer, has stopped
         if (Clock.Mode == ClockMode.Realtime)

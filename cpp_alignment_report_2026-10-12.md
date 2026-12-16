@@ -2685,6 +2685,13 @@ listed.
   reconciliation item D). A C# struct's parameterless constructor never zeroed a `fixed byte` buffer, so `new() { ... }`
   in a reused slot kept the last value's strings. `String4`..`String512` now hold an `ArrayN<byte>`. Sizes and layouts are
   unchanged. See Spec.md "Fixed-size strings hold their bytes in an inline array".
+- **C50. 2026-12-16, the server's cancel injection queue is the sockets' seqlocked ring** (C# only, nothing to port;
+  HFT_cpp's reconciliation item B20). C# `Server.EnqueueOrderTarget` wrote into a single-threaded `ByteQueue` that the
+  CoreGroup thread read, so it could send a half-written cancel; it now writes an `InProcessSocket<OrderTarget>`
+  (Socket/InProcessSocket.cs: a `WriteOnlySocket` over private memory that a `ReadOnlySocket` reads, plus a written count
+  so the reader's empty check skips the ring). C++'s own queue is unchanged. One difference stays: C++ spins when its queue is full, C#'s
+  ring overwrites its oldest entry after a whole lap (`OrdersCapacity` entries), and the close-out's retry sends it again.
+  See Spec.md "The injection queue is the sockets' ring".
 
 ---
 
