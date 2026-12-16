@@ -2465,6 +2465,20 @@ the `Statistic` record before them, are gone. Port this version only.
   snapshot, as C++ `span&` already did (HFT_cpp batch 4, item 1).
 - **Not lockstep.**
 
+### P89. MUST PORT: a refused allocation replies with InstrumentId -1; the client throws (C# `Provider/Server.cs`, `Provider/Client.cs`, `Provider/Allocate.cs`; Spec.md "Refused allocation"; 2026-12-16)
+
+- **Server `ReadAdmin`:** wrap `OnAllocateInstrument` and `OnAllocatePosition` each in try/catch. On failure, write the
+  request as read from the admin channel, but with `InstrumentId = -1`, back to that client (`NewRefused()` on each
+  struct), then rethrow so the caller's alert still fires.
+- **Server `OnAllocateInstrument` (private, writeAdminReply):** the success reply moves to the LAST step, after the
+  console line and the `AllocateInstrument` event, so a throw after it cannot add a second reply. `OnAllocatePosition`
+  already replies last.
+- **Client:** `GetInstrument` throws `InvalidOperationException("Client.GetInstrument: <symbol> refused by server
+  <server>; see the server's log for why")` when the reply's `InstrumentId < 0`; `GetPosition` reads its reply (it
+  ignored it before) and throws `"Client.GetPosition: ..."` likewise.
+- **Layout:** unchanged. **Not lockstep** strictly, but a C# client against a C++ server that does not reply still hangs:
+  port before the next CME deploy.
+
 ---
 
 ## 8. Do not port (C#-only)

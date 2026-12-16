@@ -28,6 +28,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P86 | The calendar check leaves `ServerContext.Connect`: a server that wants a calendar runs P85's check itself before posting its header (C# `Server.IsCalendarRequired`; CmeServer a setting of its own); Calendar.exe becomes `CalendarPublisher`, waits for any server header and exits with the server | MUST PORT | with the C# rename (C# built 2026-12-16) |
 | P87 | The server's cancel injection queue is `InProcessSocket<OrderTarget>` (Socket library): the sockets' seqlocked ring over private memory sized `capacity + 2`, a spinlock for writers, written and read counts so the empty check skips the ring, a full ring makes the writer sleep 1 ms until the reader catches up; one per execution CoreGroup, `OrdersCapacity` values | MUST PORT | none (private memory) |
 | P88 | `Quote::MicroPrice` multiplies in int64 (the int32 products overflowed); a `MarketByPrice` constructor that accepts Snapshot, Update, PartialUpdate and Delta and throws "Invalid mbpType" otherwise (C# had refused Delta); C# `CopyToSnapshot` now takes `ref Span<byte>` as C++ already did | MUST PORT | none |
+| P89 | A refused AllocateInstrument/AllocatePosition replies with InstrumentId -1 (the request otherwise as sent) and the client throws "refused by server"; the server's success reply is its last step | MUST PORT | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

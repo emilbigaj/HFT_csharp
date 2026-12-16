@@ -1513,6 +1513,16 @@ sending the allocate request. The check was first put in `Context.CreateInstrume
 on the server's admin thread, and an exception there killed the whole server process. The server
 does not check, so every client — a C++ one included — must refuse the shape itself.
 
+## Fill span
+
+`Server.OnFill(ref OrderState, Span<Fill>)` takes one fill event as one call: the order's state and its fills together,
+never as two calls (splitting them once let a position pass its risk limit live). `fills[0]` is the order's own
+instrument; for a spread that is the spread's id, units and price, which only count volume and the spread row's position
+view (`RiskLayer.OnFill` releases nothing for it). For a spread, one fill per leg follows: the order's `OrderId` with only
+`InstrumentId` rewritten to the leg, quantity = spread quantity x leg weight, price = the leg's price as received. An
+outright's span is `fills[0]` alone. This is the contract for every adapter: the CME router builds it from
+`ExecutionReportTradeSpread` (the spread first, then the legs), and the simulator builds the same span.
+
 ## Duplicate fills are dropped by cumulative quantity
 
 iLink may resend an execution report (`PossRetransFlag`). A resent fill must not move position or
@@ -1685,6 +1695,22 @@ instrument": it is CME iLink 3's mass-cancel `OrderRequestId` sentinel, and the 
 `MaxInstrumentId` is 16382, and `ThrowIfInstrumentIdOutOfRange` refuses 16383 on both sides. No server reaches it today
 (`InstrumentsCapacity` is 4,096); the change makes both sides refuse the same ids. Hot path: the same one compare against
 a different constant, no latency or allocation change.
+
+## Refused allocation (2026-12-16)
+
+`Client.GetInstrument` and `Client.GetPosition` write their request on the admin channel and block until the server's
+reply. Before, a server that threw while carrying out the request (a missing fee file, a leg it could not resolve) alerted
+and never replied, so the client waited forever at startup. Now `Server.ReadAdmin` catches the failure, replies with the
+request as the client sent it but `InstrumentId` -1 (`AllocateInstrument.NewRefused`, `AllocatePosition.NewRefused`),
+and rethrows, so the alert still fires. The client throws `"Client.GetInstrument: <symbol> refused by server <server>;
+see the server's log for why"` (`GetPosition` likewise). Exactly one reply per request: the server writes its success
+reply as the last step of `OnAllocateInstrument`, after the `AllocateInstrument` event, so nothing can throw after it. A
+spread's legs reply nothing of their own, so a refused leg refuses the spread. The layout is unchanged (`InstrumentId`
+was already -1 on the request). Cold path: admin channel, startup and rolls only.
+
+Verified in a scratch simulation with the server forced to throw: on the instrument, the strategy stops with
+`Client.GetInstrument: Future XCBT YM 2025-12 refused by server ...`; on the position, with `Client.GetPosition: ...`;
+unforced, the run allocates its five instruments and ends with exit 0.
 
 ## Spread names
 

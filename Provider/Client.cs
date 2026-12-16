@@ -430,6 +430,8 @@ public abstract class Client
             ReadOnlySpan<byte> rsrc = ReadAdmin();
             allocateInstrument = MemoryMarshal.AsRef<AllocateInstrument>(rsrc);
             instrumentId = allocateInstrument.InstrumentId;
+            if (instrumentId < 0)
+                throw new InvalidOperationException($"Client.GetInstrument: {allocateInstrument.Symbol} refused by server {ServerName}; see the server's log for why");
         }
         return OnInstrumentAllocated(instrumentId);
     }
@@ -462,7 +464,8 @@ public abstract class Client
         {
             AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentHeaderId = instrument.Header.State.InstrumentHeaderId, InstrumentId = instrumentId };
             _socket.Write(SocketChannel.Admin, in allocatePosition);
-            ReadAdmin();
+            if (MemoryMarshal.AsRef<AllocatePosition>(ReadAdmin()).InstrumentId < 0)
+                throw new InvalidOperationException($"Client.GetPosition: {instrument.Symbol} refused by server {ServerName}; see the server's log for why");
         }
         return OnPositionAllocated(instrument);
     }

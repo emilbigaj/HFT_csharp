@@ -307,13 +307,16 @@ public class Server : IDisposable
                     case (byte)AllocateType.Instrument:
                         {
                             AllocateInstrument allocateInstrument = MemoryMarshal.Read<AllocateInstrument>(rdst);
-                            OnAllocateInstrument(clientId, ref allocateInstrument);
+                            // Why the catch: the client blocks on the reply, so a failed allocation still answers it, refused (see Spec.md "Refused allocation")
+                            try { OnAllocateInstrument(clientId, ref allocateInstrument); }
+                            catch { WriteToAdmin(clientId, MemoryMarshal.Read<AllocateInstrument>(rdst).NewRefused()); throw; }
                             break;
                         }
                     case (byte)AllocateType.Position:
                         {
                             AllocatePosition allocatePosition = MemoryMarshal.Read<AllocatePosition>(rdst);
-                            OnAllocatePosition(clientId, ref allocatePosition);
+                            try { OnAllocatePosition(clientId, ref allocatePosition); }
+                            catch { WriteToAdmin(clientId, MemoryMarshal.Read<AllocatePosition>(rdst).NewRefused()); throw; }
                             break;
                         }
                     default:
@@ -742,13 +745,14 @@ public class Server : IDisposable
         if (clientId != OrderIdAllocator.ServerStrategyId)
             _serverContext.AllocateInstrument(OrderIdAllocator.ServerStrategyId, instrumentId);
 
-        if (writeAdminReply)
-            WriteToAdmin(clientId, in allocateInstrument);
-
         // After the work, not before: on entry InstrumentId is still -1 and Symbol is empty.
         Console.WriteLine($"{ServerName}::OnAllocateInstrument()\n{allocateInstrument}");
 
         AllocateInstrument?.Invoke(allocateInstrument);
+
+        // Why last: a step that throws after the reply would make ReadAdmin send a refusal as well, a second reply the client never reads
+        if (writeAdminReply)
+            WriteToAdmin(clientId, in allocateInstrument);
     }
 
     // A client's position in an instrument it already reads. A spread's legs first: the client tracks leg positions and
@@ -785,12 +789,11 @@ public class Server : IDisposable
         _clientIdsByCoreGroupId[coreGroupId].AtomicSet(clientId);
     }
 
-    // One fill event: the order's resulting state plus its fills — a single fill whose instrument
-    // matches the order's for an outright, one per leg (OrderId.InstrumentId rewritten to the leg)
-    // for a spread. The fills' position rows take the fills; the RISK release stays on the ORDER's
-    // instrument in order units — that is where ValidateOrder reserved — sized by the state-merge
-    // delta, so a state that fails to apply releases nothing. Requires an order's legs to share the
-    // order's CoreGroup owner thread.
+    // One fill event: the order's resulting state plus its fills. fills[0] is the order's own instrument (for a spread its
+    // id, units and price, accounting only), then a spread's legs, one each (OrderId.InstrumentId rewritten to the leg); an
+    // outright's span is fills[0] alone (see Spec.md "Fill span"). The fills' position rows take the fills; the RISK release
+    // stays on the ORDER's instrument in order units — that is where ValidateOrder reserved — sized by the state-merge
+    // delta, so a state that fails to apply releases nothing. Requires an order's legs to share the order's CoreGroup owner thread.
     public void OnFill(ref OrderState orderState, Span<Fill> fills)
     {
         ref readonly OrderState existingOrderState = ref _serverContext.GetOrderState(orderState.OrderHeader.OrderId).GetReadonlyRef();

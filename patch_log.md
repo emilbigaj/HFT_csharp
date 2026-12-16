@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — A refused allocation replies, so the client throws instead of waiting forever (P89)
+
+- Why: `GetInstrument`/`GetPosition` block on the server's admin reply; a server that threw while allocating alerted but
+  never replied, and the strategy hung at startup (ILink3 hit it against the C++ server).
+- `Server.ReadAdmin` catches a failed allocation, replies with the request but `InstrumentId` -1 (`NewRefused()` on
+  `AllocateInstrument` and `AllocatePosition`) and rethrows. The success reply of `OnAllocateInstrument` is now its last
+  step, after the `AllocateInstrument` event, so one request never gets two replies. The client throws "refused by
+  server" on -1. Layout unchanged; cold path.
+- Scratch sim (`refusecopy`, server forced to throw): instrument and position refusals each stop the strategy with the
+  message; unforced, five instruments allocate and the run exits 0. Spec.md "Refused allocation"; handoff P89.
+- Also: `Server.OnFill`'s comment states the fill span as it is (fills[0] the order's own instrument, then the legs);
+  Spec.md "Fill span" is the adapter contract (audit S11, agreed by ILink3 and HFT_cpp; the simulator already matches).
+
 ## 2026-12-16 — Tools: C# adopts what C++ added for CME (alignment items 3, 4, 5, 7)
 
 - `Latency.Record(callId, Duration)` hands OnFlush one record for a duration measured elsewhere; `Latency.GetTimestamp`

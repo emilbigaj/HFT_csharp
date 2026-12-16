@@ -49,6 +49,8 @@ public struct AllocateInstrument()
     public int InstrumentId = -1;
     public int ExchangeInstrumentId = -1;
     public String64 Symbol;
+    /// The reply to this request when the server refuses it: InstrumentId -1, on which the client throws.
+    public readonly AllocateInstrument NewRefused() => this with { InstrumentId = -1 };
     public override string ToString()
     {
         return Json.Serialize(this);
@@ -66,6 +68,8 @@ public struct AllocatePosition()
     public int ClientId = -1;
     public int InstrumentHeaderId = -1;
     public int InstrumentId = -1;
+    /// The reply to this request when the server refuses it: InstrumentId -1, on which the client throws.
+    public readonly AllocatePosition NewRefused() => this with { InstrumentId = -1 };
     public override string ToString()
     {
         return Json.Serialize(this);
