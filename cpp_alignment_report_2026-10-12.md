@@ -2681,6 +2681,10 @@ listed.
   no longer opens at 22:01 UTC in maintenance; the CME server's reader (CME 75a8699) needs no rule of its own, since it
   reads the filed segments. A failed source is tried again at every one-minute pass. The box's CalendarDownloader
   must be built from this commit or later. See Spec.md "Sessions", "CalendarDownloader".
+- **C49. 2026-12-16, fixed-size strings hold their bytes in an inline array** (C# only, nothing to port; HFT_cpp's
+  reconciliation item D). A C# struct's parameterless constructor never zeroed a `fixed byte` buffer, so `new() { ... }`
+  in a reused slot kept the last value's strings. `String4`..`String512` now hold an `ArrayN<byte>`. Sizes and layouts are
+  unchanged. See Spec.md "Fixed-size strings hold their bytes in an inline array".
 
 ---
 

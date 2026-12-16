@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Fixed-size strings hold their bytes in an inline array
+
+- Why: a struct's parameterless constructor never zeroed a `fixed byte` buffer, so `new() { ... }` in a reused stack slot
+  kept the last value's strings (13 of 50 structs, e.g. `InstrumentDefinition.ProductGroupRoot` "ES" for root EW1).
+  Found by HFT_cpp's reconciliation (its item D).
+- `Tools/String.cs`: `String4`..`String512` hold an `ArrayN<byte>`; `fixed (byte* p = &_value[0])`. `Tools/Array.cs`: new
+  `Array128`, `Array256`, `Array512` (no JSON converter: only these strings use them, and they have their own).
+- Sweep after: 0 of 50 structs leave a field stale. Sizes, layouts and the Mirror's layout hash unchanged.
+- Benchmark (BenchmarkDotNet 0.15.8, .NET 10, scratch `stringbench`, String8; before -> after, 0 B allocated in all):
+  construct from a string 5.29 -> 5.00 ns, `==` 0.59 -> 0.35 ns, `new() { Root, PointValue }` of a 3-string struct
+  5.21 -> 6.26 ns (the two unset strings are now zeroed: the fix itself). None of the 13 structs is built on the hot path.
+
 ## 2026-12-16 — Sessions skip test groups listed on real segments
 
 - Why: CME lists some test groups on real segments ($E "TEST MINI S&P FUTURES" on 64, #C and #I on 88), open through the

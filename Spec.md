@@ -1644,6 +1644,19 @@ for every spread whose legs had not arrived yet, until the Workspace closed. If 
 cache needs a generation check. Mutable header fields
 (`TradingStatus`, `TickSize`, `InstrumentId`) are outside the cache and always read live.
 
+## Fixed-size strings hold their bytes in an inline array (2026-12-16)
+
+`String4`..`String512` keep their characters in an `[InlineArray]` (`Array8<byte>` and so on, `Tools/Array.cs`), not a
+`fixed byte` buffer. Why: the compiler does not track a fixed buffer, so a struct's parameterless constructor (`public
+struct InstrumentDefinition()`) zeroed every field except its strings, and `new() { ... }` in a reused stack slot kept the
+last value's text. Found by HFT_cpp's reconciliation: in a loop, `new() { Root = "EW1" }` after ES came out with
+ProductGroupRoot "ES" and Exchange "XCME". A reflection sweep of the 50 structs with such a constructor found 13 that left
+strings stale (InstrumentDefinition, StockDefinition, Fees, MessageEfficiency, AllocateClient, AllocateInstrument,
+CoreGroup, ServerHeader, ContractEvent, EconomicEvent, SessionEvent, SessionEventFilter, MirrorGui) and 0 after the
+change. No harm was found on disk or in memory before it: the server overwrites `AllocateInstrument.Symbol`, every other
+site sets its strings, and the 9,581 segment session events all hold an empty `ProductGroupRoot`. Sizes and layouts are
+unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports C++ as not affected (nothing to port).
+
 ## Spread names
 
 A spread's `Symbol` names its instrument's risk-limit, position and fill files, so it must differ between spreads. The

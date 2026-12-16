@@ -110,7 +110,7 @@ public unsafe struct String4 : IEquatable<String4>
     private const int s_capacity = 4;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array4<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String4(string? value)
@@ -123,7 +123,7 @@ public unsafe struct String4 : IEquatable<String4>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -131,7 +131,7 @@ public unsafe struct String4 : IEquatable<String4>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -155,7 +155,7 @@ public unsafe struct String4 : IEquatable<String4>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -171,7 +171,7 @@ public unsafe struct String8 : IEquatable<String8>
     private const int s_capacity = 8;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array8<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String8(string? value)
@@ -184,7 +184,7 @@ public unsafe struct String8 : IEquatable<String8>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -192,7 +192,7 @@ public unsafe struct String8 : IEquatable<String8>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -216,7 +216,7 @@ public unsafe struct String8 : IEquatable<String8>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -232,7 +232,7 @@ public unsafe struct String16 : IEquatable<String16>
     private const int s_capacity = 16;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array16<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String16(string? value)
@@ -245,7 +245,7 @@ public unsafe struct String16 : IEquatable<String16>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -253,7 +253,7 @@ public unsafe struct String16 : IEquatable<String16>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -277,7 +277,7 @@ public unsafe struct String16 : IEquatable<String16>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -293,7 +293,7 @@ public unsafe struct String32 : IEquatable<String32>
     private const int s_capacity = 32;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array32<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String32(string? value)
@@ -306,7 +306,7 @@ public unsafe struct String32 : IEquatable<String32>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -314,7 +314,7 @@ public unsafe struct String32 : IEquatable<String32>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -338,7 +338,7 @@ public unsafe struct String32 : IEquatable<String32>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -354,7 +354,7 @@ public unsafe struct String64 : IEquatable<String64>
     private const int s_capacity = 64;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array64<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String64(string? value)
@@ -367,7 +367,7 @@ public unsafe struct String64 : IEquatable<String64>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -375,7 +375,7 @@ public unsafe struct String64 : IEquatable<String64>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -399,7 +399,7 @@ public unsafe struct String64 : IEquatable<String64>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -415,7 +415,7 @@ public unsafe struct String128 : IEquatable<String128>
     private const int s_capacity = 128;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array128<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String128(string? value)
@@ -428,7 +428,7 @@ public unsafe struct String128 : IEquatable<String128>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -436,7 +436,7 @@ public unsafe struct String128 : IEquatable<String128>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -460,7 +460,7 @@ public unsafe struct String128 : IEquatable<String128>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -476,7 +476,7 @@ public unsafe struct String256 : IEquatable<String256>
     private const int s_capacity = 256;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array256<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String256(string? value)
@@ -489,7 +489,7 @@ public unsafe struct String256 : IEquatable<String256>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -497,7 +497,7 @@ public unsafe struct String256 : IEquatable<String256>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -521,7 +521,7 @@ public unsafe struct String256 : IEquatable<String256>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }
@@ -537,7 +537,7 @@ public unsafe struct String512 : IEquatable<String512>
     private const int s_capacity = 512;
     public int Capacity => s_capacity;
 
-    private fixed byte _value[s_capacity];
+    private Array512<byte> _value;   // Why not a fixed buffer: a struct constructor never zeroes one, so new() { ... } kept stale text (see Spec.md)
     public string AsString => ToString();
 
     public String512(string? value)
@@ -550,7 +550,7 @@ public unsafe struct String512 : IEquatable<String512>
 
     public void Set(string? s)
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             FixedString.Set(p, s, s_capacity);
         }
@@ -558,7 +558,7 @@ public unsafe struct String512 : IEquatable<String512>
 
     public override string ToString()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.ToString(p, s_capacity);
         }
@@ -582,7 +582,7 @@ public unsafe struct String512 : IEquatable<String512>
 
     public override int GetHashCode()
     {
-        fixed (byte* p = _value)
+        fixed (byte* p = &_value[0])
         {
             return FixedString.GetHashCode(p, s_capacity, stopAtZero: true);
         }

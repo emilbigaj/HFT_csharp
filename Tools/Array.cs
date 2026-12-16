@@ -111,6 +111,28 @@ public struct Array64<T> where T : struct
     private T _element0;
 }
 
+// The byte buffers of String128..String512, which serialise through their own converters, so these have none
+[InlineArray(128)]
+public struct Array128<T> where T : struct
+{
+    public const int Length = 128;
+    private T _element0;
+}
+
+[InlineArray(256)]
+public struct Array256<T> where T : struct
+{
+    public const int Length = 256;
+    private T _element0;
+}
+
+[InlineArray(512)]
+public struct Array512<T> where T : struct
+{
+    public const int Length = 512;
+    private T _element0;
+}
+
 // --- Factory ---
 
 public sealed class InlineArrayConverterFactory : JsonConverterFactory
