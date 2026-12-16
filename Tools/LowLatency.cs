@@ -15,7 +15,7 @@ public static class LowLatency
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentThread();
 
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern UIntPtr SetThreadAffinityMask(IntPtr hThread, UIntPtr mask);
 
     [DllImport("kernel32.dll", SetLastError = true)]

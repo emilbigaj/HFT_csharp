@@ -4,6 +4,25 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Json's resolver walks its contexts without a lock: the Logging hang (A30, C52)
+
+- Why: Logging hung once on the box after CmeServer's `.audit` connect request; Ctrl+C and SIGTERM ran the exit chain
+  and stopped in `Dispose LoggingServer`, waiting for ever on the Logger thread (ILink3's output). A lock-order deadlock:
+  the Logger thread held `Json`'s resolver lock while a generated context's `typeof` chain touched a Data type, so it
+  waited for Data's module initializer; the listen thread, first to touch Data, ran that initializer, whose
+  `Json.RegisterContext` waited for the resolver lock (see Spec.md "Json resolver").
+- `Json.MutableResolver`: the contexts are an append-only array swapped by `Register` under its own lock; `FindTypeInfo`
+  walks it with no lock and rereads it after its last element, so a context registered mid-walk is still visited.
+- `LowLatency`: Windows `SetThreadAffinityMask` declared with `SetLastError = true`, so a refused pin prints its real
+  error instead of 0 (found by the test below; Linux already did).
+- Tested (scratch): the race made certain deadlocks the old `Json.cs` 3/3 on Windows and 3/3 on Linux and passes 5/5
+  and 3/3 now; the real Logging took 100 racing `.server` + `.audit` rounds without a hang. Also run for the first time
+  today: MicroPrice gives 6000.125 on a book whose int products overflowed (-4737.29 before P88); the MarketByPrice
+  constructor builds a Delta and still refuses a Trade; `CopyToSnapshot` shortens a 1,064-byte buffer to its 64-byte
+  snapshot; `Sanitize` keeps `CME Production/1` as `CME_Production_1` and refuses `Café` with the documented message;
+  pins outside the process mask return false and an allowed one true; on Linux, SIGTERM and SIGHUP run the exit
+  actions and exit 143 and 129 (real `Application.cs`).
+
 ## 2026-12-16 — HFT_cpp's C# list from the audit triage (A20)
 
 - `Application`: the exit-action queue is private (`s_actions`); nothing outside used it.

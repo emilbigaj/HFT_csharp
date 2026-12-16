@@ -35,23 +35,20 @@ public sealed partial class SystemJsonContext : JsonSerializerContext
 
 public static class Json
 {
-    /// <summary>
-    /// A proxy resolver that holds a mutable list of contexts. 
-    /// This bypasses the JsonSerializerOptions read-only lock caused by lazy assembly loading.
-    /// </summary>
+    /// A proxy resolver over the contexts each assembly registers from its module initializer, so an assembly loaded after
+    /// the options went read-only still resolves. Cold path. A walk holds no lock: resolving a type can run another assembly's
+    /// initializer, which registers here, on this thread or on one that holds that assembly's init lock (see Spec.md "Json resolver").
     private sealed class MutableResolver : IJsonTypeInfoResolver
     {
-        private readonly List<IJsonTypeInfoResolver> _resolvers = new();
-        private readonly object _lock = new object();
+        private volatile IJsonTypeInfoResolver[] _resolvers = [];   // append-only, copy-on-write: Register swaps in a longer array; a walk reads it without a lock
+        private readonly object _registerLock = new object();   // serialises Register only; nothing is called while it is held
 
         public void Register(IJsonTypeInfoResolver resolver)
         {
-            lock (_lock)
+            lock (_registerLock)
             {
-                if (!_resolvers.Contains(resolver))
-                {
-                    _resolvers.Add(resolver);
-                }
+                if (Array.IndexOf(_resolvers, resolver) < 0)
+                    _resolvers = [.. _resolvers, resolver];
             }
         }
 
@@ -66,20 +63,19 @@ public static class Json
             return FindTypeInfo(type, options);
         }
 
+        /// The first registered context's type info for the type, or null when none has it.
         private JsonTypeInfo? FindTypeInfo(Type type, JsonSerializerOptions options)
         {
-            lock (_lock)
+            IJsonTypeInfoResolver[] resolvers = _resolvers;
+            for (int resolverIndex = 0; resolverIndex < resolvers.Length; resolverIndex++)
             {
-                // By index, not foreach: resolving a type can load its module, whose initializer registers a new context
-                // on this same thread mid-walk (the lock is re-entrant). An index walk survives that and visits the newcomer.
-                for (int i = 0; i < _resolvers.Count; i++)
-                {
-                    var info = _resolvers[i].GetTypeInfo(type, options);
-                    if (info != null)
-                    {
-                        return info;
-                    }
-                }
+                JsonTypeInfo? typeInfo = resolvers[resolverIndex].GetTypeInfo(type, options);
+                if (typeInfo != null)
+                    return typeInfo;
+
+                // Why: a context registered mid-walk is appended, so the prefix already walked is unchanged and the newcomer is visited next
+                if (resolverIndex == resolvers.Length - 1)
+                    resolvers = _resolvers;
             }
             return null;
         }

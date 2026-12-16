@@ -2793,6 +2793,10 @@ listed.
 - **C51. 2026-12-16, C# reserves instrument id 16383 as C++ does** (nothing to port: C# now matches C++). C#
   `OrderIdAllocator.NoInstrumentId = 16383` (CME iLink 3's mass-cancel `OrderRequestId` sentinel) and
   `MaxInstrumentId = NoInstrumentId - 1`, as C++ `BusinessLayer.hpp`. See Spec.md "Instrument id 16383 is reserved".
+- **C52. 2026-12-16, C# `Json`'s resolver walks its registered contexts with no lock** (nothing to port: C++ has no
+  runtime resolver; glaze is compile time). The walk held a lock while calling the contexts, and an assembly's module
+  initializer takes that lock to register its context, so a thread touching a new assembly and a thread serialising
+  deadlocked (C# Logging, open item A30). See Spec.md "Json resolver".
 
 ---
 

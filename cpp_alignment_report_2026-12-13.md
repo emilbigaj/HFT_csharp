@@ -31,6 +31,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P89 | A refused AllocateInstrument/AllocatePosition replies with InstrumentId -1 (the request otherwise as sent) and the client throws "refused by server"; the server's success reply is its last step | MUST PORT | none |
 | P90 | Sanitize refuses a non-ASCII name (C++ replaced per UTF-8 byte, C# per char: different regions); SIGTERM runs the exit chain (.NET 10 raises no ProcessExit on it) | MUST PORT | none |
 | P91 | PinCurrentThreadToCore(Range)/SetThreadPriorityCritical return false when the OS refuses the affinity or the priority (printed, never thrown); C# strategy loop on its own thread (.NET threads take the main thread's affinity) | MUST PORT | none |
+| C52 | C# `Json` resolver walks its contexts with no lock: the module-initializer lock inversion that hung Logging (A30) | NOTHING TO PORT (C# only) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

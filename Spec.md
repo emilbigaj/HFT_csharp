@@ -1737,6 +1737,37 @@ Verified in a scratch simulation with the server forced to throw: on the instrum
 `Client.GetInstrument: Future XCBT YM 2025-12 refused by server ...`; on the position, with `Client.GetPosition: ...`;
 unforced, the run allocates its five instruments and ends with exit 0.
 
+## Json resolver (2026-12-16)
+
+Every assembly registers its source-generated JSON context with `Json` from a `[ModuleInitializer]`
+(`Json.RegisterContext`), and `Json`'s proxy resolver walks the registered contexts to find a type's info. The walk used
+to hold the resolver's lock while it called each context. That deadlocked Logging once on the box (ILink3, 2026-12-16,
+open item A30). .NET runs an assembly's module initializer the first time any thread touches one of its types; a
+`typeof` comparison is enough (measured: `typeof(string) == typeof(Data.FileType)` registered `DataJsonContext`). Every
+generated context's `GetTypeInfo` is a chain of such comparisons. So:
+
+- the Logger thread, writing the `.server` connect's log entry, held the resolver's lock and touched a Data type, so it
+  waited for Data's initializer;
+- the listen thread, setting up the `.audit` tap, was first to touch Data (`FileType`), so it was running Data's
+  initializer under the runtime's init lock, and the initializer's `RegisterContext` waited for the resolver's lock.
+
+Neither could move. The listen thread never answered CmeServer, and `Logger.Dispose` waited for ever on the Logger
+thread, so Ctrl+C and SIGTERM ran the exit chain and then stopped in `Dispose LoggingServer`. It depends on which thread
+touches a new assembly first, so it is rare: 300 rounds of the real Logging racing a `.server` and `.audit` connect did
+not hit it.
+
+Now nothing is called while a lock is held. The registered contexts are an append-only array that `Register` replaces
+with a longer copy under its own lock; a walk reads the array once with no lock. A context registered mid-walk, by this
+thread or another, is appended, so the walk rereads the array after its last element and visits the newcomer, as the old
+index walk did. Concurrent walks may build the same type info twice; `JsonSerializerOptions` keeps one. Cold path:
+serialisation only; `Register` allocates one array per assembly at load.
+
+Verified by a scratch test that makes the race certain: a context's `GetTypeInfo` touches a class whose static
+constructor (standing in for a module initializer) calls `RegisterContext` while another thread runs that constructor.
+The old `Json.cs` deadlocks 3 runs in 3 on Windows and 3 in 3 on Linux (WSL); the new one finishes 5 in 5 and 3 in 3.
+The real Logging then took 100 racing rounds with no hang. C++ has no runtime resolver (glaze is compile time): nothing to
+port (C52).
+
 ## Spread names
 
 A spread's `Symbol` names its instrument's risk-limit, position and fill files, so it must differ between spreads. The
