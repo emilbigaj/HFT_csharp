@@ -168,7 +168,7 @@ public class InstrumentSimulator
         if (mbp.TickHeader.TickType == TickType.MarketByPriceSnapshot)
         {
             Span<byte> past = stackalloc byte[MarketByPrice.SizeOf(_marketByPrice64.BidsCount, _marketByPrice64.AsksCount)];
-            _marketByPrice64.CopyToSnapshot(InstrumentId, past);
+            _marketByPrice64.CopyToSnapshot(InstrumentId, ref past);
             ReadOnlySpan<byte> future = src;
             int maxBidChanges = mbp.BidsCount + _marketByPrice64.BidsCount;
             int maxAskChanges = mbp.AsksCount + _marketByPrice64.AsksCount;
@@ -196,8 +196,9 @@ public class InstrumentSimulator
 
             int size = MarketByPrice.SizeOf(_recordedMarketByPrice64.BidsCount, _recordedMarketByPrice64.AsksCount);
             byte[] rented = ExchangeSimulator.ByteArrayPool.Rent(size);
-            ref MarketByPrice snapshot = ref _recordedMarketByPrice64.CopyToSnapshot(InstrumentId, rented.AsSpan(0, size));
-            OnMarketByPrice(in snapshot, rented.AsSpan(0, size));
+            Span<byte> snapshotSpan = rented;
+            ref MarketByPrice snapshot = ref _recordedMarketByPrice64.CopyToSnapshot(InstrumentId, ref snapshotSpan);
+            OnMarketByPrice(in snapshot, snapshotSpan);
             ExchangeSimulator.ByteArrayPool.Return(rented);
         }
         else

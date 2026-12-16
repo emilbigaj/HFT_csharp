@@ -209,7 +209,7 @@ public sealed class InstrumentFeed
             Span<byte> pastSpan = stackalloc byte[MarketByPrice.SizeOf(64, 64)];
             Span<byte> updateSpan = stackalloc byte[MarketByPrice.SizeOf(128, 128)];
 
-            mbp64.CopyToSnapshot(instrumentId, pastSpan);
+            mbp64.CopyToSnapshot(instrumentId, ref pastSpan);
             ref MarketByPrice update = ref MarketByPrice.SnapshotAsUpdate(pastSpan, futureSpan, updateSpan);
             
             Span<byte> deltaSpan = updateSpan.Slice(0, update.SizeOf());

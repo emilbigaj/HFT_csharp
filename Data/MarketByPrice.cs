@@ -549,9 +549,9 @@ namespace Data
             }
         }
 
-        /// <summary>Returns a pooled snapshot buffer encoded as <see cref="MarketByPrice"/>.</summary>
+        /// Writes the book into dst as a MarketByPriceSnapshot and shortens dst to it; returns the snapshot.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ref MarketByPrice CopyToSnapshot(int instrumentId, Span<byte> dst)
+        public ref MarketByPrice CopyToSnapshot(int instrumentId, ref Span<byte> dst)
         {
             int bidsCount = BidsCount;
             int asksCount = AsksCount;

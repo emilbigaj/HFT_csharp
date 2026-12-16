@@ -1011,7 +1011,7 @@ public class Server : IDisposable
         if (marketByPrice.TickHeader.TickType == TickType.MarketByPriceSnapshot)
         {
             Span<byte> pastSpan = stackalloc byte[MarketByPrice.SizeOf(64, 64)];
-            mbp64.CopyToSnapshot(instrumentId, pastSpan);
+            mbp64.CopyToSnapshot(instrumentId, ref pastSpan);
 
             ref MarketByPrice update = ref MarketByPrice.SnapshotAsUpdate(pastSpan, src, updateBuffer);
             deltaSpan = updateBuffer.Slice(0, update.SizeOf());

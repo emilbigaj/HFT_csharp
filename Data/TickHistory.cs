@@ -314,9 +314,9 @@ public class TickHistoryWriter : IDisposable
         if (TickHistory.TickType == TickType.MarketByPrice)
         {
             byte[] bytes = _byteArrayPool.Rent(MarketByPrice.SizeOf(_mpb64.BidsCount, _mpb64.AsksCount));
-            ref MarketByPrice mbp = ref _mpb64.CopyToSnapshot(0, bytes);
+            Span<byte> src = bytes;
+            ref MarketByPrice mbp = ref _mpb64.CopyToSnapshot(0, ref src);
 
-            Span<byte> src = bytes.AsSpan(0, mbp.SizeOf());
             mbp.TickHeader.ExchangeTimestamp = timestamp;
             mbp.TickHeader.SendingTimestamp = timestamp;
             mbp.TickHeader.NicTimestamp = timestamp;

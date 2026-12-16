@@ -2450,6 +2450,21 @@ the `Statistic` record before them, are gone. Port this version only.
   C#: empty `TryRead` 0.37 ns (old queue 0.18 ns, same run), one write and read 13.7 ns, 0 B allocated.
 - **Not lockstep:** the memory is private to the server process, so nothing is shared with C#.
 
+
+
+### P88. MUST PORT: `Quote::MicroPrice` in 64-bit; a `MarketByPrice` constructor that accepts a Delta (C# `Data/Tick.cs`, `Data/MarketByPrice.cs`; 2026-12-16)
+
+- **`Quote::MicroPrice`:** C# now computes `((long)Bid.Ticks * Ask.Quantity + (long)Ask.Ticks * Bid.Quantity) * TickSize /
+  ((long)Bid.Quantity + Ask.Quantity)`. The int32 products overflowed (24,000 ticks x 100,000 contracts; UB in C++). Do
+  the same in int64.
+- **`MarketByPrice` constructor:** C# accepted Snapshot, Update and PartialUpdate (PartialUpdate tested twice) and refused
+  Delta; it now accepts Delta. C++ has no such constructor (audit DB-7): add `MarketByPrice(TickType, instrumentId,
+  exchangeTimestamp, sendingTimestamp, nicTimestamp, bidsCount, asksCount)` throwing `"Invalid mbpType: <name>"` for any
+  other type, and use it where C# does (OnTrade).
+- **Aligned, nothing to port:** C# `MarketByPrice64.CopyToSnapshot` now takes `ref Span<byte> dst` and shortens it to the
+  snapshot, as C++ `span&` already did (HFT_cpp batch 4, item 1).
+- **Not lockstep.**
+
 ---
 
 ## 8. Do not port (C#-only)

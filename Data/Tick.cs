@@ -146,7 +146,7 @@ public struct Quote
         Ask = ask;
         TickSize = tickSize;
     }
-    public double MicroPrice => (Bid.Ticks * Ask.Quantity + Ask.Ticks * Bid.Quantity) * TickSize / (Bid.Quantity + Ask.Quantity) ;
+    public double MicroPrice => ((long)Bid.Ticks * Ask.Quantity + (long)Ask.Ticks * Bid.Quantity) * TickSize / ((long)Bid.Quantity + Ask.Quantity);   // Why long: ticks x quantity passes int's 2.1 billion on a deep book
     public double MidPrice => (Bid.Ticks + Ask.Ticks) * 0.5 * TickSize;
 
     public double ClampedMicroPrice
@@ -347,7 +347,7 @@ public struct MarketByPrice
     public int AsksCount;
     public MarketByPrice(TickType mbpType, int instrumentId, Timestamp exchangeTimestamp, Timestamp sendingTimestamp, Timestamp nicTimestamp, int bidsCount, int asksCount)
     {
-        if (!(mbpType == TickType.MarketByPriceSnapshot || mbpType == TickType.MarketByPriceUpdate || mbpType == TickType.MarketByPricePartialUpdate || mbpType == TickType.MarketByPricePartialUpdate))
+        if (!(mbpType == TickType.MarketByPriceSnapshot || mbpType == TickType.MarketByPriceUpdate || mbpType == TickType.MarketByPricePartialUpdate || mbpType == TickType.MarketByPriceDelta))
             throw new ArgumentException($"Invalid mbpType: {mbpType}");
         TickHeader = new TickHeader(mbpType, instrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp);
         BidsCount = bidsCount;

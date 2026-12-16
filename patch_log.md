@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Three Data fixes from the C++ reconciliation
+
+- `MarketByPrice64.CopyToSnapshot` takes `ref Span<byte> dst`, so shortening it to the snapshot reaches the caller (the
+  line was dead, its comment false); C++ already did this and CME relies on it. Callers: Server, InstrumentFeed,
+  ServerSimulator (twice), TickHistory, MarketByPrice64Test; TickHistory and the simulator now use the shortened span
+  instead of re-slicing. Hot path (Server, InstrumentFeed): one more `ref`, no allocation, no measurable change expected;
+  not benchmarked.
+- `MarketByPrice` constructor: it tested `MarketByPricePartialUpdate` twice and refused `MarketByPriceDelta`.
+- `Quote.MicroPrice` multiplies in 64-bit: 24,000 ticks x 100,000 contracts overflowed int and gave a negative price.
+- Scratch check (`datafix`): MicroPrice 5999.875 on that book; a Delta builds; an empty book's snapshot shortens the
+  buffer from 1,064 to 40 bytes. Every project builds. Found by HFT_cpp's audit (batch 4, items 1-3); handoff P88.
+
 ## 2026-12-16 — InProcessSocket: a full ring makes the writer wait
 
 - Why: the user chose waiting over overwriting the oldest unread cancel, so no cancel depends on the close-out's retry.

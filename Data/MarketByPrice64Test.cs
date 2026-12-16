@@ -42,7 +42,7 @@ namespace Data
                         asksCount++;
                 }
 
-                _marketByPrice64.CopyToSnapshot(0, past);
+                _marketByPrice64.CopyToSnapshot(0, ref past);
                 ref MarketByPrice past_ = ref MemoryMarshal.AsRef<MarketByPrice>(past);
 
 
