@@ -707,6 +707,11 @@ public abstract class Context
         return ref _instrumentHeaderIdByInstrumentId.GetEntry(instrumentId);
     }
 
+    /// The header row of this instrument, through its slot in InstrumentHeaderIdByInstrumentId; throws if the id is out of range.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ref SharedArrayEntry<InstrumentHeader> GetInstrumentHeaderByInstrumentId(int instrumentId) =>
+        ref GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef());
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<Bitset64> GetInstrumentIdsByClientId(int clientId)
     {
@@ -1402,7 +1407,7 @@ public sealed class ServerContext : Context
         if (PositionIds[instrumentId])
             return;
 
-        Symbology symbology = GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef()).GetReadonlyRef().Symbology;
+        Symbology symbology = GetInstrumentHeaderByInstrumentId(instrumentId).GetReadonlyRef().Symbology;
         _serverRiskLimits.GetEntry(instrumentId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(DirectoryPath, symbology.Symbol).ToString(), instrumentId));
 
         string positionPath = GetPositionFilePath(DirectoryPath, symbology.Symbol).ToString();

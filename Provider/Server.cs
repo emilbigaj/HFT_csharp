@@ -768,8 +768,7 @@ public class Server : IDisposable
     {
         int instrumentId = allocatePosition.InstrumentId;
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
-        int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeaderByInstrumentId(instrumentId).GetRef();
         if (instrumentHeader.Definition.InstrumentType == InstrumentType.Spread)
         {
             foreach (ref readonly LegHeader legHeader in instrumentHeader.AsLegged().Legs)
@@ -952,8 +951,7 @@ public class Server : IDisposable
     public void OnGenericTick(in Tick tick)
     {
         // Step 1: the instrument's header
-        int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tick.TickHeader.InstrumentId).GetReadonlyRef();
-        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeaderByInstrumentId(tick.TickHeader.InstrumentId).GetRef();
 
         // Step 2: what the tick changes in it
         switch (tick.TickHeader.GenericTickType)
