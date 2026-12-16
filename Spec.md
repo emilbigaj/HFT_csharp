@@ -4736,6 +4736,23 @@ copy of its own fields.
   folders (Forex Factory scrape, Databento sessions).
   A source can move that line back (`CalendarDownload.ObservedStart`, default: no move): weather does, by a day, because a
   run's landing is only seen after it happens.
+- **Sessions file their whole week (the user, 2026-12-16).** A CME file lists its week whole, so a session download moves the
+  line back to the start of the file's own week (`TradingSessionList.NewWeekStart`): 00:00 UTC on the Sunday before the first
+  Monday trade date on or after the earliest trade date the file lists. Every listed group and segment event from then on is
+  filed although it has happened; an event before it never is. Why: a downloader started mid-week, or a new environment's
+  folder (the box's own Z, filled first on Wednesday 2026-12-16), otherwise had no Monday or Tuesday.
+  - Why the Sunday and not the Monday trade date's first session: some groups open Monday's trade date on Friday or Saturday
+    (segment 68 has a Saturday 11:00–23:00 session of trade date 12-14), while last week's groups, which the new file does
+    not list, still trade. A segment's state derived there is partial, the 11-29 problem above; filing from Monday's first
+    session filed 114 such Friday and Saturday files in the first test. From the Sunday on, every real session belongs to a
+    trade date the file lists: the only events of a Sunday trade date in the history (29 on 12-13) are CME test groups
+    (`#I` TEST FXS+, `$M` TEST EQFC, `$TNDF` and others), filed before the test filter, which is also where segment 68's
+    Sunday "Open 16:00, Closed 21:00" in that history came from.
+  - Example: the 2026-12-13 file's earliest trade date is Monday 12-14 (1,228 real groups; 62 start on Tuesday and one, on
+    segment 68, on Wednesday), so its week starts on Sunday 12-13 00:00, and a downloader started on Wednesday files Sunday
+    evening's opens and Monday's and Tuesday's sessions too.
+  - An event already filed with the same bytes writes nothing, so a history filed live keeps its versions; a past event
+    filed late carries the `NicTimestamp` of the pass that filed it, so a backtest sees when it was learnt.
 - **No repeats.** A source keeps the latest filed version of each event from the earliest span start on, read from the files
   at its first download. An event listed again with the same bytes (ignoring `NicTimestamp`) writes nothing, so the same
   download an hour later, or after a restart, appends nothing (verified on three CME weeks, below).
@@ -4947,8 +4964,16 @@ without it. Two processes:
   downloader refuses to start while the first is alive: on the same machine, while its process is alive; on another
   machine, while its heartbeat is less than 2 hours old (an hour between heartbeats, and a pass's downloads can hold the
   next back). A heartbeat that cannot be written (S: away) alerts once per streak and the downloads go on. Residual: two
-  started on different machines within the same minute both run, and a downloader stopped without exiting cleanly blocks
-  one on another machine for up to 2 hours.
+  started on different machines within the same minute both run, and a stopped downloader's heartbeat, which stays,
+  blocks one on another machine sharing its S: for up to 2 hours.
+- **Stop** (the user, 2026-12-16): Ctrl+C or SIGTERM runs the `Application` exit chain, whose "Stop CalendarDownloader"
+  action asks the loop to stop and waits until it has. The loop finishes the source it is downloading and filing, starts
+  no other, and wakes from its hourly wait at once; Telegram sends what it holds (its `Dispose` waits up to 10 s); then the
+  exit action returns and the process ends (exit code 143 on SIGTERM, 130 on Ctrl+C). Why wait in the exit action: the
+  signal ends the process as soon as the exit actions return, which before cut the process wherever it was, an append to
+  a day file included. Verified in WSL with Z: and S: on private tmpfs: SIGTERM 3 s into the first pass let the
+  Production sessions finish filing and stopped before New Release and weather (4 s); SIGTERM and Ctrl+C in the hourly
+  wait stopped within 15 ms; Ctrl+C mid-pass stopped after the source in hand (20 s, a whole week of Production sessions).
 - **Verified 2026-12-16** in a scratch harness compiling the real `Program.cs` with Z: and S: pointed at a copy (the real
   economic history, empty report and session folders):
   - First pass: 6 economic versions, 14,918 session versions, NASS failed (a passing DNS failure, alerted, retried).
@@ -5026,8 +5051,10 @@ without it. Two processes:
     files) were copied into `...\CME\Production` (backup `Z:\SessionEvent\CME.backup-2026-12-16`) and removed once the CME
     server's reader took `<root>/CME/<Production|NewRelease>` by default (ILink3, CME 68ade25; Cert reads NewRelease's;
     `CmeServer.json SessionEventDirectoryPath` still overrides it). `...\CME\NewRelease` starts with the week of 2026-12-13.
-  - **Open (2026-12-16):** the box's `/mnt/Z` is an empty local folder (a bind of `/home/bigaj/Z`), not this share, so no
-    calendar file reaches the CME servers yet; how Z: gets to the box is the user's.
+  - **Each box has its own Z (the user, 2026-12-16).** Every machine running the library mounts its own S and Z; the CME
+    box's `/mnt/Z` is its own drive (a bind of `/home/bigaj/Z`), not this share, and nothing syncs them. Its calendar files
+    come from a CalendarDownloader running on the box, started there on 2026-12-16; it filed both environments' sessions
+    and the other types from that day on, and since the whole-week change it files each file's week from its Sunday.
   - **Verified 2026-12-15** on the weekly files of 11-22, 11-29 and 12-13, in a scratch harness:
     - ES in the 11-29 week gives the 15 changes of the recorded Databento status checked earlier (PreOpen Sunday 22:00 and
       weekdays 22:45, Open 23:00, Closed 22:00), each with its trade date and segment 64.

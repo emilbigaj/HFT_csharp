@@ -3,7 +3,7 @@
   "ServerName": "CME_NewRelease",
   "ListenPort": 0,
   "IPWhitelist": [],
-  "ConnectAddresses": ["10.172.13.228:47793"],
+  "ConnectAddresses": ["100.119.146.54:47793"], // TNS "10.172.13.228:47793"
   "DirectoriesRoot": "Data",
   "IsConsoleVisible": true,
   "IsFolderSyncOn": true

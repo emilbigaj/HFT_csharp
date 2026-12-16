@@ -92,8 +92,8 @@ public static class TradingSessionList
     // FUTURES" on 64), open through maintenance; counting them would open a segment then (ILink3's rule, see Spec.md "Sessions")
     private static readonly Regex s_testProductComplexRegex = new(@"\bTEST\b|AUTOCERT", RegexOptions.IgnoreCase);
 
-    /// The environment's session events, downloaded now. Throws when its file cannot be downloaded or read, or when its last change
-    /// is more than 3 days before now: CME has not published the week's file.
+    /// The environment's session events, downloaded now, its own week filed although it has happened. Throws when its file cannot be
+    /// downloaded or read, or when its last change is more than 3 days before now: CME has not published the week's file.
     public static CalendarDownload<SessionEvent> Download(CmeEnvironment cmeEnvironment, Timestamp now)
     {
         string url = GetUrl(cmeEnvironment);
@@ -101,7 +101,26 @@ public static class TradingSessionList
         Timestamp lastTimestamp = calendarDownload.SpansBySubdirectory.Count == 0 ? Timestamp.MinValue : calendarDownload.SpansBySubdirectory.Values.Max(calendarSpan => calendarSpan.End);
         if (lastTimestamp < now - s_staleAfter)
             throw new InvalidDataException($"TradingSessionList.Download: {url}'s last session change is at {lastTimestamp}, more than 3 days before {now}; CME has not published this week's file, check its FTP site");
-        return calendarDownload;
+        return calendarDownload with { ObservedStart = NewWeekStart(calendarDownload.CalendarEvents) };
+    }
+
+    // When the file's own week starts: 00:00 UTC on the Sunday before its first Monday trade date on or after the earliest it lists;
+    // MaxValue with none. Why the Sunday: before it last week's groups, which this file does not list, still trade, so a segment's
+    // state there is wrong; from it every real session is of a trade date this file lists (see Spec.md "Versions")
+    private static Timestamp NewWeekStart(List<SessionEvent> sessionEvents)
+    {
+        // Step 1: the earliest group trade date. Why groups only: a segment's events carry no trade date
+        Timestamp _earliestTradeDate = Timestamp.MaxValue;
+        foreach (SessionEvent sessionEvent in sessionEvents)
+        {
+            if (sessionEvent.TradeDate != default && sessionEvent.TradeDate < _earliestTradeDate)
+                _earliestTradeDate = sessionEvent.TradeDate;
+        }
+        if (_earliestTradeDate == Timestamp.MaxValue)
+            return Timestamp.MaxValue;
+
+        // Step 2: the Sunday before the first Monday on or after it
+        return _earliestTradeDate.AddDays(((int)DayOfWeek.Monday - (int)_earliestTradeDate.DayOfWeek + 7) % 7 - 1);
     }
 
     /// Each group's changes and each segment's opens and closes, with each folder's span: a group's first change to its last, a

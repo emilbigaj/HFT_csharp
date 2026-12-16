@@ -4,6 +4,31 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — Sessions file their whole week; CalendarDownloader stops cleanly on Ctrl+C or SIGTERM
+
+- Why (sessions): the user, "make the session download save the whole week not just what's in the future". The box's own
+  Z, filled first on Wednesday, had no Monday or Tuesday, because a download never filed an event that had happened.
+- `Calendar/Session.cs`: `TradingSessionList.Download` sets `ObservedStart` to `NewWeekStart`, 00:00 UTC on the Sunday
+  before the file's first Monday trade date, so every listed group and segment event from then on is filed although it has
+  happened. Not from Monday's first session: some groups open Monday's trade date on Friday or Saturday while last week's
+  groups, which the file does not list, still trade, so a segment's state there is partial (the 11-29 problem); the first
+  try filed 114 such Friday and Saturday files. `Calendar/CalendarSource.cs`: the `ObservedStart` comment names sessions.
+- Verified (scratch harness, the real sources): an empty folder now gets 20,861 Production and 21,926 New Release versions
+  (10,410 and 10,796 before), from Sunday 12-13 17:00, none on Friday or Saturday; a restart files 0. On a copy of the
+  Threadripper's Z: it adds 62 Production versions, all segment events of 12-13 to 12-16 the history lacks, and 11,130
+  New Release (its folder only had this morning's future events); every group event already matched.
+- Found, not changed: the Threadripper's segment history for this week (published 12-13 09:30) was built before the test
+  group filter, so it carries test groups' blips (segment 44's daily Closed 22:00 / Open 22:01 from `$EUBD INTERNAL TEST
+  EUROPEAN CASH BOND`, 36's Sunday 13:00 open). Past events are never cancelled, so these stay beside the real ones added.
+- Why (stop): the user, "On Ctrl-C or SIGTERM, it should finish or stop whatever it's doing cleanly, and then exit". The
+  process never touched `Application`, so a signal killed it outright, an append included.
+- `CalendarDownloader/Program.cs`: an exit action "Stop CalendarDownloader" sets a stop event and waits for the loop; the
+  loop starts no source once it is set (`DownloadChangeCount`), waits on it instead of sleeping an hour, then disposes
+  Telegram and lets the exit action return. Telegram is disposed there, no longer by `using`.
+- Verified in WSL on private tmpfs (Spec.md "CalendarDownloader", Stop). Spec.md "Versions" and "CalendarDownloader" updated.
+- `Publish/RiskDesk/Templates/NewRelease/MirrorConfig.json`: dials the box's Tailscale address 100.119.146.54:47793 (was
+  the TNS 10.172.13.228, which the Threadripper cannot reach), as the THREADRIPPER template does; packages rebuilt.
+
 ## 2026-12-16 — CalendarDownloader passes once an hour
 
 - Why: the user, "once a minute is excessive". Every source, failure retries included, now waits for the next hourly

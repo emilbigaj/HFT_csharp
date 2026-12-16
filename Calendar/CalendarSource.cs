@@ -23,8 +23,9 @@ public readonly record struct CalendarDownload<TEvent>(List<TEvent> CalendarEven
     /// The earliest any span starts: nothing filed before it is read or kept, since no later download changes it; MinValue with no span.
     public Timestamp SpanStart => SpansBySubdirectory.Count == 0 ? Timestamp.MinValue : SpansBySubdirectory.Values.Min(calendarSpan => calendarSpan.Start);
 
-    /// From this time on the download reports what the source saw happen (a weather run's data landing), so such an event is filed
-    /// although it has happened; MaxValue, the default: the download only announces, and what has happened is never filed.
+    /// From this time on the download reports what the source saw happen (a weather run's data landing) or lists it whole (a CME
+    /// week's sessions), so such an event is filed although it has happened; MaxValue, the default: the download only announces, and
+    /// what has happened is never filed.
     public Timestamp ObservedStart { get; init; } = Timestamp.MaxValue;
 
     /// Widens the folder's span to hold timestamp.
