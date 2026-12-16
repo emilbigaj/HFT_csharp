@@ -4741,11 +4741,11 @@ copy of its own fields.
   download an hour later, or after a restart, appends nothing (verified on three CME weeks, below).
 
 **Files.** `<type folder>/<GetSubdirectory()>/<yyyy-MM-dd>.<type>event` (`CalendarEventFiles`), e.g.
-`Z:\EconomicEvent\2026-12-15.economicevent` or `Z:\SessionEvent\CME\ProductGroup\ES\2026-12-15.sessionevent`.
+`Z:\EconomicEvent\2026-12-15.economicevent` or `Z:\SessionEvent\CME\Production\ProductGroup\ES\2026-12-15.sessionevent`.
 The extension was `.calendarevent` until 2026-12-15; no such files existed.
 - **Live and backtests read the same files (2026-12-16, the user's rule).** Each type has one folder,
   `CalendarEventFiles.GetDirectoryPath(type)` = `CalendarEventFiles.DirectoryPath` (default `Z:\`) / `<type>Event`:
-  `Z:\EconomicEvent`, `Z:\ReportEvent`, `Z:\WeatherEvent`, and `Z:\SessionEvent\CME`. CalendarDownloader appends there, and every server, live or backtest, reads
+  `Z:\EconomicEvent`, `Z:\ReportEvent`, `Z:\WeatherEvent`, and one per CME environment, `Z:\SessionEvent\CME\<environment>`. CalendarDownloader appends there, and every server, live or backtest, reads
   there, in the one format, so what live downloads is backtest history as soon as it is filed. Until 2026-12-16 live filed
   under `<server>/CalendarEvents/<type>`, and the economic history was a different format (a whole-file JSON array per
   day, read by its own `ReadJsonDayFiles`, now deleted), which nothing could append to.
@@ -4883,8 +4883,8 @@ NASS's own calendars (`Z:\ReportEvent\Source`: the builder, the calendars, the c
 (`Calendar <ServerName>`, P85) had to start before the server, and `ServerContext.Connect` refused a realtime server
 without it. Two processes:
 1. **CalendarDownloader** (below): one, running 24/7, downloading every source to files.
-2. **CalendarPublisher** (`CalendarPublisher <ServerName>`, the `Calendar` project's program, renamed from Calendar.exe):
-   one per server that wants a calendar. It publishes the files into that server's rings on a realtime clock, alerts as
+2. **CalendarPublisher** (`CalendarPublisher Production|NewRelease`, the `Calendar` project's program, renamed from Calendar.exe):
+   one per CME environment, for its server `CME_<environment>` (until 2026-12-16 evening it took the server's name). It publishes the files into that server's rings on a realtime clock, alerts as
    `<server>/Calendar.alert`, and downloads nothing.
 - **The publisher.**
   - At start it posts its process id in the letterbox `<server>/CalendarHeader` (`CalendarHeader`, `Provider/Allocate.cs`:
@@ -4898,7 +4898,7 @@ without it. Two processes:
     publisher.
 - **The server decides, outside the context.** `ServerContext.Connect` no longer checks anything about the calendar.
   - A server that wants a calendar checks before posting its header. If `<server>/CalendarHeader` does not name a live
-    process, it throws: start `CalendarPublisher <ServerName>` first. It opens the box, peeks (empty reads 0),
+    process, it throws: start its environment's `CalendarPublisher` first. It opens the box, peeks (empty reads 0),
     closes it at once and tests the process. The check stays one library helper, `ServerContext.ThrowIfCalendarNotRunning`,
     public: `Connect` does not call it, the server does (C++ the same, P86; ILink3's request).
   - A server that does not want one skips the check, and a publisher started later still attaches to its live header.
@@ -4922,11 +4922,14 @@ without it. Two processes:
 
 **CalendarDownloader** (`CalendarDownloader.exe`, no arguments; 2026-12-16, the user's design) downloads every source
 24/7 and files what changed on Z:. It knows no server: every server, live and backtest, reads the files.
-- **Every minute** it calls each source's `CalendarSource.DownloadChanges`, which downloads when due (Forex Factory every
-  hour, NASS every day, CME's TradingSessionList.dat every hour, the weather buckets every 5 minutes; due once the
-  interval has passed since the last try, and at every pass while it is failing) and appends the new, amended and
-  cancelled versions, stamped with the time it saw them. It prints a line when it filed anything. Until 2026-12-16
-  (evening) it passed each whole hour, which could not poll weather landings.
+- **Every hour** (the user, 2026-12-16 evening: a pass a minute was excessive) it calls each source's
+  `CalendarSource.DownloadChanges`, which downloads when due (Forex Factory, each CME environment's TradingSessionList.dat
+  and the weather buckets every hour, NASS every day; due once the interval has passed since the last try, and at every
+  pass while it is failing) and appends the new, amended and cancelled versions, stamped with the time it saw them. It
+  prints a line when it filed anything. Accepted cost: a weather run's landing is filed up to an hour after it lands, so a
+  strategy hears of it that late, live and in a backtest alike (the landing time itself is the bucket's, exact; a landing
+  is looked for for `WeatherRuns.LandingWindow`, a day). Earlier the same day it passed every minute and polled weather
+  every 5 minutes.
 - **No repeats across restarts:** a source compares each download with the latest filed versions, read from the files at
   its first download, so a restart files nothing that is already there.
 - **Failures:** a failed download, or a failed write to Z:, alerts once per streak and is tried again at every pass until
@@ -4939,11 +4942,13 @@ without it. Two processes:
   publishing alerts.
 - **Alerts** go to the console and to its own Telegram, `<DirectoriesRoot>/CalendarDownloader/Telegram/Alert.telegramconfig`
   (S:\CalendarDownloader\Telegram\Alert.telegramconfig). The file must exist: the downloader does not start without it.
-- **One at a time.** Every minute it rewrites `<DirectoriesRoot>/CalendarDownloader/CalendarDownloader.heartbeat`
+- **One at a time.** Every hour it rewrites `<DirectoriesRoot>/CalendarDownloader/CalendarDownloader.heartbeat`
   (`CalendarDownloaderHeartbeat`: machine, process id, time; whole-file JSON written through a temporary file). A second
   downloader refuses to start while the first is alive: on the same machine, while its process is alive; on another
-  machine, while its heartbeat is less than 10 minutes old. A heartbeat that cannot be written (S: away) alerts once per
-  streak and the downloads go on. Residual: two started on different machines within the same minute both run.
+  machine, while its heartbeat is less than 2 hours old (an hour between heartbeats, and a pass's downloads can hold the
+  next back). A heartbeat that cannot be written (S: away) alerts once per streak and the downloads go on. Residual: two
+  started on different machines within the same minute both run, and a downloader stopped without exiting cleanly blocks
+  one on another machine for up to 2 hours.
 - **Verified 2026-12-16** in a scratch harness compiling the real `Program.cs` with Z: and S: pointed at a copy (the real
   economic history, empty report and session folders):
   - First pass: 6 economic versions, 14,918 session versions, NASS failed (a passing DNS failure, alerted, retried).
@@ -4983,17 +4988,23 @@ without it. Two processes:
 - **Session events (2026-12-15)** (`Session.cs`: `SessionEvent`, `TradingSessionList`). The user's decision: one source,
   CME's TradingSessionList.dat, for both kinds; the Reference Data API is not used (`CmeTradingSchedules`, its downloader,
   was deleted, and with it the holiday rule that read breaks from it).
-  - **The file:** `TradingSessionList.Url`, `ftp://ftp.cmegroup.com/SBEFix/Production/TradingSessionList.dat`, anonymous FTP
+  - **The file:** one per environment, `TradingSessionList.GetUrl(CmeEnvironment)`:
+    `ftp://ftp.cmegroup.com/SBEFix/Production/TradingSessionList.dat` and New Release's `.../SBEFix/NRCert/...`, anonymous FTP
     (it does not answer over HTTPS), read with `FtpWebRequest`, which is obsolete but .NET's only FTP client. CME publishes
     it weekly (the copy of 2026-12-15 was last modified Sunday 2026-12-13 09:31 UTC): one FIX 35=BJ line per product group,
     SOH-separated. Tags: 1300 segment, 1151 group, 75 trade date, then 336 state and 341 its start (UTC,
     yyyyMMddHHmmss plus 6 fraction digits); 625=30 (no-cancel) is dropped.
-  - **One folder for every CME environment** (the user, 2026-12-16): only Production's file is downloaded, into
-    `Z:\SessionEvent\CME`, which backtests and every live server read, CME_Production and CME_NewRelease alike. NewRelease
-    therefore gates its gateway logons on Production's hours; its own file (`SBEFix/NRCert/`) is not downloaded.
-    Per-environment folders were declined to keep it simple. Checked by ILink3 on NRCert's file of the week of 2026-11-08:
-    the same 28 segments, and NewRelease's six served segments (64, 68, 70, 71, 78, 88) have the same live spans as
-    Production's. NewRelease's own maintenance windows (Wednesday 05:00-12:00 CT, daily 16:15-17:00 CT) are in neither file.
+  - **One folder per CME environment** (the user, 2026-12-16, evening; reverses the one-folder decision of that morning):
+    `CmeEnvironment` (`Production` 0, `NewRelease` 1) names each. CalendarDownloader files each environment's own file into
+    `Z:\SessionEvent\CME\<environment>`; `CalendarPublisher <environment>` publishes that folder to `CME_<environment>`; a
+    backtest reads Production's. Why: the files differ. This week's two (downloaded 2026-12-16), compared on the segment
+    events this code derives: Production 276, New Release 262, differing on segments 42, 44, 46 and 74 only. Segment 46
+    is open 06:45-17:15 UTC weekdays on Production but 00:00-22:30 on New Release, 44 has no segment events on New Release, 42
+    opens at 12:00 on Production but 00:00 on New Release, and 74's weekend close differs. New Release's six served segments
+    (64, 68, 70, 71, 78, 88) are the same this week, as ILink3 found on the week of 2026-11-08. New Release's own
+    maintenance windows (Wednesday 05:00-12:00 CT, daily 16:15-17:00 CT) are in neither file.
+  - **No New Release history:** CME's FTP site keeps only the current week's file (`SBEFix/NRCert/Archive` holds none), so
+    `Z:\SessionEvent\CME\NewRelease` starts with the week of 2026-12-13.
   - **States:** 21 PreOpen, 17 Open, 2 Halted, 26 PostClose, 4 Closed, 18 NotAvailableForTrading. Any other throws, so a new
     state is mapped rather than misread. These six were all the file held on 2026-12-13.
   - **A group's events:** each change, sorted by time (a line lists trade dates, and a day's states, out of time order); at
@@ -5006,10 +5017,17 @@ without it. Two processes:
     rule agreed with the CME server's session), decided once per instant so groups swapping at one time do not blink it.
     `Name` is "Segment 64 Open", `TradeDate` 0. Folder `MarketSegment/<id>`.
   - **Spans:** a group's runs from its first listed change to its last; a segment's over all its groups' changes.
-  - **Folder:** `TradingSessionList.DirectoryPath`, default `Z:\SessionEvent\CME` (CME = Production): sessions are data,
-    not a server's state. CalendarDownloader files them hourly; the publisher puts the allocated groups' and their
-    segments' into `<server>/SessionEvents` (2026-12-16). The CME server reads its served segments' folders itself, at start
-    and hourly, and refuses to start when one is missing or empty (ILink3, CME 75a8699).
+  - **Folder:** `TradingSessionList.GetDirectoryPath(CmeEnvironment)`, `Z:\SessionEvent\CME\Production` and
+    `Z:\SessionEvent\CME\NewRelease`: sessions are data, not a server's state. CalendarDownloader files them hourly; the
+    publisher puts the allocated groups' and their segments' into `<server>/SessionEvents` (2026-12-16). The CME server reads
+    its served segments' folders itself, at start and hourly, and refuses to start when one is missing or empty (ILink3, CME
+    75a8699).
+  - **Moving to the environment folders (2026-12-16):** the old `Z:\SessionEvent\CME\{MarketSegment,ProductGroup}` (65,200
+    files) were copied into `...\CME\Production` (backup `Z:\SessionEvent\CME.backup-2026-12-16`) and removed once the CME
+    server's reader took `<root>/CME/<Production|NewRelease>` by default (ILink3, CME 68ade25; Cert reads NewRelease's;
+    `CmeServer.json SessionEventDirectoryPath` still overrides it). `...\CME\NewRelease` starts with the week of 2026-12-13.
+  - **Open (2026-12-16):** the box's `/mnt/Z` is an empty local folder (a bind of `/home/bigaj/Z`), not this share, so no
+    calendar file reaches the CME servers yet; how Z: gets to the box is the user's.
   - **Verified 2026-12-15** on the weekly files of 11-22, 11-29 and 12-13, in a scratch harness:
     - ES in the 11-29 week gives the 15 changes of the recorded Databento status checked earlier (PreOpen Sunday 22:00 and
       weekdays 22:45, Open 23:00, Closed 22:00), each with its trade date and segment 64.
@@ -5024,7 +5042,7 @@ without it. Two processes:
       files were written seconds before (measured twice in one process: 33 s, then 3.5 s for the same read).
   - **Residual:** a segment event at the trailing edge of a file can be wrong until the next weekly file cancels it. That is
     safe only while CME publishes on Sunday; an alert for a file older than 7 days by Monday is proposed, not built.
-  - **History (2026-12-16)** in `Z:\SessionEvent\CME`, built from the recorded Databento status (`Z:\TickHistory\Databento`,
+  - **History (2026-12-16)** in `Z:\SessionEvent\CME` (now `...\CME\Production`), built from the recorded Databento status (`Z:\TickHistory\Databento`,
     the outright futures' `TradingStatus` tick files; builder, log and diffs in `Z:\SessionEvent\Source`):
     - A group's change is a (time, state) pair that at least half of the day's busiest count of its contracts carry, on a
       whole second (CME's schedule is whole seconds; a velocity-logic pause, e.g. ES Mon 07:55:48.084545 CT, is market data

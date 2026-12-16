@@ -5,18 +5,20 @@ using Provider;
 using Socket;
 using Tools;
 
-// CalendarPublisher <ServerName>: publishes the calendar CalendarDownloader files on Z: into the server's rings, and what it files
-// since. It may start before or after the server, and exits with the server it attached to; a server that requires a calendar
-// refuses to start without one (see Spec.md "Production calendar processes"). A backtest needs none: its ServerSimulator publishes.
+// CalendarPublisher Production|NewRelease: publishes the calendar CalendarDownloader files on Z: into the rings of that CME
+// environment's server, CME_<environment>, its sessions from the environment's own folder, and what it files since. It may start
+// before or after the server, and exits with the server it attached to; a server that requires a calendar refuses to start without
+// one (see Spec.md "Production calendar processes"). A backtest needs none: its ServerSimulator publishes.
 Clock.Mode = ClockMode.Realtime;
-if (args.Length != 1)
+if (args.Length != 1 || Array.IndexOf(Enum.GetNames<CmeEnvironment>(), args[0]) < 0)
 {
-    Console.Error.WriteLine("CalendarPublisher.Main: usage: CalendarPublisher <ServerName>");
+    Console.Error.WriteLine($"CalendarPublisher.Main: usage: CalendarPublisher {string.Join('|', Enum.GetNames<CmeEnvironment>())}");
     return;
 }
+CmeEnvironment cmeEnvironment = Enum.Parse<CmeEnvironment>(args[0]);
 
-// Step 1: post this process as the server's calendar; a second publisher for the same server is refused
-FileSystemPath serverName = ServerContext.GetDirectoryPath(args[0]);
+// Step 1: post this process as the environment's server's calendar; a second publisher for the same server is refused
+FileSystemPath serverName = ServerContext.GetDirectoryPath($"CME_{cmeEnvironment}");
 using LetterBox<CalendarHeader> calendarHeaderBox = new LetterBox<CalendarHeader>(serverName / "CalendarHeader", Access.Write);
 if (!calendarHeaderBox.TryStore(new CalendarHeader() { CalendarProcessId = Environment.ProcessId }))
 {
@@ -43,7 +45,7 @@ if (!ProcessId.IsAlive(serverProcessId))
 // Step 3: alerts under its own name, the publisher on the clock thread. Why its own name: the server already connects to Logging as "<server>.alert"
 AlertManager alertManager = new(serverContext, serverContext.DirectoryPath / "Calendar");
 Clock.Exception += alertManager.OnException;
-CalendarPublisher calendarPublisher = new(serverContext, new CalendarRings(serverContext, Access.Write));
+CalendarPublisher calendarPublisher = new(serverContext, new CalendarRings(serverContext, Access.Write), cmeEnvironment);
 LowLatency.StartBackgroundThread("Clock", Clock.Start);
 Console.WriteLine($"CalendarPublisher.Main: publishing to server process {serverProcessId}");
 

@@ -93,7 +93,7 @@ public sealed class CalendarSource<TEvent> where TEvent : unmanaged, ICalendarEv
         catch (Exception exception)
         {
             if (!_isFailing)
-                Clock.OnException(new InvalidOperationException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: the download failed, tried again at each pass until it works: {exception.Message}", exception));
+                Clock.OnException(new InvalidOperationException($"CalendarSource<{typeof(TEvent).Name}>.DownloadChanges: the download for {_directoryPath} failed, tried again at each pass until it works: {exception.Message}", exception));
             _isFailing = true;
             return new List<TEvent>();
         }

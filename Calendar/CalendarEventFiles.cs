@@ -10,8 +10,8 @@ namespace Calendar;
 
 /// The calendar's files: under a type's folder, each event's GetSubdirectory(), then <yyyy-MM-dd>.<type>event, one per UTC day of the
 /// event, a JSON line per version, only ever appended, so a backtest replays each version when live first saw it (see Spec.md
-/// "Calendar"). Each type has one folder that live appends to and backtests read, Z:\EconomicEvent, Z:\ReportEvent; sessions under
-/// TradingSessionList.DirectoryPath. Contract and weather events are derived, never filed. Cold path: CalendarPublisher live, the
+/// "Calendar"). Each type has one folder that live appends to and backtests read, Z:\EconomicEvent, Z:\ReportEvent; sessions one per
+/// CME environment, under TradingSessionList.GetDirectoryPath. Contract and weather events are derived, never filed. Cold path: CalendarPublisher live, the
 /// publisher's start in a backtest; allocates freely.
 public static class CalendarEventFiles
 {

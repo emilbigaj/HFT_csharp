@@ -137,12 +137,15 @@ public sealed class CalendarPublisher
     private readonly List<byte> _marketSegmentIds = new();                     // the segments their sessions name, in the order first seen
     private readonly List<SessionEvent> _sessionEvents = new();                // one pass's session versions; reused
     private readonly ContractEventSource _contractEventSource;
-    private readonly Action<Timestamp> _onHour;                                // OnHour, made once so each hour's reminder allocates no delegate
+    private readonly FileSystemPath _sessionDirectoryPath;                     // the environment's session folder, Z:\SessionEvent\CME\<environment>
+    private readonly Action<Timestamp> _onHour;                               // OnHour, made once so each hour's reminder allocates no delegate
     private Timestamp _endDay = Timestamp.MaxValue;                            // the day files are read up to, not including: live none, in a backtest the day after its end and the lead
 
-    public CalendarPublisher(ServerContext serverContext, CalendarRings calendarRings)
+    /// Publishes into calendarRings, the sessions from cmeEnvironment's folder: a backtest's are Production's.
+    public CalendarPublisher(ServerContext serverContext, CalendarRings calendarRings, CmeEnvironment cmeEnvironment = CmeEnvironment.Production)
     {
         _serverContext = serverContext;
+        _sessionDirectoryPath = TradingSessionList.GetDirectoryPath(cmeEnvironment);
         _economicEventWriter = new(calendarRings.EconomicEvents);
         _reportEventWriter = new(calendarRings.ReportEvents);
         _contractEventWriter = new(calendarRings.ContractEvents);
@@ -230,5 +233,5 @@ public sealed class CalendarPublisher
 
     // One group's or segment's session versions filed from the start of today that no earlier read took
     private List<SessionEvent> ReadSessionVersions(string subdirectory, Timestamp now) =>
-        CalendarEventFiles.ReadVersions<SessionEvent>(TradingSessionList.DirectoryPath / subdirectory, now.Date, _endDay, _lineCountsByFilePath);
+        CalendarEventFiles.ReadVersions<SessionEvent>(_sessionDirectoryPath / subdirectory, now.Date, _endDay, _lineCountsByFilePath);
 }

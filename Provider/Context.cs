@@ -1178,7 +1178,7 @@ public sealed class ServerContext : Context
         using LetterBox<CalendarHeader> calendarHeaderBox = new LetterBox<CalendarHeader>(serverName / "CalendarHeader", Access.Read);
         int calendarProcessId = calendarHeaderBox.TryPeek(out CalendarHeader calendarHeader) ? calendarHeader.CalendarProcessId : 0;
         if (!ProcessId.IsAlive(calendarProcessId))
-            throw new InvalidOperationException($"ServerContext.ThrowIfCalendarNotRunning: {serverName} has no running CalendarPublisher (posted process {calendarProcessId}), must have one; start CalendarPublisher {Path.GetFileName(serverName.ToString())} first, then the server.");
+            throw new InvalidOperationException($"ServerContext.ThrowIfCalendarNotRunning: {serverName} has no running CalendarPublisher (posted process {calendarProcessId}), must have one; start its environment's CalendarPublisher first (CalendarPublisher Production for CME_Production, NewRelease for CME_NewRelease), then the server.");
     }
 
     // --- Global Implementations ---

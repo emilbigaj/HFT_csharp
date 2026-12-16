@@ -2,7 +2,7 @@ using Tools;
 
 namespace Calendar;
 
-/// Who runs the one CalendarDownloader, rewritten every minute in <DirectoriesRoot>/CalendarDownloader/CalendarDownloader.heartbeat
+/// Who runs the one CalendarDownloader, rewritten every hour in <DirectoriesRoot>/CalendarDownloader/CalendarDownloader.heartbeat
 /// (whole-file JSON): a second downloader refuses to start while the first is alive (see Spec.md "Calendar downloader"). Cold path.
 [RegisterJson]
 public struct CalendarDownloaderHeartbeat

@@ -60,14 +60,28 @@ public struct SessionEventFilter() : ICalendarEventFilter<SessionEvent>
         && (MarketSegmentId == 0 || MarketSegmentId == sessionEvent.MarketSegmentId);
 }
 
+/// A CME environment: its own session file and folder, and its server, CME_<environment>. A backtest reads Production's.
+public enum CmeEnvironment : byte
+{
+    Production = 0,
+    NewRelease = 1,
+}
+
 /// CME's trading sessions: TradingSessionList.dat, one FIX 35=BJ line per product group listing each trade date's state changes,
-/// published each Sunday by anonymous FTP, and the session events it gives. Cold path: the calendar's clock thread; allocates freely.
+/// published each Sunday by anonymous FTP for each environment, and the session events it gives. Cold path: the calendar's clock
+/// thread; allocates freely.
 public static class TradingSessionList
 {
-    /// Where session events are filed: under the calendar's root beside the other types, Z:\SessionEvent\CME.
-    public static FileSystemPath DirectoryPath => CalendarEventFiles.GetDirectoryPath(CalendarEventType.Session) / "CME";
+    /// Where an environment's session events are filed, under the calendar's root beside the other types: Z:\SessionEvent\CME\Production.
+    public static FileSystemPath GetDirectoryPath(CmeEnvironment cmeEnvironment) => CalendarEventFiles.GetDirectoryPath(CalendarEventType.Session) / "CME" / cmeEnvironment.ToString();
 
-    public static string Url { get; set; } = "ftp://ftp.cmegroup.com/SBEFix/Production/TradingSessionList.dat";
+    /// An environment's file on CME's FTP site: New Release's is in NRCert.
+    public static string GetUrl(CmeEnvironment cmeEnvironment) => cmeEnvironment switch
+    {
+        CmeEnvironment.Production => "ftp://ftp.cmegroup.com/SBEFix/Production/TradingSessionList.dat",
+        CmeEnvironment.NewRelease => "ftp://ftp.cmegroup.com/SBEFix/NRCert/TradingSessionList.dat",
+        _ => throw new ArgumentOutOfRangeException(nameof(cmeEnvironment), cmeEnvironment, "TradingSessionList.GetUrl: must be Production or NewRelease; add the new environment's file"),
+    };
 
     private const char s_fieldSeparator = '\u0001';
 
@@ -78,14 +92,15 @@ public static class TradingSessionList
     // FUTURES" on 64), open through maintenance; counting them would open a segment then (ILink3's rule, see Spec.md "Sessions")
     private static readonly Regex s_testProductComplexRegex = new(@"\bTEST\b|AUTOCERT", RegexOptions.IgnoreCase);
 
-    /// The file's session events, downloaded now. Throws when it cannot be downloaded or read, or when its last change is more than
-    /// 3 days before now: CME has not published the week's file.
-    public static CalendarDownload<SessionEvent> Download(Timestamp now)
+    /// The environment's session events, downloaded now. Throws when its file cannot be downloaded or read, or when its last change
+    /// is more than 3 days before now: CME has not published the week's file.
+    public static CalendarDownload<SessionEvent> Download(CmeEnvironment cmeEnvironment, Timestamp now)
     {
-        CalendarDownload<SessionEvent> calendarDownload = FromText(DownloadText(Url));
+        string url = GetUrl(cmeEnvironment);
+        CalendarDownload<SessionEvent> calendarDownload = FromText(DownloadText(url));
         Timestamp lastTimestamp = calendarDownload.SpansBySubdirectory.Count == 0 ? Timestamp.MinValue : calendarDownload.SpansBySubdirectory.Values.Max(calendarSpan => calendarSpan.End);
         if (lastTimestamp < now - s_staleAfter)
-            throw new InvalidDataException($"TradingSessionList.Download: {Url}'s last session change is at {lastTimestamp}, more than 3 days before {now}; CME has not published this week's file, check its FTP site");
+            throw new InvalidDataException($"TradingSessionList.Download: {url}'s last session change is at {lastTimestamp}, more than 3 days before {now}; CME has not published this week's file, check its FTP site");
         return calendarDownload;
     }
 

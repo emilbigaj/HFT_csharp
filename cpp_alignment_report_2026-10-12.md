@@ -2507,6 +2507,18 @@ the `Statistic` record before them, are gone. Port this version only.
 
 ---
 
+### P92. MUST PORT: `ThrowIfCalendarNotRunning` tells the operator to start the environment's publisher (C# `Provider/Context.cs`, `Calendar/Program.cs`; Spec.md "Production calendar processes", "Session events"; 2026-12-16)
+
+- **The message** (P86's check, text only): `"ServerContext.ThrowIfCalendarNotRunning: <server> has no running
+  CalendarPublisher (posted process <id>), must have one; start its environment's CalendarPublisher first
+  (CalendarPublisher Production for CME_Production, NewRelease for CME_NewRelease), then the server."`
+- **Why:** the publisher now takes the CME environment, not the server's name: `CalendarPublisher Production|NewRelease`
+  attaches to `CME_<environment>` and publishes that environment's sessions (C53). The old text told the operator to pass
+  the server's name, which it now refuses.
+- **Not lockstep:** text only; deploy with C53's C# publisher.
+
+---
+
 ## 8. Do not port (C#-only)
 
 Nothing below needs C++ code. Where a C#-only feature put a value on a shared wire or into shared memory, the value is
@@ -2797,6 +2809,13 @@ listed.
   runtime resolver; glaze is compile time). The walk held a lock while calling the contexts, and an assembly's module
   initializer takes that lock to register its context, so a thread touching a new assembly and a thread serialising
   deadlocked (C# Logging, open item A30). See Spec.md "Json resolver".
+- **C53. 2026-12-16, session events one folder per CME environment; `CalendarPublisher Production|NewRelease`** (C# only,
+  nothing to port to HFT C++; P92 is its message text). `Z:\SessionEvent\CME\Production` and `...\CME\NewRelease`, each
+  from its own TradingSessionList.dat (`SBEFix/Production`, `SBEFix/NRCert`), same layout under each
+  (`MarketSegment/<id>`, `ProductGroup/<root>`). CalendarDownloader files both; the publisher takes the environment and
+  attaches to `CME_<environment>`; backtests read Production. The CME server's reader is CME's (ILink3, CME 68ade25:
+  default `/mnt/Z/SessionEvent/CME/<Production|NewRelease>`). The old `Z:\SessionEvent\CME\{MarketSegment,ProductGroup}`
+  are retired. See Spec.md "Session events".
 
 ---
 

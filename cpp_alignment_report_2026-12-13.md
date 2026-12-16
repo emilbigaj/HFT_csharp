@@ -32,6 +32,8 @@ where the two reports differ, the 2026-10-12 item wins.
 | P90 | Sanitize refuses a non-ASCII name (C++ replaced per UTF-8 byte, C# per char: different regions); SIGTERM runs the exit chain (.NET 10 raises no ProcessExit on it) | MUST PORT | none |
 | P91 | PinCurrentThreadToCore(Range)/SetThreadPriorityCritical return false when the OS refuses the affinity or the priority (printed, never thrown); C# strategy loop on its own thread (.NET threads take the main thread's affinity) | MUST PORT | none |
 | C52 | C# `Json` resolver walks its contexts with no lock: the module-initializer lock inversion that hung Logging (A30) | NOTHING TO PORT (C# only) | none |
+| P92 | `ThrowIfCalendarNotRunning`'s message tells the operator to start the environment's publisher (`CalendarPublisher Production\|NewRelease`) | MUST PORT (text) | none |
+| C53 | Session events one folder per CME environment (`Z:\SessionEvent\CME\<environment>`, each from its own TradingSessionList.dat); `CalendarPublisher` takes the environment | NOTHING TO PORT (C#; CME reader done in CME 68ade25) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

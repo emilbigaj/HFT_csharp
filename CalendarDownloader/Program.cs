@@ -1,17 +1,19 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using Calendar;
 using Provider;
 using Tools;
 
-// CalendarDownloader: runs 24/7, one at a time; each minute downloads every due source (Forex Factory hourly, NASS daily, CME's
-// TradingSessionList.dat hourly, the weather buckets every 5 minutes) and appends what changed to Z:, which every server reads, live
-// and in a backtest; alerts on its own Telegram (see Spec.md "Calendar downloader"). Cold path: the process has no hot path, so it allocates freely.
+// CalendarDownloader: runs 24/7, one at a time; each hour downloads every due source (Forex Factory, each CME environment's
+// TradingSessionList.dat and the weather buckets hourly, NASS daily) and appends what changed to Z:, which every server
+// reads, live and in a backtest; alerts on its own Telegram (see Spec.md "Calendar downloader"). Cold path: the process has no hot
+// path, so it allocates freely.
 Clock.Mode = ClockMode.Realtime;
 FileSystemPath directoryPath = Context.DirectoriesRoot / "CalendarDownloader";
 FileSystemPath heartbeatFilePath = directoryPath / "CalendarDownloader.heartbeat";
-Duration heartbeatTimeout = Duration.FromMinutes(10);   // Why 10 minutes: a pass's downloads can hold back a few minutes' heartbeats
+Duration heartbeatTimeout = Duration.FromHours(2);   // Why 2 hours: the heartbeat is hourly, and a pass's downloads can hold the next one back
 
 // Step 1: refuse while another downloader is alive: on this machine its process, on another its heartbeat
 if (File.Exists(heartbeatFilePath))
@@ -38,10 +40,11 @@ Clock.Exception += exception =>
 // Step 3: the sources, each due on its own interval
 CalendarSource<EconomicEvent> economicEventSource = new(CalendarEventFiles.GetDirectoryPath(CalendarEventType.Economic), Duration.FromHours(1), ForexFactory.Download);
 CalendarSource<ReportEvent> reportEventSource = new(CalendarEventFiles.GetDirectoryPath(CalendarEventType.Report), Duration.FromDays(1), Nass.Download);
-CalendarSource<SessionEvent> sessionEventSource = new(TradingSessionList.DirectoryPath, Duration.FromHours(1), TradingSessionList.Download);
-CalendarSource<WeatherEvent> weatherEventSource = new(CalendarEventFiles.GetDirectoryPath(CalendarEventType.Weather), Duration.FromMinutes(5), WeatherRuns.Download);
+CalendarSource<SessionEvent>[] sessionEventSources = Array.ConvertAll(Enum.GetValues<CmeEnvironment>(), cmeEnvironment =>
+    new CalendarSource<SessionEvent>(TradingSessionList.GetDirectoryPath(cmeEnvironment), Duration.FromHours(1), downloadTimestamp => TradingSessionList.Download(cmeEnvironment, downloadTimestamp)));
+CalendarSource<WeatherEvent> weatherEventSource = new(CalendarEventFiles.GetDirectoryPath(CalendarEventType.Weather), Duration.FromHours(1), WeatherRuns.Download);
 
-// Step 4: each minute the heartbeat and the due downloads
+// Step 4: each hour the heartbeat and the due downloads (the user's choice: a failure is retried, and a weather landing seen, at the next pass)
 bool _isHeartbeatFailing = false;   // the last heartbeat could not be written, so the next failure is not raised again
 while (true)
 {
@@ -60,11 +63,11 @@ while (true)
     }
     int economicChangeCount = economicEventSource.DownloadChanges(now).Count;
     int reportChangeCount = reportEventSource.DownloadChanges(now).Count;
-    int sessionChangeCount = sessionEventSource.DownloadChanges(now).Count;
+    int sessionChangeCount = sessionEventSources.Sum(sessionEventSource => sessionEventSource.DownloadChanges(now).Count);
     int weatherChangeCount = weatherEventSource.DownloadChanges(now).Count;
     if (economicChangeCount + reportChangeCount + sessionChangeCount + weatherChangeCount > 0)
         Console.WriteLine($"{now}: filed {economicChangeCount} economic, {reportChangeCount} report, {sessionChangeCount} session and {weatherChangeCount} weather versions");
-    Thread.Sleep(TimeSpan.FromMinutes(1));
+    Thread.Sleep(TimeSpan.FromHours(1));
 }
 
 // Writes this process's heartbeat whole, through a temporary file, so a reader never sees half of one

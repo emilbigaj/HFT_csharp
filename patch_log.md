@@ -4,6 +4,38 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-16 — CalendarDownloader passes once an hour
+
+- Why: the user, "once a minute is excessive". Every source, failure retries included, now waits for the next hourly
+  pass; the weather buckets went from every 5 minutes to hourly.
+- Cost, accepted by the user when asked: a weather run's landing is filed up to an hour after it lands, so strategies hear
+  of it that late, live and in backtests alike (the landing time itself is the bucket's, exact; looked for for a day).
+- `CalendarDownloader/Program.cs`: `Thread.Sleep` an hour; weather interval 1 hour; another machine's heartbeat counts as
+  alive for 2 hours (was 10 minutes), since it is now written hourly. `CalendarDownloaderHeartbeat` comment.
+- Spec.md "CalendarDownloader" updated. Built; not run (the pass is the same code, only its period changed).
+
+## 2026-12-16 — Session events one folder per CME environment; `CalendarPublisher Production|NewRelease` (C53, P92)
+
+- Why: the user, reversing the one-folder decision of the morning. New Release's TradingSessionList.dat (`SBEFix/NRCert`)
+  differs from Production's: this week's two give 276 and 262 segment events, differing on segments 42, 44, 46 and 74
+  (46: Production 06:45-17:15 UTC, New Release 00:00-22:30). A New Release server reading Production's hours would take
+  segment 46's gateway down at 17:15 while New Release trades on.
+- `Calendar/Session.cs`: `CmeEnvironment` (`Production` 0, `NewRelease` 1); `TradingSessionList.GetDirectoryPath(env)`
+  = `Z:\SessionEvent\CME\<env>`, `GetUrl(env)`, `Download(env, now)` (replace `DirectoryPath`, `Url`, `Download(now)`).
+- `CalendarDownloader/Program.cs`: one session source per environment, both hourly.
+- `Calendar/CalendarPublisher.cs`, `Calendar/Program.cs`: the publisher takes the environment (`CalendarPublisher
+  Production|NewRelease`), attaches to `CME_<env>` and reads its folder; a backtest's (ServerSimulator) reads Production's.
+- `Calendar/CalendarSource.cs`: a failed download's alert names the folder, so the two session sources are told apart.
+- `Provider/Context.cs`: `ThrowIfCalendarNotRunning` names the environment's publisher (P92).
+- Z: `Z:\SessionEvent\CME` backed up to `Z:\SessionEvent\CME.backup-2026-12-16`; its MarketSegment and ProductGroup
+  copied into `...\CME\Production`, then removed once ILink3 confirmed the CME reader (CME 68ade25) reads
+  `<root>/CME/<Production|NewRelease>`; `...\CME\NewRelease` filed from this week's NRCert file (no older one exists).
+- Verified in a scratch harness running the real `CalendarSource` and `TradingSessionList` against a scratch root: both
+  environments filed (Production 10,410 versions, New Release 10,796), a restart filed 0, segment 46 closes 17:15 in one
+  and 22:30 in the other; `CalendarPublisher` with a wrong argument (`Bogus`, `1`, none) prints the usage. Not run: a
+  live publisher attached to a NewRelease server.
+- Open: the box's `/mnt/Z` is an empty local folder, not this share, so no calendar file reaches the CME servers yet.
+
 ## 2026-12-16 — Json's resolver walks its contexts without a lock: the Logging hang (A30, C52)
 
 - Why: Logging hung once on the box after CmeServer's `.audit` connect request; Ctrl+C and SIGTERM ran the exit chain
