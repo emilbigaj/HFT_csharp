@@ -157,16 +157,17 @@ public static class LowLatency
         }
     }
 
-    /// Pins the calling thread to one core, blocks the interrupt signals on it and raises it to real-time priority. Throws if the
-    /// affinity is refused; returns false if only the priority was (see SetThreadPriorityCritical). Startup.
+    /// Pins the calling thread to one core, blocks the interrupt signals on it and raises it to real-time priority. Returns false,
+    /// after printing why, if the OS refused the affinity or the priority; the thread runs on either way. Startup.
     public static bool PinCurrentThreadToCore(int core)
     {
         if (core < 0 || core >= CoreCount)
             throw new ArgumentOutOfRangeException(nameof(core));
 
-        ApplyAffinityMask(1UL << core);
+        bool isPinned = ApplyAffinityMask(1UL << core);
         BlockInterruptSignalsCurrentThread();
-        return SetThreadPriorityCritical();
+        bool isCritical = SetThreadPriorityCritical();
+        return isPinned && isCritical;
     }
 
     /// The cores that share a last-level cache with this one: on an AMD part its four-core complex, on an Intel part its socket.
@@ -204,7 +205,8 @@ public static class LowLatency
         return cores;
     }
 
-    public static void PinCurrentThreadToCoreRange(int[] cores)
+    /// Pins the calling thread to the given cores. Returns false, after printing why, if the OS refused. Startup.
+    public static bool PinCurrentThreadToCoreRange(int[] cores)
     {
         if (cores == null || cores.Length == 0)
             throw new ArgumentException("Cores array cannot be null or empty.", nameof(cores));
@@ -221,7 +223,7 @@ public static class LowLatency
             mask |= (1UL << core);
         }
 
-        ApplyAffinityMask(mask);
+        return ApplyAffinityMask(mask);
     }
 
     private static int GetCoreCount()
@@ -245,34 +247,23 @@ public static class LowLatency
         return Environment.ProcessorCount;
     }
 
-    private static void ApplyAffinityMask(ulong mask)
+    /// Sets the calling thread's affinity to the cores in mask. Returns false, and prints why, when the OS refuses. Startup.
+    private static bool ApplyAffinityMask(ulong mask)
     {
-        try
+        // Step 1: ask the OS
+        bool isSet = true;
+        lock (s_lock)
         {
-            lock (s_lock)
-            {
-                if (OperatingSystem.IsWindows())
-                {
-                    IntPtr hThread = GetCurrentThread();
-                    UIntPtr windowsMask = (UIntPtr)mask;
-
-                    if (SetThreadAffinityMask(hThread, windowsMask) == UIntPtr.Zero)
-                        throw new InvalidOperationException("Failed to set affinity on Windows.");
-                }
-                else if (OperatingSystem.IsLinux())
-                {
-                    IntPtr size = (IntPtr)8;
-
-                    if (sched_setaffinity(0, size, ref mask) != 0)
-                        throw new InvalidOperationException($"Failed to set affinity on Linux. Error: {Marshal.GetLastPInvokeError()}");
-                }
-            }
-        }
-        catch(Exception ex)
-        {
-            Console.WriteLine($"LowLatency::ApplyAffinityMask({mask}) Failed to set thread affinity{Environment.NewLine}{ex.Message}");
+            if (OperatingSystem.IsWindows())
+                isSet = SetThreadAffinityMask(GetCurrentThread(), (UIntPtr)mask) != UIntPtr.Zero;
+            else if (OperatingSystem.IsLinux())
+                isSet = sched_setaffinity(0, (IntPtr)8, ref mask) == 0;
         }
 
+        // Step 2: a refusal is printed for the operator; the caller decides whether to alert
+        if (!isSet)
+            Console.WriteLine($"LowLatency.ApplyAffinityMask: the OS refused affinity mask {mask}, error {Marshal.GetLastPInvokeError()}");
+        return isSet;
     }
 
     private static int[] DecodeMask(ulong mask)

@@ -2492,9 +2492,11 @@ the `Statistic` record before them, are gone. Port this version only.
 
 ### P91. MUST PORT: `PinCurrentThreadToCore` and `SetThreadPriorityCritical` return bool (C# `Tools/LowLatency.cs`, `Strategy/Scenario.cs`; Spec.md "The strategy loop's thread"; 2026-12-16)
 
-- **LowLatency:** both return false when the OS refused real-time priority, after printing
-  `"LowLatency.SetThreadPriorityCritical: the OS refused real-time priority, error <errno>; on Linux run as root or with
-  CAP_SYS_NICE"`. An affinity failure still throws. `PinCurrentThreadToCoreRange` stays void (it sets no priority).
+- **LowLatency:** `ApplyAffinityMask`, `SetThreadPriorityCritical`, `PinCurrentThreadToCore` and
+  `PinCurrentThreadToCoreRange` return false when the OS refused, after printing `"LowLatency.ApplyAffinityMask: the OS
+  refused affinity mask <mask>, error <errno>"` or `"LowLatency.SetThreadPriorityCritical: the OS refused real-time
+  priority, error <errno>; on Linux run as root or with CAP_SYS_NICE"`. Nothing throws on a refusal (C# never did: it
+  printed and ran on, audit LL-1); the thread runs on either way. `PinCurrentThreadToCore` returns affinity AND priority.
   CME alerts on false.
 - **C#-only, recorded for CME:** the C# strategy's socket loop now runs on its own thread pinned to the strategy core,
   and the main thread pins to the housekeeping cores, because .NET gives each new thread the MAIN thread's affinity.

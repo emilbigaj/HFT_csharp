@@ -1701,7 +1701,7 @@ every timer stopped: no server-alive poll, so the strategy outlived its server, 
 Now the main thread pins itself to the housekeeping cores before building anything (as the Mirror does), so every thread
 the runtime makes lands there, and the loop runs on a thread of its own (`Scenario.RunLoop`, named after the first
 client) that pins itself to the strategy core. Main joins it, then runs the exit as before. `PinCurrentThreadToCore`
-returns false when the OS refused the priority (it prints why); the loop then alerts once and runs anyway. Hot path
+returns false when the OS refused the affinity or the priority (it prints which); the loop then alerts once and runs anyway. Hot path
 unchanged: the same loop body on a different thread.
 
 ## Names are ASCII (2026-12-16)

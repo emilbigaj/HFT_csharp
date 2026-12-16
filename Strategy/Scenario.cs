@@ -130,11 +130,11 @@ public class Scenario
     }
 
     /// The realtime loop, on a thread of its own pinned to the strategy core at real-time priority: reads the sockets until the
-    /// process exits or the server goes. A failed priority alerts once and the loop runs anyway. Hot path.
+    /// process exits or the server goes. A refused pin alerts once and the loop runs anyway. Hot path.
     private void RunLoop()
     {
         if (!LowLatency.PinCurrentThreadToCore(_strategyCoreId))
-            AlertManager.OnException(new InvalidOperationException($"Scenario.RunLoop: core {_strategyCoreId} pinned but not at real-time priority; run the strategy with CAP_SYS_NICE (see its console)"));
+            AlertManager.OnException(new InvalidOperationException($"Scenario.RunLoop: strategy core {_strategyCoreId} refused (affinity or real-time priority; its console says which); run the strategy with CAP_SYS_NICE"));
 
         while (!Application.IsExiting && _isServerAlive)
         {

@@ -12,8 +12,8 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
   every timer stopped.
 - `Scenario.Start` pins main to `HouseKeepingCores` first; `RunLoop` runs the socket loop on its own thread pinned to
   the strategy core; main joins it, then disposes the AlertManager and runs the exit chain as before.
-- `LowLatency.PinCurrentThreadToCore` and `SetThreadPriorityCritical` return false when the OS refuses real-time
-  priority (no more exception caught and printed); `RunLoop` alerts once on false.
+- `LowLatency`: the pins, `ApplyAffinityMask` and `SetThreadPriorityCritical` return false when the OS refuses (printed as
+  before, no exception thrown and caught); `RunLoop` alerts once on false. Agreed with HFT_cpp (A2).
 - Not yet run live: ILink3 reruns NewReleaseCheck on the box. Spec.md "The strategy loop's thread"; handoff P91.
 
 ## 2026-12-16 — Names are ASCII; SIGTERM runs the exit chain (P90)
