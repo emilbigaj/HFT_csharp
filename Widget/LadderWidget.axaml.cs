@@ -23,11 +23,11 @@ public record struct OrderQuantity(ulong OrderId, int Quantity, int Ahead)
     /// The working quantity as the ladder shows it, unsigned; empty for no order.
     public readonly string QuantityText => OrderId == 0 ? "" : Math.Abs(Quantity).ToString();
 
-    /// The quantity ahead as the ladder shows it; empty for no order.
-    public readonly string AheadText => OrderId == 0 ? "" : Ahead.ToString();
+    /// The quantity ahead as the ladder shows it; empty for no order, "?" when the exchange does not know it (-1).
+    public readonly string AheadText => OrderId == 0 ? "" : Ahead < 0 ? "?" : Ahead.ToString();
 
-    /// The ladder's order within a price and side: fewest ahead first.
-    public static int CompareByAhead(OrderQuantity leftOrderQuantity, OrderQuantity rightOrderQuantity) => leftOrderQuantity.Ahead.CompareTo(rightOrderQuantity.Ahead);
+    /// The ladder's order within a price and side: fewest ahead first, unknown (-1) last as the algo sorts it.
+    public static int CompareByAhead(OrderQuantity leftOrderQuantity, OrderQuantity rightOrderQuantity) => ((uint)leftOrderQuantity.Ahead).CompareTo((uint)rightOrderQuantity.Ahead);
 }
 
 /// A ladder's saved state. Files saved with the former Symbol key still load: unknown keys are ignored.
@@ -224,7 +224,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
                 continue;
             if (!_myOrderQuantitiesByTicks.TryGetValue(orderState.OrderProfile.Ticks, out List<OrderQuantity>? myOrderQuantities))
                 _myOrderQuantitiesByTicks[orderState.OrderProfile.Ticks] = myOrderQuantities = new List<OrderQuantity>();
-            myOrderQuantities.Add(new OrderQuantity(orderState.OrderHeader.OrderId, orderState.WorkingQuantity, Math.Abs(orderState.QuantityAhead)));
+            myOrderQuantities.Add(new OrderQuantity(orderState.OrderHeader.OrderId, orderState.WorkingQuantity, orderState.QuantityAhead));
         }
 
         // Step 3: each price's rows, top to bottom

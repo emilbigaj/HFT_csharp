@@ -1072,6 +1072,10 @@ Where the label matters:
   `Server.OnQuantityAhead` writes them with one 64-bit store and no lock, and
   `Position.ActiveTargetsEnumerator` reads them with one 64-bit load, so a reader never pairs a new
   ahead with an old behind. They must stay adjacent and 8-aligned at `OrderState` @56/@60.
+  `QuantityAhead = -1` means the exchange does not know the position: the CME server sends it below
+  the 10th level of a book CME publishes 10 levels deep (`Mdp3::QueueTracker::UnknownQuantityAhead`).
+  The algo sorts it to the back of the queue (`Algo.GetPackedActiveKey` masks it to `0x7FFFFFFF`);
+  the ladder shows "?" and sorts it last the same way (until 2026-12-17 it showed `Math.Abs`, "1").
 - **Validation:** every check that applied to Amend applies to Replace and Reduce alike (header,
   `TargetIsActive`, `SideNotValid`).
 

@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-17 — Ladder: an unknown queue position (-1) shows "?" and sorts last, not "1"
+
+- Why: the user saw queue position "equal the display quantity" below CME's 10th level. ILink3 traced it: the CME server
+  sends `QuantityAhead = -1` (unknown) there, and the ladder took `Math.Abs`, so a 1-lot order showed "1 ahead". The C++ side
+  fixed the order-built channels locally (full depth from the orders); -1 stays the honest answer on 340/342/360 and before an
+  order-built book switches on.
+- `Widget/LadderWidget.axaml.cs` — `OrderQuantity.AheadText` shows "?" for a negative `Ahead`; `CompareByAhead` compares as
+  `uint`, so -1 sorts last as `Algo.GetPackedActiveKey` does; the `Math.Abs` (initial commit, no reason) is gone.
+- Orders widget unchanged: its StateQuantityAhead column shows the raw -1, which is accurate and sorts numerically.
+- `Spec.md` — the queue-position bullet documents `QuantityAhead = -1`.
+- C++: nothing to port (display only, no wire or layout change).
+
 ## 2026-12-17 — Send Order: a ladder click sets Ticks From; the reference and the algo's order prices are marked; centre lock removed
 
 - Why: the user: "when the user clicks on a price it sets Ticks From equal to the price - reference … I want the reference
