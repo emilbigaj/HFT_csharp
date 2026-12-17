@@ -2527,6 +2527,10 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Why:** the C# Send Order widget marks the reference and the ladder's order prices on its ladder from the same two
   methods the algo calls, so the marks cannot drift from what the algo does.
 - **Measured (C#):** no change: Best 42.14 -> 41.78 ns, Mid 52.16 -> 52.95 ns, 0 B, within run-to-run noise.
+- **Same commit (4d6733a), also a shared struct:** `ControlRiskLimit.FromRiskLimit(in RiskLimit)` (C# `Provider/Allocate.cs`),
+  the control that sets a position's limits to a `RiskLimit`'s: `InstrumentId`, `MaxOrderQuantity`, `MaxPositionQuantity`,
+  `MaxFillsPerSession`. The Risk Limits widget's edit and Import Requests build their controls with it. Missed in the first
+  message; HFT_cpp ported it with P93 (ec514d7).
 - **Not lockstep:** nothing on a wire or in shared memory.
 
 ---
