@@ -51,6 +51,12 @@ public static class Palette
     public static readonly IBrush PriceTextBlack = new ImmutableSolidColorBrush(Colors.Black);
 
     public static readonly IPen GridLineGrayPen = new ImmutablePen(0xFFBEBEBE, 1.0);
+    // A position target on the Send Order ladder: its reference (a border, or a line between two prices) in its side's colour,
+    // and the bid or ask cells where it would put orders in a lighter shade of it.
+    public static readonly IPen LadderBidReferencePen = new ImmutablePen(SolBlue.ToUInt32(), 3.0);
+    public static readonly IPen LadderAskReferencePen = new ImmutablePen(CustomAskActive.ToUInt32(), 3.0);
+    public static readonly IBrush LadderBidOrderLightBlue = new ImmutableSolidColorBrush(Lighten(SolBlue, 0.4));
+    public static readonly IBrush LadderAskOrderLightPurple = new ImmutableSolidColorBrush(Lighten(CustomAskActive, 0.4));
 
     public static readonly IBrush ProfitGreen = new ImmutableSolidColorBrush(CustomBrightGreen);
     public static readonly IBrush LossRed = new ImmutableSolidColorBrush(SolRed);

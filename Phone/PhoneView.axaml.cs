@@ -23,7 +23,7 @@ public partial class PhoneView : UserControl, IWidgetHost
 {
     private const int s_passIntervalMilliseconds = 20;   // Why: the Mirror and client loops pass less often than a desk's 1 ms, for the battery
     private const string s_serverViewName = "Server";    // the view picker's first entry: the server as principal
-    private static readonly string[] s_widgetTypeKeys = [nameof(OrdersWidget), nameof(PositionsWidget), nameof(AlgoWidget), nameof(LadderWidget), nameof(InstrumentHeadersWidget), nameof(RiskLimitsWidget), nameof(RiskLimitRequestsWidget), nameof(MessageEfficiencyWidget), nameof(RateLimitWidget), nameof(CalendarWidget)];   // the row-fed widgets (no files) and the ladder, which picks its instrument; Send Order opens from their menus
+    private static readonly WidgetKind[] s_phoneWidgetKinds = Array.FindAll(Widgets.s_widgetKinds, widgetKind => widgetKind.IsOnPhone);
 
     private readonly System.Timers.Timer _refreshTimer = new(100);
     private readonly LatencyText _latencyText = new();
@@ -46,8 +46,8 @@ public partial class PhoneView : UserControl, IWidgetHost
         ViewPicker.SelectedIndex = 0;
         ViewPicker.DropDownOpened += (_, _) => FillViewPicker();
         ViewPicker.SelectionChanged += (_, _) => ChangeView();
-        WidgetPicker.ItemsSource = s_widgetTypeKeys;
-        WidgetPicker.SelectedIndex = 0;
+        WidgetPicker.ItemsSource = s_phoneWidgetKinds;
+        WidgetPicker.SelectedIndex = Array.FindIndex(s_phoneWidgetKinds, widgetKind => widgetKind.TypeKey == nameof(OrdersWidget));
         WidgetPicker.SelectionChanged += (_, _) => ShowWidget();
         _refreshTimer.Elapsed += OnRefresh;
         _refreshTimer.AutoReset = true;
@@ -189,9 +189,9 @@ public partial class PhoneView : UserControl, IWidgetHost
     /// Shows the picked widget in place of the one shown.
     private void ShowWidget()
     {
-        if (_workspaceContext == null || WidgetPicker.SelectedItem is not string typeKey)
+        if (_workspaceContext == null || WidgetPicker.SelectedItem is not WidgetKind widgetKind)
             return;
-        Show(Widgets.NewWidget(typeKey, _workspaceContext));
+        Show(Widgets.NewWidget(widgetKind.TypeKey, _workspaceContext));
     }
 
     /// A widget another widget's menu opens (a ladder from Instrument Headers, Send Order from either), as a desk Window adds one:

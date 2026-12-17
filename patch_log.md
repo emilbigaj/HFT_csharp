@@ -4,6 +4,118 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-17 — Send Order: a ladder click sets Ticks From; the reference and the algo's order prices are marked; centre lock removed
+
+- Why: the user: "when the user clicks on a price it sets Ticks From equal to the price - reference … I want the reference
+  price … highlighted on the ladder", then on the renders: "if the mid is a valid price you should draw a border around it and
+  if its not a valid price do a line between the prices … in the centre", and "highlight all the prices that would have an
+  order, but instead of prices in the centre do the bid or ask qty"; of the ➖ toggle: "completely remove this button".
+- `Execution/Order.cs`: `PositionOrderTarget.TryGetReferenceTicks(sign, in book, out referenceTicks)` is the pegged ladder's
+  old Step 2, moved unchanged (AggressiveInlining), and `GetRemainingQuantity(position, maxPosition)` the clipped target less
+  the position, used by `NewPeggedTargets` and `IsReached`. Hot path, no allocation. Measured (BenchmarkDotNet, scratch copy
+  of the old body against `NewTargets`, 4 levels), 0 B both: the one tight run Best 42.14 → 41.78 ns, Mid 52.16 → 52.95 ns;
+  three more under other load on the machine (standard deviation up to 12 ns) had After at or below Before in 5 of 6. No
+  measurable change.
+- `Widget/SendOrderWidget.axaml.cs`: on the Position tab a ladder click sets `TicksFrom = max(0, sign × (reference − price))`;
+  each refresh pass runs the algo's `NewTargets` on the typed target stamped now (so no creep) and builds `LadderMarks`: the
+  reference (a Mid at bid + ask half ticks, the true mid) and the run of order prices. `s_maxAlgoOrderCount = 64` mirrors
+  `Algo.s_maxOrders`, private to Strategy, which Widget does not reference.
+- `Widget/FastLadderControl.cs`: `LadderMarks` record struct; `UpdateRows(rows, ladderMarks = default)`; a 3 px border inside
+  the reference's price cell, or a 3 px line across the price column between two prices, in the side's colour
+  (`Palette.LadderBidReferencePen` / `LadderAskReferencePen`); order prices fill the bid or ask cell 40% lighter
+  (`LadderBidOrderLightBlue` / `LadderAskOrderLightPurple`; the user: "a lighter shade of the current bid ask qty colours").
+  Tried and replaced the same afternoon on the user's look: a black full-width Mid line (it hid the middle price), a black
+  border and amber shade on the nearest order only, then orange order cells.
+- Removed the ➖ centre lock (`IsAutoCenter`, its ToggleButton and four styles); unlocked was the default, so the wheel scrolls
+  and a middle click centres as before.
+- Every DataGrid header: no 32 px sort-arrow slot when unsorted (`DataGridSortIconMinWidth` 0 in `DataGridStyles.axaml`) and
+  a 12 px right padding, equal to the theme's left (the user: "theres like this dead space on the right hand end of each
+  column, remove that dead space", then "make the dead space equal on the left and the right … FOR ALL DATAGRIDS"). All 12
+  grid widgets include that file and none overrides the header; auto columns shrink to their names; rendered on both Risk
+  Limits tabs.
+- Positions title bar: ▼ lost its `FontSize="20"`, so all three are 16 (the user: "the reduce down arrow is bigger"). Their ink
+  measured at size 100 in the desk's font: ▶ 71 × 80, ▼ 78 × 69 (the same triangle turned), ■ 70 × 70.
+- `Publish/RiskDesk/Publish.ps1`: every `dotnet publish` runs `-m:1 -nodeReuse:false` (the phone step had neither). Why: kept
+  build nodes held Widget's and Provider's `obj\Release` dll and pdb open after a publish ended (Avalonia's XAML compiler
+  runs in them), so the next build failed: our publishes with MSB4018 "Widget.dll … being used by another process", and the
+  user's Visual Studio build of HFT.slnx with "Cannot open … Provider.pdb / Widget.pdb for writing … user-mapped section
+  open". `dotnet build-server shutdown` cleared the nine kept nodes; all four files then opened for writing.
+- Send Order's Create and Position instrument list reads "Symbol | Pos: quantity" (the user: "like when amending order when
+  selecting an instrument for create or Position target | Pos: and show the position qty"). `InstrumentPositionWrapper`
+  mirrors `AmendOrderWrapper`; both now derive from `ComboBoxLine`, which holds the line that notifies only on a change
+  (moved out of `AmendOrderWrapper`). `SubscribedInstruments` / `SelectedCreateOrderInstrument` became `InstrumentPositions` /
+  `SelectedInstrumentPosition`; each refresh pass updates the positions outside the Amend tab. Desk builds; not rendered (an
+  `Instrument` comes from the catalog, which the harness has not got). The selected instrument is bold in the box (the user:
+  "make the selected instrument bold", then of the open list "where its red doesnt need bold"): `ComboBox.Instrument` bold,
+  its items normal; checked headless on an open list: box Bold, every line Normal.
+- C++: P93 (should mirror: the two extracted `PositionOrderTarget` methods, structure only); the rest is C#-only GUI.
+
+## 2026-12-17 — Mirror link compressed; Risk Limit Requests becomes the Risk Limits widget's Requests tab
+
+- Why (link): the first snapshot to a phone or a remote desk took about 4.5 minutes over the WAN (about 85–190 KB/s,
+  230 ms round trip). Most of it is the 51 MB instrument table, mostly empty rows, which gzip -1 shrinks 22x (52,428,800
+  to 2,375,824 bytes, 0.14 s, measured on the box). The user: "hell yeah".
+- `Mirror/TcpLink.cs`: each direction goes through a zlib stream (`CompressionLevel.Fastest`): the writer's
+  `BufferedStream` sits on a `ZLibStream`, so every flush is a zlib sync flush and a packet still goes out at once; the
+  reader reads through a `ZLibStream` in decompress mode. Scratch harness (old TcpLink from HEAD beside the new one, loopback
+  through a byte-counting proxy, two runs): a 16-byte ping-pong 70.1 vs 70.5 µs and 72.8 vs 76.5 µs median (same within
+  noise); 200,000 256-byte rows arrived byte for byte, 52,000,000 bytes on the wire before, 4.1 MB after (12.7x on the
+  synthetic rows). An old and a new Mirror cannot talk: the box Mirror, every desk's Remote Mirror and the phone update together.
+- Why (widget): the user, "merge risk limits and risk limit requests as one widget with 2 tabs ... if there is 1 or more
+  requests and we are in risk limits tab give the requests tab a !".
+- `Widget/RiskLimitsWidget.*`: Limits and Requests tabs; one refresh pass reads each instrument's limit once for both
+  grids; the request answer buttons moved in; the grids share one style; the saved state keeps the Limits columns under
+  `Columns` (so an older layout keeps them) and adds `RequestColumns`. `RiskLimitRequestsWidget.*` deleted, and its entry
+  in `Widgets.s_widgetKinds` and `NewWidget`; a saved layout naming it opens without it. The Requests tab shows only the
+  limits asked for, under the Limits tab's column names (the user: "its too confusing having the active and request, just
+  leave the request"); `WidgetRiskLimitRequest` no longer holds the current limit. Answers are a white ✓ on a green button
+  and ✗ on red (`Button.Green` / `Button.Red`). Tried on the way: ✅ ❌ on grey ("its currently boring grey"), then ✅ ❌ on
+  clear buttons, reverted the same day ("rever back to how you had it with a tick and cross and the whole button coloured red
+  and green"). A row's two buttons split the Answer cell between them, so it has no dead space.
+- Import Requests (the user: "i can select .risklimit files or i can select a whole folder and it matches the instrument
+  by symbol ... if a symbol doesnt match its just ignored"): right-click on Limits, Files… or Folder…; a request per file
+  whose name is a row's symbol, with its last line's limits and the row's InstrumentId. `ControlRiskLimit.FromRiskLimit`
+  (Provider/Allocate.cs) replaces the edit dialog's hand-built copy; `SendRiskLimit` is the edit's old step 2, shared by both.
+  The pickers open in the principal's directory (a strategy workspace's strategy folder; the user asked for it).
+- `Widget/ButtonStyles.axaml` (new): the coloured buttons the widgets share, white bold on green, orange or red, plus a
+  TitleBar size. Positions' title bar is a white ▶ on green, ▼ on orange, ■ on red, Unicode as text (U+FE0E);
+  Orders' Cancel All a red ✗ (were blue emoji squares, the user: "look a bit retarded still"). Drawn 15-pixel shapes were
+  tried and declined: "the unicode characters looks better". A title bar's panel includes the file itself: the frame draws
+  it, outside the widget's own styles.
+- Positions: Stop, Reduce Only and Resume for several rows at once (the user: "select with ctrl or shify multiple positions
+  and then play reduce or stop them"). Right-click a row that is one of several selected: "N positions", then Stop / Reduce
+  Only / Resume N Algos. Every algo-status menu item (one row, the selection, All) shows the title bar's symbol in its
+  colour, from `AlgoStatusIcons` (the user: "use the same icons"), whose strings the title bar also reads. One
+  `PerformChangeAlgoStatus(list, status)` serves All and the selection; `WidgetMenus.NewMenuItem` takes an icon object.
+- Menu icons in colour (the user: "I dont want any non-colour unicodes anywhere"): a string icon is drawn in
+  `WidgetMenus.s_emojiFontFamily` ("Segoe UI Emoji, Noto Color Emoji"), since the desk's Inter has no emoji and its fallback
+  drew them black; ✏ and ✉ take U+FE0F, ⇄ (no emoji form) became ↔️, Import Requests' 📥 uses the same helper, and the
+  Workspace Mode menu's ✔ prefix became a ✅ icon. Kept as text: the Orders title bar's white ✗ on red, the frame's ✕
+  and the transfer dialog's → arrows.
+
+## 2026-12-17 — Send Order fits a phone; one widget-name list; drop-downs no longer resize a widget; Markouts "All"
+
+- Why: the user's phone screenshot of Send Order (cramped Position steppers, truncated buttons), "Remove widget from the end
+  of each Widget name", "sendorder Widget doesn't show up", and on the desk a Duration drop-down that showed ↕ and could not
+  be clicked; "for instrument id like to be also able to select All".
+- `Widget/SendOrderWidget.axaml`: tab headers padded 6 so the three fit beside the lock button; Amend's Cancel sat at
+  column 1 spanning the gap column, now column 2; the shared button setters are one `Button.Action` style. The Position tab
+  was made one setting per row for the phone, then put back the same day to its 2 x 2 grid, Reference beside the status,
+  and three buttons in a row (the user: "we discussed this before and we made it a grid of 4"). Each setting is now a
+  label + input cell, its rows share the free height evenly ("evenly fill the empty space"), and a `ContainerQuery` on the
+  form puts each label above its input below 340 pixels so the same grid fits a phone ("make sure the phone still displays
+  it like this too but nicely"); the button words may wrap there.
+- `Widget/Widgets.cs`: `WidgetKind(Name, TypeKey, IsOnPhone)` and `Widgets.s_widgetKinds`, the desk menu's 16 entries in order.
+  `Workspace.axaml` loses its 16 MenuItems and the Workspace builds the menu from the list; the phone's picker shows the
+  same names (it showed the type keys, "OrdersWidget"), adds Send Order, and still opens on Orders.
+- `Widget/WidgetContainer.axaml.cs`: a ComboBox's drop-down is a popup whose pointer events bubble to the frame of the widget
+  that owns it. Measured against the frame, a drop-down opened above it sat at negative Y, read as the top resize edge: ↕, and
+  the press started a resize instead of picking the item. `IsFromFrame` ignores events whose source is not in the frame's own
+  visual tree, for the hover cursor and the press (which could also have started a drag through the title-bar test). Every
+  widget's drop-downs had it.
+- `Widget/MarkoutsWidget.axaml.cs`: the Instrument box offers "All" first (and a new widget starts on it); `AddToGroups` keeps
+  every instrument under it. USD is exact for any mix; Ticks mixes tick sizes across products (Spec.md "The GUI" under markouts).
+
 ## 2026-12-16 — Sessions file their whole week; CalendarDownloader stops cleanly on Ctrl+C or SIGTERM
 
 - Why (sessions): the user, "make the session download save the whole week not just what's in the future". The box's own

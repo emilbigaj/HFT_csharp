@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -11,7 +12,7 @@ using Tools;
 
 namespace Mirror;
 
-/// One TCP connection carrying length-prefixed packets, the same whichever end dialled. A reader thread queues every
+/// One TCP connection carrying length-prefixed packets, zlib-compressed each way, the same whichever end dialled. A reader thread queues every
 /// received packet, so TryRead never blocks; a writer thread sends what Write queues, so a slow peer never blocks the
 /// owner. A failed read or write, 10 s of silence, or a send queue that overflows marks it disconnected for good, and
 /// the connector makes a new one. Cold path: allocates per packet, in a process that holds no hot path.
@@ -96,18 +97,19 @@ public sealed class TcpLink : IDisposable
     {
         try
         {
+            using ZLibStream decompressedStream = new(_networkStream, CompressionMode.Decompress, leaveOpen: true);
             Span<byte> packetLength = stackalloc byte[sizeof(int)];
             while (_isConnected)
             {
                 // Step 1: the length prefix
-                _networkStream.ReadExactly(packetLength);
+                decompressedStream.ReadExactly(packetLength);
                 int length = BinaryPrimitives.ReadInt32LittleEndian(packetLength);
                 if (length <= 0 || length > s_maximumPacketLength)
                     throw new InvalidDataException($"TcpLink.ReadPackets: packet length {length}");
 
                 // Step 2: the packet, for the owner's thread
                 byte[] packet = new byte[length];
-                _networkStream.ReadExactly(packet);
+                decompressedStream.ReadExactly(packet);
                 _receivedPackets.Enqueue(packet);
             }
         }
@@ -123,7 +125,9 @@ public sealed class TcpLink : IDisposable
     {
         try
         {
-            BufferedStream bufferedStream = new(_networkStream, 64 * 1024);
+            // Why compressed: a first snapshot is mostly empty rows, 22x smaller (51 MB of instruments in 2.4 MB); a flush still sends at once (see Spec.md "Remote workspaces")
+            using ZLibStream compressedStream = new(_networkStream, CompressionLevel.Fastest, leaveOpen: true);
+            BufferedStream bufferedStream = new(compressedStream, 64 * 1024);
             Span<byte> packetLength = stackalloc byte[sizeof(int)];
             foreach (byte[] packet in _sendPackets.GetConsumingEnumerable())
             {

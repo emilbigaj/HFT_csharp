@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Data;
 using Execution;
@@ -60,17 +63,62 @@ public sealed class WidgetRiskLimit : INotifyPropertyChanged
 }
 
 
+/// One instrument's waiting risk-limit request in the Requests tab: only the limits asked for, the Limits tab shows the limits now.
+/// Refreshed on the widget's refresh timer thread; cold path.
+public sealed class WidgetRiskLimitRequest : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
 
-/// Lists the principal's risk limits for each instrument allocated in the workspace's principal, refreshed every 250 ms: a server
-/// workspace's are the firm's, a strategy workspace's the strategy's own. The right-click menu toggles columns on a header, and
-/// edits the limits and offers the principal's .risklimit file and folder on a row. UI thread and the refresh timer's thread; cold path.
+    private readonly Instrument _instrument;
+
+    public RiskLimitRequest RiskLimitRequest { get; private set; }   // the request as last shown, which an answer copies
+
+    public string Symbol => _instrument.Symbol;
+    public string ShortSymbol => _instrument.ShortSymbol;
+    public int InstrumentId => _instrument.InstrumentId;
+
+    public int MaxOrderQuantity => RiskLimitRequest.RiskLimit.MaxOrderQuantity;
+    public int MaxPositionQuantity => RiskLimitRequest.RiskLimit.MaxPositionQuantity;
+    public int MaxFillsPerSession => RiskLimitRequest.RiskLimit.MaxFillsPerSession;
+
+    public string RequestTimestamp => RiskLimitRequest.RiskLimit.Timestamp.ToString("yyyy-MM-dd HH:mm:ss");
+
+    public WidgetRiskLimitRequest(Instrument instrument) => _instrument = instrument;
+
+    /// Takes the instrument's waiting request and re-evaluates every binding.
+    public void Refresh(in RiskLimitRequest riskLimitRequest)
+    {
+        RiskLimitRequest = riskLimitRequest;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));   // null: every property
+    }
+}
+
+
+/// The Risk Limits widget's saved state: each tab's columns. Columns keeps the name a Limits-only widget saved it under, so an older layout keeps its columns. Cold path: a workspace's save and load.
+[RegisterJson]
+public sealed class RiskLimitsWidgetState
+{
+    public List<DataGridColumnState> Columns { get; set; } = new();          // the Limits tab's
+    public List<DataGridColumnState> RequestColumns { get; set; } = new();   // the Requests tab's
+}
+
+
+/// Lists the principal's risk limits for each instrument allocated in the workspace's principal in its Limits tab, and their waiting
+/// risk-limit requests in its Requests tab, refreshed every 250 ms: a server workspace's are the firm's, a strategy workspace's the
+/// strategy's own. The Requests tab shows a red "!" while a request waits and Limits is shown. The right-click menu toggles columns on a
+/// header, edits or requests the limits on a Limits row, and anywhere on Limits imports requests from .risklimit files matched to the
+/// rows by symbol. A request row's ✅ or ❌ answers it, the buttons above answer every row
+/// shown; the server clears an answered request, so it leaves the grid (see Spec.md "Risk limit requests"). UI thread and the refresh
+/// timer's thread; cold path.
 public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
 {
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
 
-    private readonly Dictionary<int, WidgetRiskLimit> _rowsByInstrumentId = new();   // refresh timer thread only
+    private readonly Dictionary<int, WidgetRiskLimit> _rowsByInstrumentId = new();                 // refresh timer thread only
+    private readonly Dictionary<int, WidgetRiskLimitRequest> _requestRowsByInstrumentId = new();   // refresh timer thread only
     public ObservableCollection<WidgetRiskLimit> Rows { get; } = new();
+    public ObservableCollection<WidgetRiskLimitRequest> RequestRows { get; } = new();
 
     public string Title { get; private set; } = "Risk Limits";
     public double DefaultWidth => 820;
@@ -93,8 +141,13 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         InitializeComponent();
         DataContext = this;
         RiskLimitsGrid.ItemsSource = Rows;
+        RiskLimitRequestsGrid.ItemsSource = RequestRows;
 
+        // Why one position for both grids: only the shown tab's grid gets the pointer
         RiskLimitsGrid.PointerMoved += (_, pointerEventArgs) => _lastPointerPosition = pointerEventArgs.GetPosition(RiskLimitsGrid);
+        RiskLimitRequestsGrid.PointerMoved += (_, pointerEventArgs) => _lastPointerPosition = pointerEventArgs.GetPosition(RiskLimitRequestsGrid);
+        // Why on the grid: a row's ✓ and ✗ live in a cell template, and their clicks bubble up here
+        RiskLimitRequestsGrid.AddHandler(Button.ClickEvent, OnRowButtonClick);
 
         _refreshTimer = new WidgetRefreshTimer(nameof(RiskLimitsWidget), 250, Refresh);
     }
@@ -106,15 +159,17 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
 
     private int GetPositionQuantity(int instrumentId) => _context.Primary.GetPositionHeader(instrumentId).Read().Quantity;
 
-    /// Refreshes each allocated instrument's row in place, creating it on first sight, and posts the active rows to the grid.
+    /// Refreshes each allocated instrument's row in place, and its request row while a request waits, creating each on first sight,
+    /// and posts the active rows to the grids.
     private void Refresh()
     {
-        // Step 1: each allocated instrument's row
+        // Step 1: each allocated instrument's row, and its request row while its request waits
         List<WidgetRiskLimit> activeRows = new(_rowsByInstrumentId.Count);
+        List<WidgetRiskLimitRequest> activeRequestRows = new(_requestRowsByInstrumentId.Count);
         foreach (int instrumentId in _context.Primary.PositionIds)
         {
             _rowsByInstrumentId.TryGetValue(instrumentId, out WidgetRiskLimit? widgetRiskLimit);
-            // Why the catch: an instrument not fully ready yet gets its row, or its row's new values, on a later pass
+            // Why the catch: an instrument not fully ready yet gets its rows, or their new values, on a later pass
             try
             {
                 RiskLimit riskLimit = GetRiskLimit(instrumentId);
@@ -126,21 +181,70 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                     _rowsByInstrumentId[instrumentId] = widgetRiskLimit;
                 }
                 widgetRiskLimit.Refresh(in riskLimit, in workingRisk, positionQuantity);
+
+                RiskLimitRequest riskLimitRequest = _context.Primary.GetRiskLimitRequest(instrumentId).Read();
+                if (riskLimitRequest.State == RiskLimitRequestState.Requested)
+                {
+                    if (!_requestRowsByInstrumentId.TryGetValue(instrumentId, out WidgetRiskLimitRequest? widgetRiskLimitRequest))
+                    {
+                        widgetRiskLimitRequest = new WidgetRiskLimitRequest(_context.Primary.GetInstrument(instrumentId));
+                        _requestRowsByInstrumentId[instrumentId] = widgetRiskLimitRequest;
+                    }
+                    widgetRiskLimitRequest.Refresh(in riskLimitRequest);
+                    activeRequestRows.Add(widgetRiskLimitRequest);
+                }
             }
             catch { }
             if (widgetRiskLimit != null)
                 activeRows.Add(widgetRiskLimit);
         }
 
-        // Step 2: the grid shows exactly the active rows
+        // Step 2: the grids show exactly the active rows, and the Requests tab its "!" while one waits unseen
         Dispatcher.UIThread.Post(() =>
         {
-            if (!_refreshTimer.IsDisposed)
-                Rows.ReconcileRows(activeRows);
+            if (_refreshTimer.IsDisposed)
+                return;
+            Rows.ReconcileRows(activeRows);
+            RequestRows.ReconcileRows(activeRequestRows);
+            bool isLimitsTabShown = RiskLimitsTabControl.SelectedIndex == 0;
+            RequestsWaitingText.IsVisible = RequestRows.Count > 0 && isLimitsTabShown;
         });
     }
 
-    /// Fills the grid's right-click menu: column toggles on a header, edit on a row.
+    /// A request row's ✓ or ✗: answers that row's request.
+    private void OnRowButtonClick(object? sender, RoutedEventArgs e)
+    {
+        if (e.Source is not Button { DataContext: WidgetRiskLimitRequest widgetRiskLimitRequest } button)
+            return;
+        RiskLimitRequestState state = button.Tag is "Approved" ? RiskLimitRequestState.Approved : RiskLimitRequestState.Denied;
+        SendAnswers([widgetRiskLimitRequest], state);
+    }
+
+    private void OnApproveAllClick(object? sender, RoutedEventArgs e) => SendAnswers(new List<WidgetRiskLimitRequest>(RequestRows), RiskLimitRequestState.Approved);
+
+    private void OnDenyAllClick(object? sender, RoutedEventArgs e) => SendAnswers(new List<WidgetRiskLimitRequest>(RequestRows), RiskLimitRequestState.Denied);
+
+    /// Sends this answer to each row's request as last shown, on the instrument's execution channel; logs a failure.
+    private void SendAnswers(List<WidgetRiskLimitRequest> widgetRiskLimitRequests, RiskLimitRequestState state)
+    {
+        // Why the catch: a failed answer must not take down the GUI; it is logged and the request stays waiting
+        try
+        {
+            foreach (WidgetRiskLimitRequest widgetRiskLimitRequest in widgetRiskLimitRequests)
+            {
+                _context.AllocatePositionToManualClient(widgetRiskLimitRequest.InstrumentId);
+                RiskLimitRequest answer = widgetRiskLimitRequest.RiskLimitRequest.NewAnswer(state, _context.Manual.Context.ClientId);
+                _context.Manual.OnRiskLimitRequest(in answer);
+            }
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine($"RiskLimitsWidget.SendAnswers: {exception.Message}");
+        }
+    }
+
+    /// Fills the shown grid's right-click menu: column toggles on a header, on a Limits row its edit and request, and anywhere
+    /// else on Limits the import of requests from .risklimit files.
     private void OnContextMenuOpened(object? sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu contextMenu)
@@ -148,10 +252,11 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Clear();
 
         // Step 1: a header lists the columns to toggle
-        DataGridHit dataGridHit = RiskLimitsGrid.GetDataGridHit(_lastPointerPosition);
+        DataGrid shownDataGrid = RiskLimitsTabControl.SelectedIndex == 0 ? RiskLimitsGrid : RiskLimitRequestsGrid;
+        DataGridHit dataGridHit = shownDataGrid.GetDataGridHit(_lastPointerPosition);
         if (dataGridHit.IsColumnHeader)
         {
-            contextMenu.AddColumnVisibilityMenuItems(RiskLimitsGrid);
+            contextMenu.AddColumnVisibilityMenuItems(shownDataGrid);
             return;
         }
 
@@ -160,14 +265,112 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         {
             contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetRiskLimit.ShortSymbol));
             contextMenu.Items.Add(new Separator());
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Edit RiskLimit", "✏", async () => await EditRiskLimit(widgetRiskLimit, isRequest: false)));
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Request RiskLimit", "✉", async () => await EditRiskLimit(widgetRiskLimit, isRequest: true)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Edit RiskLimit", "✏️", async () => await EditRiskLimit(widgetRiskLimit, isRequest: false)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Request RiskLimit", "✉️", async () => await EditRiskLimit(widgetRiskLimit, isRequest: true)));
+            contextMenu.Items.Add(new Separator());
         }
+
+        // Step 3: anywhere on Limits, a request per picked .risklimit file
+        if (shownDataGrid == RiskLimitsGrid)
+        {
+            MenuItem importRequestsMenuItem = new() { Header = "Import Requests", Icon = WidgetMenus.NewEmojiIcon("📥") };
+            importRequestsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Files…", "📄", async () => await ImportRequests(isFolder: false)));
+            importRequestsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Folder…", "📁", async () => await ImportRequests(isFolder: true)));
+            contextMenu.Items.Add(importRequestsMenuItem);
+        }
+    }
+
+    private static readonly FilePickerFileType[] s_riskLimitFileTypes = [new("Risk limit files") { Patterns = ["*.risklimit"] }];
+
+    /// Requests the limits in each picked .risklimit file, or each one directly in the picked folder, whose file name is a Limits
+    /// row's symbol, and skips the rest (see Spec.md "Risk limit requests"); logs a failure.
+    private async Task ImportRequests(bool isFolder)
+    {
+        // Why the catch: a bad file must not take down the GUI; it is logged and the files after it are not sent
+        try
+        {
+            // Step 1: the picked files
+            if (TopLevel.GetTopLevel(this) is not Window window)
+                return;
+            List<string> riskLimitPaths = await PickRiskLimitPaths(window.StorageProvider, isFolder);
+
+            // Step 2: a request per file whose symbol is a row, with the limits on its last line, as the server loads it
+            foreach (string riskLimitPath in riskLimitPaths)
+            {
+                bool isRow = TryGetRow(Path.GetFileNameWithoutExtension(riskLimitPath), out WidgetRiskLimit? widgetRiskLimit);
+                string? riskLimitLine = Tools.Tools.ReadLastLine(riskLimitPath);
+                if (!isRow || riskLimitLine == null)
+                    continue;
+                RiskLimit riskLimit = Json.Deserialize<RiskLimit>(riskLimitLine);
+                riskLimit.InstrumentId = widgetRiskLimit!.InstrumentId;   // Why: the file's id is its own server's numbering
+                SendRiskLimit(ControlRiskLimit.FromRiskLimit(in riskLimit), isRequest: true);
+            }
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine($"RiskLimitsWidget.ImportRequests: {exception.Message}");
+        }
+    }
+
+    /// The picked .risklimit files' paths, or those directly in the picked folder, the dialog opening in the principal's
+    /// directory (a strategy workspace's strategy folder); none if the dialog is cancelled.
+    private async Task<List<string>> PickRiskLimitPaths(IStorageProvider storageProvider, bool isFolder)
+    {
+        List<string> _riskLimitPaths = new();
+        IStorageFolder? startStorageFolder = await storageProvider.TryGetFolderFromPathAsync(_context.Primary.DirectoryPath);
+        if (isFolder)
+        {
+            IReadOnlyList<IStorageFolder> storageFolders = await storageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "Import Requests from Folder",
+                SuggestedStartLocation = startStorageFolder,
+            });
+            foreach (IStorageFolder storageFolder in storageFolders)
+                _riskLimitPaths.AddRange(Directory.GetFiles(storageFolder.Path.LocalPath, "*.risklimit"));
+            return _riskLimitPaths;
+        }
+        IReadOnlyList<IStorageFile> storageFiles = await storageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Import Requests from Files",
+            AllowMultiple = true,
+            SuggestedStartLocation = startStorageFolder,
+            FileTypeFilter = s_riskLimitFileTypes,
+        });
+        foreach (IStorageFile storageFile in storageFiles)
+            _riskLimitPaths.Add(storageFile.Path.LocalPath);
+        return _riskLimitPaths;
+    }
+
+    /// The Limits row whose instrument has this symbol; false if none. UI thread.
+    private bool TryGetRow(string symbol, out WidgetRiskLimit? widgetRiskLimit)
+    {
+        foreach (WidgetRiskLimit candidateWidgetRiskLimit in Rows)
+        {
+            if (candidateWidgetRiskLimit.Symbol != symbol)
+                continue;
+            widgetRiskLimit = candidateWidgetRiskLimit;
+            return true;
+        }
+        widgetRiskLimit = null;
+        return false;
+    }
+
+    /// Sends the limits as the principal's on the instrument's execution channel: applied at once as a ControlRiskLimit, or left
+    /// waiting for an answer as a RiskLimitRequest. The server stamps and applies it, the logging server appends the .risklimit line.
+    private void SendRiskLimit(ControlRiskLimit controlRiskLimit, bool isRequest)
+    {
+        _context.AllocatePositionToManualClient(controlRiskLimit.InstrumentId);
+        controlRiskLimit.ClientId = _context.Manual.Context.ClientId;
+        controlRiskLimit.StrategyId = _context.Primary.StrategyId;
+        if (isRequest)
+            _context.Manual.OnRiskLimitRequest(controlRiskLimit.NewRiskLimitRequest());
+        else
+            _context.Manual.OnControlRiskLimit(in controlRiskLimit);
     }
 
     /// Opens the edit dialog on the instrument's current limits and sends the edit to the server: applied at once as a
     /// ControlRiskLimit, or left waiting for an answer as a RiskLimitRequest; logs a failure.
-    private async System.Threading.Tasks.Task EditRiskLimit(WidgetRiskLimit widgetRiskLimit, bool isRequest)
+    private async Task EditRiskLimit(WidgetRiskLimit widgetRiskLimit, bool isRequest)
     {
         // Why the catch: a failed edit must not take down the GUI; it is logged and the limits stay as they were
         try
@@ -181,15 +384,8 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             if (editedControlRiskLimit == null)
                 return;
 
-            // Step 2: send the request on the instrument's execution channel; the server stamps and applies it, the logging server appends the .risklimit line, the grid shows it on its next refresh
-            _context.AllocatePositionToManualClient(widgetRiskLimit.InstrumentId);
-            ControlRiskLimit controlRiskLimit = editedControlRiskLimit.Value;
-            controlRiskLimit.ClientId = _context.Manual.Context.ClientId;
-            controlRiskLimit.StrategyId = _context.Primary.StrategyId;
-            if (isRequest)
-                _context.Manual.OnRiskLimitRequest(controlRiskLimit.NewRiskLimitRequest());
-            else
-                _context.Manual.OnControlRiskLimit(in controlRiskLimit);
+            // Step 2: send it; the grid shows it on its next refresh
+            SendRiskLimit(editedControlRiskLimit.Value, isRequest);
         }
         catch (Exception exception)
         {
@@ -197,9 +393,27 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    public string? SaveStateJson() => DataGridWidgetState.NewStateJson(RiskLimitsGrid);
+    public string? SaveStateJson() => Json.Serialize(new RiskLimitsWidgetState
+    {
+        Columns = DataGridColumnState.NewDataGridColumnStates(RiskLimitsGrid, DataGridColumnState.GetHeader),
+        RequestColumns = DataGridColumnState.NewDataGridColumnStates(RiskLimitRequestsGrid, DataGridColumnState.GetHeader),
+    });
 
-    public void LoadStateJson(string? json) => DataGridWidgetState.LoadStateJson(RiskLimitsGrid, json);
+    /// Applies each tab's saved columns. Why the catch: a layout file that no longer parses must not stop the widget opening; it keeps its defaults
+    public void LoadStateJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return;
+        try
+        {
+            RiskLimitsWidgetState? riskLimitsWidgetState = Json.Deserialize<RiskLimitsWidgetState>(json);
+            if (riskLimitsWidgetState == null)
+                return;
+            DataGridColumnState.ApplyDataGridColumnStates(RiskLimitsGrid, riskLimitsWidgetState.Columns, DataGridColumnState.GetHeader);
+            DataGridColumnState.ApplyDataGridColumnStates(RiskLimitRequestsGrid, riskLimitsWidgetState.RequestColumns, DataGridColumnState.GetHeader);
+        }
+        catch { }
+    }
 
     public void Dispose() => _refreshTimer?.Dispose();
 }

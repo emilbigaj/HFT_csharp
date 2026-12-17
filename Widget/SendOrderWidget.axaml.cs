@@ -17,28 +17,50 @@ using Tools;
 
 namespace Widget;
 
-/// One active order in the Amend tab's list: the order, its instrument and the line the list shows. Updated in place on each
-/// refresh so the ComboBox keeps its selection. UI thread, cold path.
-public sealed class AmendOrderWrapper : INotifyPropertyChanged
+/// An item in one of the order widget's lists: the line the list shows, which tells the list only when its text changes, so an
+/// item updated in place on each refresh keeps the ComboBox's selection. UI thread, cold path.
+public abstract class ComboBoxLine : INotifyPropertyChanged
 {
-    private OrderState _orderState;
-    private string _displayString = null!;
-
-    public OrderState OrderState => _orderState;
-    public Instrument Instrument { get; private set; }
+    private string _displayString = "";
 
     public string DisplayString
     {
         get => _displayString;
-        private set
+        protected set
         {
-            if (_displayString != value)
-            {
-                _displayString = value;
-                OnPropertyChanged();
-            }
+            if (_displayString == value)
+                return;
+            _displayString = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DisplayString)));
         }
     }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+/// One instrument in the Create and Position tabs' list: the instrument and its line, "Symbol | Pos: quantity", the position the
+/// workspace's principal holds (a strategy's, or the firm's in a server workspace). UI thread, cold path.
+public sealed class InstrumentPositionWrapper : ComboBoxLine
+{
+    public Instrument Instrument { get; }
+
+    public InstrumentPositionWrapper(Instrument instrument, int positionQuantity)
+    {
+        Instrument = instrument;
+        Update(positionQuantity);
+    }
+
+    /// Takes the position now.
+    public void Update(int positionQuantity) => DisplayString = $"{Instrument.ShortSymbol} | Pos: {positionQuantity}";
+}
+
+/// One active order in the Amend tab's list: the order, its instrument and the line the list shows. UI thread, cold path.
+public sealed class AmendOrderWrapper : ComboBoxLine
+{
+    private OrderState _orderState;
+
+    public OrderState OrderState => _orderState;
+    public Instrument Instrument { get; private set; }
 
     public Side Side => _orderState.OrderProfile.Side;
     public ulong ClientOrderId => _orderState.OrderHeader.OrderId;
@@ -50,17 +72,13 @@ public sealed class AmendOrderWrapper : INotifyPropertyChanged
         Update(orderState, instrument);
     }
 
-    /// Takes the order's latest state; the list's line, "Symbol | Px: price  Qty: working quantity", notifies only when its text changes.
+    /// Takes the order's latest state; the list's line is "Symbol | Px: price  Qty: working quantity".
     public void Update(OrderState orderState, Instrument instrument)
     {
         _orderState = orderState;
         Instrument = instrument;
         DisplayString = $"{instrument.ShortSymbol} | Px: {instrument.TicksToPriceString(orderState.OrderProfile.Ticks)}  Qty: {orderState.WorkingQuantity}";
     }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? propName = null)
-        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
 }
 
 /// The order-entry widget's tabs, by tab index.
@@ -86,7 +104,6 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
 
     // --- Tab / Mode State ---
     private SendOrderMode _sendOrderMode = SendOrderMode.Create;
-    private bool _isAutoCenter = false;
 
     public int SelectedTabIndex
     {
@@ -151,11 +168,11 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
     }
 
     // --- Collections ---
-    public ObservableCollection<Instrument> SubscribedInstruments { get; } = new();
+    public ObservableCollection<InstrumentPositionWrapper> InstrumentPositions { get; } = new();
     public ObservableCollection<AmendOrderWrapper> ActiveOrders { get; } = new();
 
     // --- Selections ---
-    private Instrument? _selectedCreateOrderInstrument;
+    private InstrumentPositionWrapper? _selectedInstrumentPosition;
     private AmendOrderWrapper? _selectedOrderToAmend;
 
     // --- Visual Properties ---
@@ -216,12 +233,6 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         return !isSideFlipped;
     }
 
-    public bool IsAutoCenter
-    {
-        get => _isAutoCenter;
-        set { _isAutoCenter = value; OnPropertyChanged(); }
-    }
-
     /// Switches tab, keeping the tab being left's inputs and restoring the other's.
     public SendOrderMode SendOrderMode
     {
@@ -253,14 +264,14 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         }
     }
 
-    public Instrument? SelectedCreateOrderInstrument
+    public InstrumentPositionWrapper? SelectedInstrumentPosition
     {
-        get => _selectedCreateOrderInstrument;
+        get => _selectedInstrumentPosition;
         set
         {
-            if (_selectedCreateOrderInstrument == value)
+            if (_selectedInstrumentPosition == value)
                 return;
-            _selectedCreateOrderInstrument = value;
+            _selectedInstrumentPosition = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(ActiveLadderInstrument));
 
@@ -268,7 +279,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
             if (value != null && IsCreateMode)
             {
                 QuantityInput = 0;
-                int centreTicks = ContextManager.ServerContext.TryReadMarketByPrice64(value.InstrumentId, out MarketByPrice64 marketByPrice64) ? GetCentreTicks(in marketByPrice64) : 0;
+                int centreTicks = ContextManager.ServerContext.TryReadMarketByPrice64(value.Instrument.InstrumentId, out MarketByPrice64 marketByPrice64) ? GetCentreTicks(in marketByPrice64) : 0;
                 if (centreTicks != 0)
                     TicksInput = centreTicks;
             }
@@ -303,7 +314,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         }
     }
 
-    public Instrument? ActiveLadderInstrument => IsAmendMode ? SelectedOrderToAmend?.Instrument : SelectedCreateOrderInstrument;   // the Position tab shares the Create tab's instrument
+    public Instrument? ActiveLadderInstrument => IsAmendMode ? SelectedOrderToAmend?.Instrument : SelectedInstrumentPosition?.Instrument;   // the Position tab shares the Create tab's instrument
 
     public string QuantityInputAsString
     {
@@ -388,7 +399,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
     {
         if (IsCreateMode)
         {
-            if (SelectedCreateOrderInstrument == null)
+            if (SelectedInstrumentPosition == null)
             {
                 CreateButtonText = "Select Instrument";
                 CreateButtonBrush = Brushes.Gray;
@@ -448,6 +459,8 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     private readonly WorkspaceContext _context;
     private readonly SendOrderViewModel _viewModel;
     private readonly WidgetRefreshTimer _refreshTimer;
+
+    private const int s_maxAlgoOrderCount = 64;   // Algo.s_maxOrders (private to Strategy): the list capacity that stops the algo's ladder
 
     private int _ladderScrollOffset = 0;   // ticks the ladder's centre sits off the book's centre; the wheel writes it, the next refresh pass reads it
 
@@ -561,9 +574,9 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         Dispatcher.UIThread.Post(() =>
         {
             _viewModel.SendOrderMode = sendOrderMode;
-            // Why the subscribed instance: the ComboBox selects by reference
-            Instrument? subscribedInstrument = _viewModel.SubscribedInstruments.FirstOrDefault(candidateInstrument => candidateInstrument.InstrumentId == instrument.InstrumentId);
-            _viewModel.SelectedCreateOrderInstrument = subscribedInstrument ?? instrument;
+            // Why the listed instance: the ComboBox selects by reference
+            InstrumentPositionWrapper? instrumentPositionWrapper = _viewModel.InstrumentPositions.FirstOrDefault(candidateInstrumentPositionWrapper => candidateInstrumentPositionWrapper.Instrument.InstrumentId == instrument.InstrumentId);
+            _viewModel.SelectedInstrumentPosition = instrumentPositionWrapper ?? new InstrumentPositionWrapper(instrument, GetPositionQuantity(instrument.InstrumentId));
 
             if (tick.HasValue)
                 _viewModel.TicksInput = tick.Value;
@@ -578,9 +591,16 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         foreach (Instrument instrument in _context.Primary.EnumerateInstruments())
         {
             // Subscription set comes from the client, but the book is read from the server's authoritative order book.
-            _viewModel.SubscribedInstruments.Add(ContextManager.ServerContext.GetInstrument(instrument.InstrumentId));
+            _viewModel.InstrumentPositions.Add(new InstrumentPositionWrapper(ContextManager.ServerContext.GetInstrument(instrument.InstrumentId), GetPositionQuantity(instrument.InstrumentId)));
         }
-        _viewModel.SelectedCreateOrderInstrument = null;
+        _viewModel.SelectedInstrumentPosition = null;
+    }
+
+    /// Brings the Create and Position list's positions up to date; a line notifies only when its text changes. UI thread.
+    private void RefreshInstrumentPositions()
+    {
+        foreach (InstrumentPositionWrapper instrumentPositionWrapper in _viewModel.InstrumentPositions)
+            instrumentPositionWrapper.Update(GetPositionQuantity(instrumentPositionWrapper.Instrument.InstrumentId));
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -597,7 +617,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     private void LoadPositionOrderInputs()
     {
         // Step 1: only the Position tab, on an instrument
-        Instrument? instrument = _viewModel.SelectedCreateOrderInstrument;
+        Instrument? instrument = _viewModel.SelectedInstrumentPosition?.Instrument;
         if (!_viewModel.IsPositionMode || instrument == null)
             return;
 
@@ -619,7 +639,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     }
 
     /// One refresh pass, on the timer thread: builds the ladder rows and the Position tab's status line, then posts them and the
-    /// Amend list's refresh to the UI thread.
+    /// Amend list's or the instrument list's refresh to the UI thread.
     private void Refresh()
     {
         // Step 1: the ladder rows of the instrument being entered, or none; its empty book skips the pass, as in LadderWidget
@@ -631,28 +651,69 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         if (activeLadderInstrument != null)
             AddLadderRows(activeLadderInstrument, in marketByPrice64);
 
-        // Step 2: the Position tab's status line; null keeps the last one while a row is being written
-        string? positionOrderStatusText = _viewModel.IsPositionMode && activeLadderInstrument != null ? _context.Primary.NewPositionOrderStatusText(activeLadderInstrument.InstrumentId) : null;
+        // Step 2: the Position tab's status line (null keeps the last one while a row is being written) and ladder marks
+        bool isPositionLadder = _viewModel.IsPositionMode && activeLadderInstrument != null;
+        string? positionOrderStatusText = isPositionLadder ? _context.Primary.NewPositionOrderStatusText(activeLadderInstrument!.InstrumentId) : null;
+        LadderMarks ladderMarks = isPositionLadder ? NewLadderMarks(activeLadderInstrument!.InstrumentId, in marketByPrice64) : default;
 
-        // Step 3: the Amend list, the status line and the ladder, on the UI thread
+        // Step 3: the Amend list or the instrument list's positions, the status line and the ladder, on the UI thread
         Dispatcher.UIThread.Post(() =>
         {
             if (_refreshTimer.IsDisposed)
                 return;
             if (_viewModel.IsAmendMode && (_viewModel.SelectedOrderToAmend != null || OrderCombo.IsDropDownOpen))
                 RefreshActiveOrders(_viewModel.SelectedOrderToAmend?.ClientOrderId ?? 0);
+            if (!_viewModel.IsAmendMode)
+                RefreshInstrumentPositions();
             if (positionOrderStatusText != null)
                 _viewModel.PositionOrderStatusText = positionOrderStatusText;
-            LadderControl.UpdateRows(_renderedLadderRows);
+            LadderControl.UpdateRows(_renderedLadderRows, ladderMarks);
         });
+    }
+
+    /// The typed target as if sent now, with the position and limit the algo would trade it against.
+    private PositionOrderTarget NewTypedPositionOrderTarget(int instrumentId, out int positionQuantity, out int maxPositionQuantity)
+    {
+        positionQuantity = GetPositionQuantity(instrumentId);
+        maxPositionQuantity = _context.Primary.GetRiskLimit(instrumentId).GetReadonlyRef().MaxPositionQuantity;
+        return _viewModel.NewPositionOrderTarget(default, OrderStateStatus.Active);
+    }
+
+    /// The typed target's side still to trade (+1 buys, -1 sells) and its reference now, as the algo computes them; false at the
+    /// target or while that side of the book is empty.
+    private bool TryGetPositionOrderReference(int instrumentId, in MarketByPrice64 marketByPrice64, out int sign, out int referenceTicks)
+    {
+        PositionOrderTarget positionOrderTarget = NewTypedPositionOrderTarget(instrumentId, out int positionQuantity, out int maxPositionQuantity);
+        sign = Math.Sign(positionOrderTarget.GetRemainingQuantity(positionQuantity, maxPositionQuantity));
+        referenceTicks = 0;
+        return sign != 0 && positionOrderTarget.TryGetReferenceTicks(sign, in marketByPrice64, out referenceTicks);
+    }
+
+    /// The Position tab's ladder marks: the reference (a Mid at the true midpoint, in half ticks) and the prices the algo would put
+    /// orders at for the typed target; none at the target or while that side is empty. Timer thread.
+    private LadderMarks NewLadderMarks(int instrumentId, in MarketByPrice64 marketByPrice64)
+    {
+        // Step 1: the algo's own ladder for the typed target, stamped now so before any creep
+        PositionOrderTarget positionOrderTarget = NewTypedPositionOrderTarget(instrumentId, out int positionQuantity, out int maxPositionQuantity);
+        StackList<Target> targets = new(stackalloc Target[s_maxAlgoOrderCount]);
+        positionOrderTarget.NewTargets(positionQuantity, maxPositionQuantity, in marketByPrice64, positionOrderTarget.OrderHeader.NicTimestamp, ref targets);
+        if (targets.Count == 0)
+            return default;
+
+        // Step 2: the reference it pegs to (there is one, as the ladder has orders) and the run of prices they cover
+        int sign = Math.Sign(targets[0].WorkingQuantity);
+        positionOrderTarget.TryGetReferenceTicks(sign, in marketByPrice64, out int referenceTicks);
+        bool isMid = _viewModel.ReferencePriceType == ReferencePriceType.Mid;
+        int referenceHalfTicks = isMid ? marketByPrice64.BestBid.Ticks + marketByPrice64.BestAsk.Ticks : 2 * referenceTicks;   // Why: the mark shows the true mid; the algo's rounded one counts Ticks From
+        int nearestTicks = targets[0].Ticks;
+        int farthestTicks = targets[targets.Count - 1].Ticks;
+        return new LadderMarks(IsShown: true, referenceHalfTicks, sign > 0 ? Side.Buy : Side.Sell, Math.Min(nearestTicks, farthestTicks), Math.Max(nearestTicks, farthestTicks));
     }
 
     /// Adds one row per tick the ladder's height shows, around the book's centre moved by the scroll offset. Timer thread.
     private void AddLadderRows(Instrument instrument, in MarketByPrice64 marketByPrice64)
     {
-        // Step 1: the centre, followed when locked, else scrolled
-        if (_viewModel.IsAutoCenter)
-            _ladderScrollOffset = 0;
+        // Step 1: the centre, moved by the scroll offset
         int centreTicks = SendOrderViewModel.GetCentreTicks(in marketByPrice64) + _ladderScrollOffset;
 
         // Step 2: the ticks the ladder's height shows (24 px rows; 400 px until it is laid out)
@@ -705,16 +766,27 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         _viewModel.SelectedOrderToAmend = _viewModel.ActiveOrders.FirstOrDefault(amendOrderWrapper => amendOrderWrapper.ClientOrderId == selectedClientOrderId);
     }
 
+    /// A ladder click: on the Position tab sets Ticks From to the price's distance from the reference (0 at or past it), else the price.
     private void OnLadderTickSelected(int ticks)
     {
-        _viewModel.TicksInput = ticks;
+        // Step 1: Create and Amend take the price
+        if (!_viewModel.IsPositionMode)
+        {
+            _viewModel.TicksInput = ticks;
+            return;
+        }
+
+        // Step 2: the Position tab takes the distance, when there is a side and a reference
+        Instrument? activeLadderInstrument = _viewModel.ActiveLadderInstrument;
+        if (activeLadderInstrument != null && ContextManager.ServerContext.TryReadMarketByPrice64(activeLadderInstrument.InstrumentId, out MarketByPrice64 marketByPrice64)
+            && TryGetPositionOrderReference(activeLadderInstrument.InstrumentId, in marketByPrice64, out int sign, out int referenceTicks))
+            _viewModel.TicksFrom = Math.Max(0, sign * (referenceTicks - ticks));
     }
 
-    /// Scrolls the ladder unless its centre is locked; the next refresh pass (within 100 ms) draws it.
+    /// Scrolls the ladder; the next refresh pass (within 100 ms) draws it.
     private void OnLadderPointerWheelChanged(object? sender, PointerWheelEventArgs pointerWheelEventArgs)
     {
-        if (!_viewModel.IsAutoCenter)
-            _ladderScrollOffset += (int)pointerWheelEventArgs.Delta.Y;
+        _ladderScrollOffset += (int)pointerWheelEventArgs.Delta.Y;
         pointerWheelEventArgs.Handled = true;
     }
 
@@ -743,7 +815,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
 
     private void OnSendCreateClick(object? sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedCreateOrderInstrument == null || _viewModel.TicksInput == null || _viewModel.QuantityInput == null || _viewModel.QuantityInput == 0)
+        if (_viewModel.SelectedInstrumentPosition == null || _viewModel.TicksInput == null || _viewModel.QuantityInput == null || _viewModel.QuantityInput == 0)
             return;
 
         OrderTarget target = new OrderTarget()
@@ -754,7 +826,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
                 OrderId = new OrderId
                 {
                     ClientId = _context.Manual.Context.ClientId,
-                    InstrumentId = _viewModel.SelectedCreateOrderInstrument.InstrumentId,
+                    InstrumentId = _viewModel.SelectedInstrumentPosition.Instrument.InstrumentId,
                 },
                 Seq = 1,
             },
@@ -804,7 +876,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     private void SendPositionOrderTarget(OrderStateStatus positionOrderTargetStatus)
     {
         // Step 1: the server polls the target's execution channel only once the manual client holds the instrument
-        Instrument? instrument = _viewModel.SelectedCreateOrderInstrument;
+        Instrument? instrument = _viewModel.SelectedInstrumentPosition?.Instrument;
         if (instrument == null)
             return;
         _context.AllocatePositionToManualClient(instrument.InstrumentId);

@@ -6,50 +6,103 @@
 
 	<UserControl.Styles>
 		<StyleInclude Source="avares://Widget/DataGridStyles.axaml"/>
+		<StyleInclude Source="avares://Widget/ButtonStyles.axaml"/>
+		<Style Selector="DataGridRow:nth-child(2n)">
+			<Setter Property="Background" Value="#F0F0F0" />
+		</Style>
+		<Style Selector="DataGrid">
+			<Setter Property="Background" Value="Transparent"/>
+			<Setter Property="AutoGenerateColumns" Value="False"/>
+			<Setter Property="IsReadOnly" Value="True"/>
+			<Setter Property="GridLinesVisibility" Value="All"/>
+			<Setter Property="BorderThickness" Value="1"/>
+			<Setter Property="BorderBrush" Value="Gray"/>
+			<Setter Property="RowBackground" Value="White"/>
+			<Setter Property="HeadersVisibility" Value="Column"/>
+			<Setter Property="CanUserSortColumns" Value="True"/>
+			<Setter Property="CanUserResizeColumns" Value="True"/>
+			<Setter Property="CanUserReorderColumns" Value="True"/>
+			<Setter Property="MinColumnWidth" Value="80"/>
+			<Setter Property="RowHeight" Value="24"/>
+		</Style>
+		<Style Selector="TabItem">
+			<Setter Property="FontSize" Value="12"/>
+			<Setter Property="FontWeight" Value="SemiBold"/>
+			<Setter Property="MinHeight" Value="26"/>
+			<Setter Property="Padding" Value="8,0"/>
+		</Style>
 	</UserControl.Styles>
 
-	<DataGrid x:Name="RiskLimitsGrid"
-			  Background="Transparent"
-			  AutoGenerateColumns="False"
-			  IsReadOnly="True"
-			  GridLinesVisibility="All"
-			  BorderThickness="1"
-			  BorderBrush="Gray"
-			  RowBackground="White"
-			  HeadersVisibility="Column"
-			  CanUserSortColumns="True"
-			  CanUserResizeColumns="True"
-			  CanUserReorderColumns="True"
-			  MinColumnWidth="80"
-			  RowHeight="24">
+	<TabControl x:Name="RiskLimitsTabControl" Padding="0">
 
-		<DataGrid.Styles>
-			<Style Selector="DataGridRow:nth-child(2n)">
-				<Setter Property="Background" Value="#F0F0F0" />
-			</Style>
-		</DataGrid.Styles>
+		<TabItem Header="Limits">
+			<DataGrid x:Name="RiskLimitsGrid">
+				<DataGrid.ContextMenu>
+					<ContextMenu Opened="OnContextMenuOpened" />
+				</DataGrid.ContextMenu>
 
-		<DataGrid.ContextMenu>
-			<ContextMenu Opened="OnContextMenuOpened" />
-		</DataGrid.ContextMenu>
+				<DataGrid.Columns>
+					<DataGridTextColumn Header="ShortSymbol"     Binding="{Binding ShortSymbol}" SortMemberPath="ShortSymbol"           Width="Auto"/>
+					<DataGridTextColumn Header="Symbol"          Binding="{Binding Symbol}" SortMemberPath="Symbol"                Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="InstrumentId"    Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId"          Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="MaxOrderQuantity"     Binding="{Binding MaxOrderQuantity}" SortMemberPath="MaxOrderQuantity"   Width="Auto"/>
+					<DataGridTextColumn Header="MaxPositionQuantity"  Binding="{Binding MaxPositionQuantity}" SortMemberPath="MaxPositionQuantity" Width="Auto"/>
+					<DataGridTextColumn Header="MaxFillsPerSession"   Binding="{Binding MaxFillsPerSession}" SortMemberPath="MaxFillsPerSession"  Width="Auto"/>
+					<DataGridTextColumn Header="Position"                     Binding="{Binding PositionQuantity}" SortMemberPath="PositionQuantity"             Width="Auto"/>
+					<DataGridTextColumn Header="FillsThisSession"             Binding="{Binding FillsThisSession}" SortMemberPath="FillsThisSession"             Width="Auto"/>
+					<DataGridTextColumn Header="WorstWorkingLongQuantity"     Binding="{Binding WorstWorkingLongQuantity}" SortMemberPath="WorstWorkingLongQuantity"     Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="WorstWorkingLongPosition"     Binding="{Binding WorstWorkingLongPosition}" SortMemberPath="WorstWorkingLongPosition"     Width="Auto"/>
+					<DataGridTextColumn Header="WorstWorkingShortQuantity"    Binding="{Binding WorstWorkingShortQuantity}" SortMemberPath="WorstWorkingShortQuantity"    Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="WorstWorkingShortPosition"    Binding="{Binding WorstWorkingShortPosition}" SortMemberPath="WorstWorkingShortPosition"    Width="Auto"/>
+					<DataGridTextColumn Header="WorstWorkingFills"            Binding="{Binding WorstWorkingFills}" SortMemberPath="WorstWorkingFills"            Width="Auto" IsVisible="False"/>
+					<DataGridTextColumn Header="WorstWorkingFillsThisSession" Binding="{Binding WorstWorkingFillsThisSession}" SortMemberPath="WorstWorkingFillsThisSession" Width="Auto"/>
+					<DataGridTextColumn Header="Timestamp"       Binding="{Binding Timestamp}" SortMemberPath="Timestamp"             Width="Auto"/>
+					<DataGridTextColumn Header="File"            Binding="{Binding RiskLimitFileName}" SortMemberPath="RiskLimitFileName"     Width="*" IsVisible="False"/>
+				</DataGrid.Columns>
+			</DataGrid>
+		</TabItem>
 
-		<DataGrid.Columns>
-			<DataGridTextColumn Header="ShortSymbol"     Binding="{Binding ShortSymbol}" SortMemberPath="ShortSymbol"           Width="Auto"/>
-			<DataGridTextColumn Header="Symbol"          Binding="{Binding Symbol}" SortMemberPath="Symbol"                Width="Auto" IsVisible="False"/>
-			<DataGridTextColumn Header="InstrumentId"    Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId"          Width="Auto" IsVisible="False"/>
-			<DataGridTextColumn Header="MaxOrderQuantity"     Binding="{Binding MaxOrderQuantity}" SortMemberPath="MaxOrderQuantity"   Width="Auto"/>
-			<DataGridTextColumn Header="MaxPositionQuantity"  Binding="{Binding MaxPositionQuantity}" SortMemberPath="MaxPositionQuantity" Width="Auto"/>
-			<DataGridTextColumn Header="MaxFillsPerSession"   Binding="{Binding MaxFillsPerSession}" SortMemberPath="MaxFillsPerSession"  Width="Auto"/>
-			<DataGridTextColumn Header="Position"                     Binding="{Binding PositionQuantity}" SortMemberPath="PositionQuantity"             Width="Auto"/>
-			<DataGridTextColumn Header="FillsThisSession"             Binding="{Binding FillsThisSession}" SortMemberPath="FillsThisSession"             Width="Auto"/>
-			<DataGridTextColumn Header="WorstWorkingLongQuantity"     Binding="{Binding WorstWorkingLongQuantity}" SortMemberPath="WorstWorkingLongQuantity"     Width="Auto" IsVisible="False"/>
-			<DataGridTextColumn Header="WorstWorkingLongPosition"     Binding="{Binding WorstWorkingLongPosition}" SortMemberPath="WorstWorkingLongPosition"     Width="Auto"/>
-			<DataGridTextColumn Header="WorstWorkingShortQuantity"    Binding="{Binding WorstWorkingShortQuantity}" SortMemberPath="WorstWorkingShortQuantity"    Width="Auto" IsVisible="False"/>
-			<DataGridTextColumn Header="WorstWorkingShortPosition"    Binding="{Binding WorstWorkingShortPosition}" SortMemberPath="WorstWorkingShortPosition"    Width="Auto"/>
-			<DataGridTextColumn Header="WorstWorkingFills"            Binding="{Binding WorstWorkingFills}" SortMemberPath="WorstWorkingFills"            Width="Auto" IsVisible="False"/>
-			<DataGridTextColumn Header="WorstWorkingFillsThisSession" Binding="{Binding WorstWorkingFillsThisSession}" SortMemberPath="WorstWorkingFillsThisSession" Width="Auto"/>
-			<DataGridTextColumn Header="Timestamp"       Binding="{Binding Timestamp}" SortMemberPath="Timestamp"             Width="Auto"/>
-			<DataGridTextColumn Header="File"            Binding="{Binding RiskLimitFileName}" SortMemberPath="RiskLimitFileName"     Width="*" IsVisible="False"/>
-		</DataGrid.Columns>
-	</DataGrid>
+		<!-- The "!" shows while a request waits and the Limits tab is shown (Refresh sets it) -->
+		<TabItem>
+			<TabItem.Header>
+				<StackPanel Orientation="Horizontal" Spacing="4">
+					<TextBlock Text="Requests"/>
+					<TextBlock x:Name="RequestsWaitingText" Text="!" Foreground="Red" FontWeight="Bold" IsVisible="False"/>
+				</StackPanel>
+			</TabItem.Header>
+
+			<DockPanel>
+				<StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="4" Margin="2">
+					<Button Classes="Green" Content="✓ All" Click="OnApproveAllClick" ToolTip.Tip="Approve every request shown"/>
+					<Button Classes="Red" Content="✗ All" Click="OnDenyAllClick" ToolTip.Tip="Deny every request shown"/>
+				</StackPanel>
+
+				<DataGrid x:Name="RiskLimitRequestsGrid" x:DataType="local:WidgetRiskLimitRequest">
+					<DataGrid.ContextMenu>
+						<ContextMenu Opened="OnContextMenuOpened" />
+					</DataGrid.ContextMenu>
+
+					<DataGrid.Columns>
+						<DataGridTemplateColumn Header="Answer" Width="Auto">
+							<DataGridTemplateColumn.CellTemplate>
+								<DataTemplate x:DataType="local:WidgetRiskLimitRequest">
+									<Grid ColumnDefinitions="*, *" ColumnSpacing="2">
+										<Button Grid.Column="0" Classes="Green" Content="✓" Tag="Approved" Padding="0" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" ToolTip.Tip="Approve"/>
+										<Button Grid.Column="1" Classes="Red" Content="✗" Tag="Denied" Padding="0" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" ToolTip.Tip="Deny"/>
+									</Grid>
+								</DataTemplate>
+							</DataGridTemplateColumn.CellTemplate>
+						</DataGridTemplateColumn>
+						<DataGridTextColumn Header="ShortSymbol"                 Binding="{Binding ShortSymbol}" SortMemberPath="ShortSymbol"                                 Width="Auto"/>
+						<DataGridTextColumn Header="Symbol"                      Binding="{Binding Symbol}" SortMemberPath="Symbol"                                           Width="Auto" IsVisible="False"/>
+						<DataGridTextColumn Header="InstrumentId"                Binding="{Binding InstrumentId}" SortMemberPath="InstrumentId"                               Width="Auto" IsVisible="False"/>
+						<DataGridTextColumn Header="MaxOrderQuantity"            Binding="{Binding MaxOrderQuantity}" SortMemberPath="MaxOrderQuantity"                       Width="Auto"/>
+						<DataGridTextColumn Header="MaxPositionQuantity"         Binding="{Binding MaxPositionQuantity}" SortMemberPath="MaxPositionQuantity"                 Width="Auto"/>
+						<DataGridTextColumn Header="MaxFillsPerSession"          Binding="{Binding MaxFillsPerSession}" SortMemberPath="MaxFillsPerSession"                   Width="Auto"/>
+						<DataGridTextColumn Header="RequestTimestamp"            Binding="{Binding RequestTimestamp}" SortMemberPath="RequestTimestamp"                       Width="*"/>
+					</DataGrid.Columns>
+				</DataGrid>
+			</DockPanel>
+		</TabItem>
+	</TabControl>
 </UserControl>

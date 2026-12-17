@@ -339,9 +339,9 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
 
         // Step 2: allocate, to the GUI client. Why two actions: the instrument alone makes the server open its data feed, so any header can be lit up and laddered from here; a position is what orders and controls on it need. Both idempotent
         WidgetInstrumentHeader? widgetInstrumentHeader = dataGridHit.RowItem as WidgetInstrumentHeader ?? HeadersGrid.SelectedItem as WidgetInstrumentHeader;
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Instrument {widgetInstrumentHeader.Symbol}" : "Allocate Instrument", iconText: "",
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Instrument {widgetInstrumentHeader.Symbol}" : "Allocate Instrument", icon: "",
             () => _context.Manual.OnAllocateInstrument(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Position {widgetInstrumentHeader.Symbol}" : "Allocate Position", iconText: "",
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Position {widgetInstrumentHeader.Symbol}" : "Allocate Position", icon: "",
             () => _context.Manual.OnAllocatePosition(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
 
         // Step 3: order entry and the ladder. Why only when allocated: the ladder needs the instrument's id in this workspace's principal, an order its position

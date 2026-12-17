@@ -13,10 +13,11 @@ $templateDirectories = Get-ChildItem (Join-Path $PSScriptRoot 'Templates') -Dire
 if (Test-Path $buildDirectory) { Remove-Item -Recurse -Force $buildDirectory }
 New-Item -ItemType Directory -Force $buildDirectory | Out-Null
 
-# Step 2: both programs for AVX2, one build node (in parallel two builds of one shared project collide on its obj files). Why AVX2: the
-# box's own build is x86-64-v4 (AVX-512), which stops with an illegal instruction on most desk PCs
+# Step 2: both programs for AVX2, one build node (in parallel two builds of one shared project collide on its obj files), not kept after
+# (a kept node's Avalonia XAML compiler holds Widget's and Provider's Release dll and pdb open, so the next build cannot write them).
+# Why AVX2: the box's own build is x86-64-v4 (AVX-512), which stops with an illegal instruction on most desk PCs
 foreach ($projectName in 'Mirror', 'Workspace') {
-    dotnet publish (Join-Path $solutionDirectory "$projectName\$projectName.csproj") -c Release -r win-x64 -p:IlcInstructionSet=x86-64-v3 -m:1 -o $buildDirectory
+    dotnet publish (Join-Path $solutionDirectory "$projectName\$projectName.csproj") -c Release -r win-x64 -p:IlcInstructionSet=x86-64-v3 -m:1 -nodeReuse:false -o $buildDirectory
     if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: dotnet publish $projectName failed with exit code $LASTEXITCODE; see the output above" }
 }
 
@@ -52,9 +53,10 @@ foreach ($templateDirectory in $templateDirectories) {
 }
 
 # Step 8: the phone app once, its config built in (Phone\MirrorConfig.json: every phone dials the Threadripper's relay). Why this PC's
-# debug key, which a Release build signs with by default: a phone installs a newer APK over the old one only under the same key
+# debug key, which a Release build signs with by default: a phone installs a newer APK over the old one only under the same key. One
+# build node, not kept, as in Step 2
 $phonePublishDirectory = Join-Path $stageDirectory 'Phone'
-dotnet publish (Join-Path $solutionDirectory 'Phone\Phone.csproj') -f net10.0-android -c Release -o $phonePublishDirectory -p:JavaSdkDirectory="$env:LOCALAPPDATA\Android\Jdk" -p:AndroidSdkDirectory="$env:LOCALAPPDATA\Android\Sdk"
+dotnet publish (Join-Path $solutionDirectory 'Phone\Phone.csproj') -f net10.0-android -c Release -m:1 -nodeReuse:false -o $phonePublishDirectory -p:JavaSdkDirectory="$env:LOCALAPPDATA\Android\Jdk" -p:AndroidSdkDirectory="$env:LOCALAPPDATA\Android\Sdk"
 if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: dotnet publish Phone failed with exit code $LASTEXITCODE; see the output above" }
 Copy-Item (Join-Path $phonePublishDirectory 'com.bigaj.hft-Signed.apk') (Join-Path $stageDirectory 'HFT.apk') -Force
 Write-Host "Publish.ps1: $(Join-Path $stageDirectory 'HFT.apk')"

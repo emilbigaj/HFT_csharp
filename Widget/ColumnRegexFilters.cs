@@ -74,11 +74,11 @@ public sealed class ColumnRegexFilters<TRow>
 
         // Step 2: set the filter, clear it, or clear every filter
         bool hasRegex = _regexesByColumn.TryGetValue(column, out Regex? regex);
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem(hasRegex ? $"Filter {column}: /{regex}/ …" : $"Filter {column} (regex)…", iconText: "", async () => await PromptForRegexFilter(column)));
+        contextMenu.Items.Add(WidgetMenus.NewMenuItem(hasRegex ? $"Filter {column}: /{regex}/ …" : $"Filter {column} (regex)…", icon: "", async () => await PromptForRegexFilter(column)));
         if (hasRegex)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem($"Clear {column} filter", iconText: "", () => ClearColumnFilter(column)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem($"Clear {column} filter", icon: "", () => ClearColumnFilter(column)));
         if (_regexesByColumn.Count > 0)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Clear all filters", iconText: "", ClearAllFilters));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Clear all filters", icon: "", ClearAllFilters));
         contextMenu.Items.Add(new Separator());
     }
 

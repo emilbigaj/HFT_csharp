@@ -1,0 +1,25 @@
+<!-- Coloured buttons the widgets share: a white bold symbol or word on green (resume, approve), orange (reduce only) or red (stop, deny,
+     cancel); TitleBar sizes one for a widget's title bar. Why a title bar's panel includes this itself: it is drawn in the frame, outside the widget's styles -->
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+	<Style Selector="Button.Green, Button.Orange, Button.Red">
+		<Setter Property="Foreground" Value="White"/>
+		<Setter Property="FontWeight" Value="Bold"/>
+	</Style>
+	<Style Selector="Button.Green">
+		<Setter Property="Background" Value="#27AE60"/>
+	</Style>
+	<Style Selector="Button.Orange">
+		<Setter Property="Background" Value="#E67E22"/>
+	</Style>
+	<Style Selector="Button.Red">
+		<Setter Property="Background" Value="#DC322F"/>
+	</Style>
+	<Style Selector="Button.TitleBar">
+		<Setter Property="Width" Value="28"/>
+		<Setter Property="Height" Value="28"/>
+		<Setter Property="Padding" Value="0"/>
+		<Setter Property="FontSize" Value="16"/>
+		<Setter Property="HorizontalContentAlignment" Value="Center"/>
+		<Setter Property="VerticalContentAlignment" Value="Center"/>
+	</Style></Styles>

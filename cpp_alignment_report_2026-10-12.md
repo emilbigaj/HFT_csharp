@@ -2517,6 +2517,18 @@ the `Statistic` record before them, are gone. Port this version only.
   the server's name, which it now refuses.
 - **Not lockstep:** text only; deploy with C53's C# publisher.
 
+### P93. SHOULD MIRROR: `PositionOrderTarget` gains `TryGetReferenceTicks` and `GetRemainingQuantity` (C# `Execution/Order.cs`; Spec.md "Position orders"; 2026-12-17)
+
+- **Structure only, no behaviour change.** The pegged ladder's reference step moved out of `NewPeggedTargets` unchanged into
+  `public readonly bool TryGetReferenceTicks(int sign, in MarketByPrice64, out int referenceTicks)` (AggressiveInlining):
+  our side's best price, or for `Mid` `(bestBid + bestAsk + (sign > 0 ? 0 : 1)) >> 1`; false while that side (both, for
+  `Mid`) is empty. `GetRemainingQuantity(position, maxPosition)` is the clipped target less the position; `IsReached` is now
+  `GetRemainingQuantity(...) == 0` and `NewPeggedTargets` Step 1 calls it.
+- **Why:** the C# Send Order widget marks the reference and the ladder's order prices on its ladder from the same two
+  methods the algo calls, so the marks cannot drift from what the algo does.
+- **Measured (C#):** no change: Best 42.14 -> 41.78 ns, Mid 52.16 -> 52.95 ns, 0 B, within run-to-run noise.
+- **Not lockstep:** nothing on a wire or in shared memory.
+
 ---
 
 ## 8. Do not port (C#-only)

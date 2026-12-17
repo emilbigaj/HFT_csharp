@@ -62,6 +62,12 @@ public partial class Workspace : Window, IWidgetHost
         Connect();
 
         InitializeComponent();
+        foreach (WidgetKind widgetKind in Widgets.s_widgetKinds)
+        {
+            MenuItem widgetMenuItem = new() { Header = widgetKind.Name, Tag = widgetKind.TypeKey };
+            widgetMenuItem.Click += OnAddWidgetClick;
+            WidgetsMenuItem.Items.Add(widgetMenuItem);
+        }
 
         Loaded += (_, _) =>
         {
@@ -233,8 +239,8 @@ public partial class Workspace : Window, IWidgetHost
         bool isSimulation = Clock.Mode == ClockMode.Simulation;
         bool isRealtime = Clock.Mode == ClockMode.Realtime;
 
-        SimulationMenuItem.Header = isSimulation ? "✔ Simulation" : "Simulation";
-        RealtimeMenuItem.Header = isRealtime ? "✔ Realtime" : "Realtime";
+        SimulationMenuItem.Icon = isSimulation ? WidgetMenus.NewEmojiIcon("✅") : null;
+        RealtimeMenuItem.Icon = isRealtime ? WidgetMenus.NewEmojiIcon("✅") : null;
         TopBar.Background = isRealtime ? Palette.WorkspaceRealtimeGreen : Palette.WorkspaceSimulationYellow;
     }
 

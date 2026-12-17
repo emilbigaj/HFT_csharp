@@ -35,25 +35,8 @@
 						<MenuItem x:Name="SimulationMenuItem" Header="Simulation" IsEnabled="False"/>
 						<MenuItem x:Name="RealtimeMenuItem" Header="Realtime" IsEnabled="False"/>
 					</MenuItem>
-					<!-- Each Tag is the widget's type key (its class name), which OnAddWidgetClick builds -->
-					<MenuItem Header="_Widgets">
-						<MenuItem Header="Instruments" Tag="InstrumentHeadersWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Chart" Tag="ChartWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Fills" Tag="FillsWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Markouts" Tag="MarkoutsWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Positions" Tag="PositionsWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Orders" Tag="OrdersWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Algos" Tag="AlgoWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Ladder" Tag="LadderWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Send Order" Tag="SendOrderWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Audit Trail" Tag="AuditTrailWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Risk Limits" Tag="RiskLimitsWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Risk Limit Requests" Tag="RiskLimitRequestsWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Message Efficiency" Tag="MessageEfficiencyWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Rate Limits" Tag="RateLimitWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Calendar" Tag="CalendarWidget" Click="OnAddWidgetClick"/>
-						<MenuItem Header="Alerts" Tag="AlertsWidget" Click="OnAddWidgetClick"/>
-					</MenuItem>
+					<!-- Filled from Widgets.s_widgetKinds; each item's Tag is the widget's type key, which OnAddWidgetClick builds -->
+					<MenuItem x:Name="WidgetsMenuItem" Header="_Widgets"/>
 				</Menu>
 				<TextBlock x:Name="TimestampText"
 							DockPanel.Dock="Right"

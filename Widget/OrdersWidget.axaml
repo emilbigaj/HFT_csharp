@@ -8,8 +8,10 @@
         <local:SideToBrushConverter x:Key="SideToBrushConverter"/>
 
 		<StackPanel x:Key="TitleBarButtons" Orientation="Horizontal" Spacing="4" Margin="16,0,0,0">
-			<Button Content="❌" FontFamily="Segoe UI Emoji" Width="28" Height="28" FontSize="17" Padding="0"
-					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+			<StackPanel.Styles>
+				<StyleInclude Source="avares://Widget/ButtonStyles.axaml"/>
+			</StackPanel.Styles>
+			<Button Classes="Red TitleBar" Content="✗"
 					ToolTip.Tip="Cancel All Orders" ToolTip.ShowDelay="1000" Click="OnCancelAllClick" />
 		</StackPanel>
     </UserControl.Resources>

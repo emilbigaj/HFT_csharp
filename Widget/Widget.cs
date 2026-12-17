@@ -224,10 +224,15 @@ public static class DataGridRows
 /// Context-menu items the widgets share. UI thread, cold path.
 public static class WidgetMenus
 {
-    /// An item with an icon glyph that runs onClick.
-    public static MenuItem NewMenuItem(string header, string iconText, Action onClick, bool isEnabled = true)
+    public static readonly FontFamily s_emojiFontFamily = new("Segoe UI Emoji, Noto Color Emoji");   // Why named: the desk's Inter has no emoji, and its fallback drew menu icons black
+
+    /// A menu item's colour emoji icon.
+    public static TextBlock NewEmojiIcon(string emoji) => new() { Text = emoji, FontFamily = s_emojiFontFamily };
+
+    /// An item with an icon, a colour emoji or a control, that runs onClick.
+    public static MenuItem NewMenuItem(string header, object icon, Action onClick, bool isEnabled = true)
     {
-        MenuItem menuItem = new() { Header = header, Icon = new TextBlock { Text = iconText }, IsEnabled = isEnabled };
+        MenuItem menuItem = new() { Header = header, Icon = icon is string emoji ? NewEmojiIcon(emoji) : icon, IsEnabled = isEnabled };
         menuItem.Click += (_, _) => onClick();
         return menuItem;
     }

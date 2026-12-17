@@ -264,7 +264,7 @@ public sealed class MarkoutsWidgetState
     public List<DataGridColumnState> Columns { get; set; } = new();
     public MarkoutView MarkoutView { get; set; }
     public MarkoutGrouping MarkoutGrouping { get; set; }
-    public string? ShortSymbol { get; set; }       // the Instrument box's choice: an instrument's short symbol, or a root; null = saved before any instrument had appeared
+    public string? ShortSymbol { get; set; }       // the Instrument box's choice: an instrument's short symbol, a root, or "All"; null = saved before any instrument had appeared
     public double? MarkoutSeconds { get; set; }    // null = "All"
     public MarkoutValue MarkoutValue { get; set; }
     public MarkoutReference MarkoutReference { get; set; }
@@ -413,7 +413,7 @@ public sealed partial class MarkoutsWidget : UserControl, IWidget, IDisposable
             hasNewChoice |= _instrumentChoices.Add(instrument.ShortSymbol);
         }
 
-        // Step 2: a new choice refills the selectors; the first instrument to appear becomes the selection, so total from the start
+        // Step 2: a new choice refills the selectors; "All" becomes the selection once the first instrument appears, so total from the start
         bool hadInstrument = InstrumentComboBox.SelectedItem != null;
         if (hasNewChoice)
             ShowChoices();
@@ -444,12 +444,12 @@ public sealed partial class MarkoutsWidget : UserControl, IWidget, IDisposable
         AddToGroups([]);
     }
 
-    /// Refills the Instrument box with every instrument seen so far and its root, and the Duration box with "All" and every
-    /// markout duration seen so far, keeping what is selected. An instrument or a root is always selected once there is one.
+    /// Refills the Instrument box with "All" and every instrument seen so far and its root, and the Duration box with "All" and
+    /// every markout duration seen so far, keeping what is selected.
     private void ShowChoices()
     {
         _isShowingChoices = true;
-        ShowChoices(InstrumentComboBox, _instrumentChoices, hasAllChoice: false);
+        ShowChoices(InstrumentComboBox, _instrumentChoices, hasAllChoice: true);
         ShowChoices(MarkoutDurationComboBox, _markoutSecondsChoices, hasAllChoice: true);
         _isShowingChoices = false;
     }
@@ -509,6 +509,7 @@ public sealed partial class MarkoutsWidget : UserControl, IWidget, IDisposable
         MarkoutValue markoutValue = (MarkoutValue)ValueComboBox.SelectedItem!;
         MarkoutReference markoutReference = (MarkoutReference)ReferenceComboBox.SelectedItem!;
         double? selectedMarkoutSeconds = MarkoutDurationComboBox.SelectedItem as double?;
+        bool isAllInstruments = selectedInstrumentChoice == s_allChoices;
 
         // Step 1: the markouts that waited are tried again, then the new ones
         List<SymbolMarkout> retriedSymbolMarkouts = new(_waitingSymbolMarkouts);
@@ -536,14 +537,14 @@ public sealed partial class MarkoutsWidget : UserControl, IWidget, IDisposable
             unmatchedMarkoutKeys.Add(symbolMarkout.MarkoutKey);
         UnmatchedTextBlock.Text = unmatchedMarkoutKeys.Count == 0 ? "" : $"{unmatchedMarkoutKeys.Count:N0} fills unmatched";
 
-        // A markout of the selected instrument, or of an instrument of the selected root, and of the selected duration goes to its group's row, or waits for what it is valued with
+        // A markout of the selected instrument, of an instrument of the selected root, or of any under "All", and of the selected duration goes to its group's row, or waits for what it is valued with
         void AddToGroup(in SymbolMarkout symbolMarkout)
         {
             // Why skipped: an instrument this context does not list has no tick size or multiplier to convert with
             if (!TryGetInstrument(symbolMarkout.Symbol, out Instrument instrument))
                 return;
             Markout markout = symbolMarkout.Markout;
-            bool isOtherInstrument = instrument.ShortSymbol != selectedInstrumentChoice && instrument.Root != selectedInstrumentChoice;
+            bool isOtherInstrument = !isAllInstruments && instrument.ShortSymbol != selectedInstrumentChoice && instrument.Root != selectedInstrumentChoice;
             bool isOtherMarkoutDuration = selectedMarkoutSeconds.HasValue && markout.MarkoutDuration.TotalSeconds != selectedMarkoutSeconds.Value;
             if (isOtherInstrument || isOtherMarkoutDuration)
                 return;

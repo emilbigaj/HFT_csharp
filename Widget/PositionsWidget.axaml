@@ -8,14 +8,14 @@
 		<local:SideToBrushConverter x:Key="SideToBrushConverter"/>
 
 		<StackPanel x:Key="TitleBarButtons" Orientation="Horizontal" Spacing="4" Margin="16,0,0,0">
-			<Button Content="▶" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
-					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+			<StackPanel.Styles>
+				<StyleInclude Source="avares://Widget/ButtonStyles.axaml"/>
+			</StackPanel.Styles>
+			<Button Classes="Green TitleBar" Content="{x:Static local:AlgoStatusIcons.s_resumeText}"
 					ToolTip.Tip="Resume All Algos" ToolTip.ShowDelay="1000" Click="OnResumeAllClick" />
-			<Button Content="⬇" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
-					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+			<Button Classes="Orange TitleBar" Content="{x:Static local:AlgoStatusIcons.s_reduceOnlyText}"
 					ToolTip.Tip="Reduce Only All Algos" ToolTip.ShowDelay="1000" Click="OnReduceOnlyAllClick" />
-			<Button Content="⏹" FontFamily="Segoe UI Emoji" FontSize="19" Width="28" Height="28" Padding="0"
-					HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+			<Button Classes="Red TitleBar" Content="{x:Static local:AlgoStatusIcons.s_stopText}"
 					ToolTip.Tip="Stop All Algos" ToolTip.ShowDelay="1000" Click="OnStopAllClick" />
 			<TextBlock Text="PnL:" Foreground="Black" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip.Tip="Every row's Profit added up"/>
 			<TextBlock x:Name="TotalProfitValue" Text="0.00" FontWeight="Bold" VerticalAlignment="Center"/>

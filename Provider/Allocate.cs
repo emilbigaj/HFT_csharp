@@ -104,6 +104,15 @@ public struct ControlRiskLimit()
     public int MaxPositionQuantity = 0;
     public int MaxFillsPerSession = 0;
 
+    /// A limit row's limits for its instrument, with no client or strategy yet: the sender stamps those.
+    public static ControlRiskLimit FromRiskLimit(in RiskLimit riskLimit) => new()
+    {
+        InstrumentId = riskLimit.InstrumentId,
+        MaxOrderQuantity = riskLimit.MaxOrderQuantity,
+        MaxPositionQuantity = riskLimit.MaxPositionQuantity,
+        MaxFillsPerSession = riskLimit.MaxFillsPerSession,
+    };
+
     /// These limits as an unstamped limit row for the instrument.
     public readonly RiskLimit NewRiskLimit() => new(InstrumentId)
     {

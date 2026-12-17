@@ -139,6 +139,11 @@ here; the reasoning lives here.
   scrolled to the end: the last row's bottom was 16 px under the bar's top before, and is now just above it. A grid
   with no horizontal bar loses nothing: that row is then 0 px high. A new grid widget includes this file, not the
   Fluent one.
+- **DataGrid headers (2026-12-17).** The same file sets `DataGridSortIconMinWidth` to 0 and the header padding to
+  12,0,12,0 (was 12,0,0,0). Why: the theme kept a 32 px slot for the sort arrow at the right of every header, sorted or
+  not, which the user saw as dead space ("remove that dead space") and which cut names short (Risk Limit Requests'
+  "MaxOrderQua…"). The right gap equals the left (the user: "make the dead space equal on the left and the right, where the
+  left is the good reference"); a sorted column's arrow takes its own width inside them.
 - **Alerts widget (2026-12-09).** `AlertsWidget` lists today's alerts (by UTC date, the day `AlertWriter` files them under),
   newest first by alert time. It reads `Alerts/<yyyy-MM-dd>.alert` in two folders: the principal's, which holds its algo's
   alerts, and this GUI's own `<principal>_GUI<n>`, which holds the GUI's own (a server raises none). Every second it reads
@@ -762,8 +767,11 @@ order that races a stop is refused `AlgoIsStopped` at the server.
     discarded, on every pass, and after the switch's cancels a reduce-only algo sent nothing at all.
   - Turning a switch to ReduceOnly cancels the algo orders it governs at once, as a Stop does (`Server.CancelAlgoOrders`):
     a working order could otherwise still grow the position. The algo sends again what the room allows on its next tick.
-  - Manual orders are never checked: they are how an operator gets out. The Positions widget sets it per row or for all rows
-    (⬇, beside ▶ and ⏹). At startup a strategy's switch is Stopped in realtime and the master Live, whatever the file says.
+  - Manual orders are never checked: they are how an operator gets out. The Positions widget sets it per row, for the rows
+    selected with Ctrl or Shift (right-click one of them: "Stop 3 Algos" and so on, since 2026-12-17), or for all rows (▼,
+    beside ▶ and ■, Unicode from `AlgoStatusIcons` so the title bar and every menu show the same symbols). The title-bar buttons
+    stay All: a click on a row also selects it, and Stop must stop everything every time. At startup a strategy's switch is
+    Stopped in realtime and the master Live, whatever the file says.
 - A strategy workspace's Stop/Resume turns its strategy's switch, as before. A server workspace's turns the master: its
   control carries strategy 0, and `Server.OnControlAlgoStatus` writes the server row only, never a strategy's (the
   ServerStrategy has no algo, so strategy 0's own status means nothing). Stop All in a server workspace stops every algo.
@@ -1416,8 +1424,9 @@ until someone cancelled it).
   - The state row is written only when its revision or status changes.
 - **The ladder (`Pegged`).**
   - Remaining = target − position; its sign is the side.
-  - The reference is our side's best price (a buy pegs to the best bid, a sell to the best ask), or for `Mid` the mid rounded
-    away from crossing. While that side of the book (both sides, for `Mid`) is empty, the algo sends nothing.
+  - The reference (`TryGetReferenceTicks`) is our side's best price (a buy pegs to the best bid, a sell to the best ask), or
+    for `Mid` the mid rounded away from crossing. While that side of the book (both sides, for `Mid`) is empty, the algo sends
+    nothing.
   - The nearest level is `max(0, TicksFrom − elapsed / CreepInterval)` ticks from the reference, where elapsed counts from the
     target's `NicTimestamp`. So an edit, which the server stamps again, restarts the creep.
   - `QuantityPerLevel` lots go at each tick further out, and the last level holds the rest. The ladder stops at the list's
@@ -1430,6 +1439,27 @@ until someone cancelled it).
   - On opening, the tab shows the working target to amend; with none, it fills the target with the position now, so a stray
     Send changes nothing.
   - Exit Position sets the target to 0. Send Target sends it `Active`; Cancel Target sends it `Done`.
+  - The Create and Position tabs' instrument list reads "Symbol | Pos: quantity", the principal's position now (the user: "like
+    when amending order"), as the Amend list reads "Symbol | Px: price  Qty: quantity"; each refresh pass (100 ms) updates the
+    numbers in place, so the selection stays. The selected instrument is bold in the box; the open list's lines stay normal.
+  - Layout: Target and Per Level side by side over Ticks From and Creep (s); then Reference beside the status line; then Exit
+    Position, Send Target and Cancel Target in one row. The free height is shared evenly above, between and below the rows
+    (the user: "evenly fill the empty space"). Narrower than 340 pixels (a phone, beside the 170-pixel ladder) the same grid
+    puts each label above its input and the button words may wrap: one layout, a `ContainerQuery` on the form. A
+    one-setting-per-row layout for the phone was tried on 2026-12-17 and reverted the same day ("we discussed this before").
+  - The ladder beside the tab shows the typed target as the algo would trade it if sent now (before any creep), from the
+    algo's own `NewTargets` and `TryGetReferenceTicks`. The reference is a border round its price in the price column, in the
+    side's colour (bid blue buying, ask purple selling); a `Mid` whose true mid falls between two prices (an odd spread) is
+    instead a line on their shared edge, across the price column only. Every price the ladder would put an order at has its bid
+    cell (buying) or ask cell (selling) in a lighter shade of that cell's colour. A
+    click sets Ticks From to the clicked price's distance from the algo's reference, 0 at or past it; Create and Amend still
+    take the clicked price. At the target, or with that side of the book empty, there are no marks and a click does nothing.
+  - Example: YM bid 47,596, ask 47,600, buying 4 at 1 per level, 3 ticks from. `Best`: a border on 47,596 and the bid cells of
+    47,593 to 47,590 shaded; a click on 47,594 sets Ticks From 2. `Mid`: a border on 47,598, orders 47,595 to 47,592. With bid
+    47,599: the line falls between 47,599 and 47,600, while the algo's mid, rounded down for a buy, is 47,599, so the orders
+    are 47,596 to 47,593.
+  - The ladder has no centre lock (the ➖ toggle was removed on 2026-12-17, the user: "completely remove this button"): the
+    wheel scrolls it and a middle click centres it.
   - The status line reads both rows: no target; sent and waiting for the algo (shown for as long as the strategy is not
     running); working, as "#N: buys K to position T" (K the lots still to trade, T the clipped target; "sells" when the position
     is above it); done at the target, the strategy trades; cancelled.
@@ -2652,6 +2682,11 @@ dialling out needs no inbound rule at TNS; a desk dialling the box needs none at
   its own latency, and 0 or more a synced link. That is the ceiling: a fifth state wants a row of its own rather than
   another sentinel. A desk Workspace sees "Initializing…" only on a re-snapshot, never at a cold start: the Remote Mirror's
   `ServerSocket` does not listen until its first heartbeat, so no Workspace can be open during the very first snapshot.
+- **The link is compressed (2026-12-17).** Each direction of a `TcpLink` runs through a zlib stream at its fastest level.
+  The first snapshot is mostly empty rows: the 51 MB instrument table is 2.4 MB compressed (22x, gzip -1 on the box,
+  0.14 s), so a snapshot over a WAN at about 85–190 KB/s takes seconds, not the 4.5 minutes it took. The writer's flush
+  is a zlib sync flush, so a packet still leaves at once and a `Pong` times the link as before (loopback ping-pong unchanged
+  within noise). An old and a new Mirror cannot talk: every Mirror on a link updates together.
 - **Folder sync (2026-10-21).** Each desk keeps a byte-for-byte copy, at the same relative paths under its `Data`, of every
   file in the folders of the Workspaces open on it: each GUI's principal (the server for a server workspace, the strategy
   for a strategy workspace) and the GUI's own folder (its stand-in's audit), everything except `Workspaces` folders, which
@@ -2972,7 +3007,8 @@ relay: it dials a relay desk (see "Relay") exactly as a desk dials, and to the b
   Mirror and opens a `RemoteClient`, and the widgets are the desk's over the same `WorkspaceContext`.
 - **One view, one widget at a time** (a phone has no windows): the bar shows the clock and the link's latency (the desk's
   rule, `Widget.LatencyText`), a view picker names the principal, and a widget picker names the row-fed widgets (Orders, Positions, Instrument Headers, Risk Limits,
-  Message Efficiency, Rate Limits; built by `Widgets.NewWidget`, the desk's table) and the Ladder, which picks its
+  Message Efficiency, Rate Limits; built by `Widgets.NewWidget`, the desk's table; named as the desk's Widgets menu names them,
+  one list for both, `Widgets.s_widgetKinds`, since 2026-12-17), Send Order, and the Ladder, which picks its
   instrument as every ladder does (a picker in its header lists the primary client's instruments, refreshed when opened:
   `LadderWidget.FillInstrumentPicker`). A ladder also opens from Instrument Headers' menu (a long press is the phone's right-click; the ladder's own menu answers
   the Holding gesture too) and Send Order from either, as on a desk: `PhoneView` is the `IWidgetHost` (`AddToHost` finds the nearest host above a widget, a desk's
@@ -3341,9 +3377,11 @@ called, as every dated file's is. A simulation wipes the folder at start with th
 now looks into subfolders).
 
 **The GUI.** `MarkoutsWidget` reads every symbol's `.markout` files and shows one instrument at a time, or every
-instrument of one root together (see "A root in the Instrument box" below): the Instrument box always has a selection
-and offers no "All", because ticks of different products do not add up. For that selection it totals by group and
-markout duration.
+instrument of one root together (see "A root in the Instrument box" below), or every instrument under "All" (2026-12-17,
+the user: "be able to select All includes all instruments to the strategy"; before, no "All", because ticks of different
+products do not add up). "All" is the box's first choice and a new widget's selection. Under it USD is exact, each fill
+converted with its own instrument's multiplier, and Ticks averages each fill's markout in its own instrument's ticks, so
+read USD when the products differ. For that selection it totals by group and markout duration.
 Each row shows fills, quantity, Ticks (the quantity-weighted average markout, per contract), USD (the same average in
 dollars, see "USD per contract" below), T-test, Samples and R2 (see "R2" below). Ticks Total and USD Total, the sums the
 two are averaged from, are hidden by default. Mean and StdDev are quantity-weighted too and hidden by default: Mean is Ticks, and StdDev is
@@ -3442,7 +3480,7 @@ at -20 µs: NQ Dec25 920 fills, quantity 1,020, 1.174 ticks, USD Total 5,985.00;
 ticks, USD Total 5,462.50; root NQ 1,115 fills, quantity 1,264, 1.811 ticks, USD Total 11,447.50 (the USD column, per
 contract since 2026-11-30, reads 5.868, 22.387 and 9.057). At 15 m the two have 3 and 24
 samples and the root 26. Three things follow. A new widget starts on the root of the first symbol whose markouts
-arrive (before: on that contract); with one contract per root the rows are the same. A root shows the contracts the
+arrive (before: on that contract; since 2026-12-17 on "All"); with one contract per root the rows are the same. A root shows the contracts the
 context lists now: an expired contract's markouts are still left out (see the limits below), so a root does not yet
 reach back across a roll. Grouped by Fill under a root, a row does not say which contract the fill was in. Tested
 2026-11-25 off-screen on the real widget against a scratch one-day simulation that trades NQ Dec25 and NQ Mar26 beside
@@ -3946,10 +3984,19 @@ permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets
 - The Risk Limits widget's row menu has "Request RiskLimit" under "Edit RiskLimit": the same dialog, the request built
   from its result by `ControlRiskLimit.NewRiskLimitRequest()`. `OnControlRiskLimit` and an approval share
   `SetRiskLimit(strategyId, in RiskLimit)`, fed by `ControlRiskLimit.NewRiskLimit()` and by the waiting row.
-- The Risk Limit Requests widget lists the principal's waiting requests on the rows Risk Limits lists
+- The Risk Limits widget's Requests tab lists the principal's waiting requests on the rows its Limits tab lists
   (`Primary.PositionIds`), refreshed every 250 ms: a strategy workspace its strategy's, a server workspace the firm's.
-  Each row shows the limits now beside the limits asked for, with ✓ and ✗; ✓ All and ✗ All above the grid answer every
-  row shown. The row buttons sit in a cell template, and their clicks bubble to one handler on the grid.
+  Each row shows only the limits asked for, with a white ✓ on green and ✗ on red (the limits now are on the Limits tab: the
+  user found the two side by side "too confusing", 2026-12-17); ✓ All and ✗ All above the grid answer every
+  row shown. The row buttons sit in a cell template, and their clicks bubble to one handler on the grid. While a request
+  waits and the Limits tab is shown, the Requests tab's header shows a red "!". Import Requests (right-click anywhere on
+  Limits, then Files… or Folder…) sends a request per picked `.risklimit` file, or per one directly in the picked folder:
+  the file name is the symbol, matched to a Limits row, and its last line, as the server loads it, is the limits asked for.
+  The pickers open in the principal's directory: a strategy workspace's strategy folder, a server workspace's server folder.
+  The file's InstrumentId is not used (another server numbers its instruments its own way); a file whose symbol is no
+  row, or an empty file, is skipped without a word. Desk only: Android's pickers give no folder path. Until 2026-12-17 the requests were a
+  widget of their own (Risk Limit Requests); the user merged the two, and one refresh pass now fills both tabs. A saved
+  layout that names the old widget opens without it.
 - Accepted: a waiting request is not reloaded after a server restart; the strategy asks again. Every request and answer
   is in the sending GUI's audit. Two requests on one row stamped in the same nanosecond would share a stamp, so an
   answer to the first would answer the second; that needs a simulation whose clock does not move between them.

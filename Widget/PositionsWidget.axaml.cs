@@ -4,9 +4,12 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
+using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Threading;
 using Data;
 using Execution;
@@ -59,6 +62,23 @@ public sealed class WidgetPosition : INotifyPropertyChanged
     }
 }
 
+/// The algo switch's symbols: resume ▶, reduce only ▼, stop ■, as text, not emoji (U+FE0E), so they take a colour. The title bar
+/// shows them white on its coloured buttons, the menus in the same colours, so a status looks the same everywhere. UI thread; cold path.
+public static class AlgoStatusIcons
+{
+    public const string s_resumeText = "▶︎";
+    public const string s_reduceOnlyText = "▼︎";
+    public const string s_stopText = "■";
+
+    /// A menu item's icon: the status's symbol in its title-bar button's colour (ButtonStyles.axaml's).
+    public static Control NewIcon(AlgoStatus algoStatus) => new TextBlock
+    {
+        Text = algoStatus switch { AlgoStatus.Live => s_resumeText, AlgoStatus.ReduceOnly => s_reduceOnlyText, _ => s_stopText },
+        Foreground = new ImmutableSolidColorBrush(algoStatus switch { AlgoStatus.Live => Palette.SafeGreen, AlgoStatus.ReduceOnly => Palette.CautionOrange, _ => Palette.SolRed }),
+        FontSize = 15,
+    };
+}
+
 /// Lists the primary client's position on each allocated instrument, with algo stop, reduce only and resume, order entry, a
 /// position order and a ladder on right-click, and Resume/Reduce Only/Stop All in the title bar. The rows are refreshed on a timer thread and applied
 /// on the UI thread. Cold path (GUI).
@@ -99,8 +119,8 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         _refreshTimer = new WidgetRefreshTimer(nameof(PositionsWidget), 100, Refresh);
     }
 
-    /// Fills the grid's right-click menu: the all-algo items and column toggles on a header, the position's items on a row,
-    /// the all-algo items elsewhere.
+    /// Fills the grid's right-click menu: the all-algo items and column toggles on a header, the selection's algo items on a row
+    /// that is one of several selected (Ctrl or Shift), the position's items on any other row, the all-algo items elsewhere.
     private void OnContextMenuOpened(object? sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu contextMenu)
@@ -115,18 +135,39 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
             contextMenu.AddColumnVisibilityMenuItems(PositionsGrid);
         }
         else if (dataGridHit.RowItem is WidgetPosition widgetPosition)
-            AddPositionMenuItems(contextMenu, widgetPosition);
+        {
+            bool isInMultipleSelection = PositionsGrid.SelectedItems.Count > 1 && PositionsGrid.SelectedItems.Contains(widgetPosition);
+            if (isInMultipleSelection)
+                AddSelectedAlgoStatusMenuItems(contextMenu, new List<WidgetPosition>(PositionsGrid.SelectedItems.OfType<WidgetPosition>()));
+            else
+                AddPositionMenuItems(contextMenu, widgetPosition);
+        }
         else
             AddAllAlgoStatusMenuItems(contextMenu);
     }
 
-    /// Stop All Algos, Reduce Only All Algos and Resume All Algos.
+    /// Stop All Algos, Reduce Only All Algos and Resume All Algos. Why Rows: only the UI thread writes it, so a click mid-refresh sees a whole list
     private void AddAllAlgoStatusMenuItems(ContextMenu contextMenu)
     {
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Stop All Algos", "⏹", () => PerformChangeAllAlgoStatus(AlgoStatus.Stopped)));
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Reduce Only All Algos", "⬇", () => PerformChangeAllAlgoStatus(AlgoStatus.ReduceOnly)));
-        contextMenu.Items.Add(WidgetMenus.NewMenuItem("Resume All Algos", "▶", () => PerformChangeAllAlgoStatus(AlgoStatus.Live)));
+        contextMenu.Items.Add(NewAlgoStatusMenuItem("Stop All Algos", AlgoStatus.Stopped, Rows));
+        contextMenu.Items.Add(NewAlgoStatusMenuItem("Reduce Only All Algos", AlgoStatus.ReduceOnly, Rows));
+        contextMenu.Items.Add(NewAlgoStatusMenuItem("Resume All Algos", AlgoStatus.Live, Rows));
     }
+
+    /// The selection's title and its Stop, Reduce Only and Resume, each for every selected position.
+    private void AddSelectedAlgoStatusMenuItems(ContextMenu contextMenu, List<WidgetPosition> selectedWidgetPositions)
+    {
+        int selectedCount = selectedWidgetPositions.Count;
+        contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem($"{selectedCount} positions"));
+        contextMenu.Items.Add(new Separator());
+        contextMenu.Items.Add(NewAlgoStatusMenuItem($"Stop {selectedCount} Algos", AlgoStatus.Stopped, selectedWidgetPositions));
+        contextMenu.Items.Add(NewAlgoStatusMenuItem($"Reduce Only {selectedCount} Algos", AlgoStatus.ReduceOnly, selectedWidgetPositions));
+        contextMenu.Items.Add(NewAlgoStatusMenuItem($"Resume {selectedCount} Algos", AlgoStatus.Live, selectedWidgetPositions));
+    }
+
+    /// The item that sets the switch on each of these positions, under the status's title-bar symbol.
+    private MenuItem NewAlgoStatusMenuItem(string header, AlgoStatus targetAlgoStatus, IReadOnlyList<WidgetPosition> widgetPositions) =>
+        WidgetMenus.NewMenuItem(header, AlgoStatusIcons.NewIcon(targetAlgoStatus), () => PerformChangeAlgoStatus(widgetPositions, targetAlgoStatus));
 
     /// The position's title, its algo's switch, order entry and the ladder.
     private void AddPositionMenuItems(ContextMenu contextMenu, WidgetPosition widgetPosition)
@@ -135,11 +176,11 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetPosition.ShortSymbol));
         contextMenu.Items.Add(new Separator());
         if (widgetPosition.AlgoStatus != AlgoStatus.Stopped)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Stop Algo", "⏹", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.Stopped)));
+            contextMenu.Items.Add(NewAlgoStatusMenuItem("Stop Algo", AlgoStatus.Stopped, [widgetPosition]));
         if (widgetPosition.AlgoStatus != AlgoStatus.ReduceOnly)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Reduce Only", "⬇", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.ReduceOnly)));
+            contextMenu.Items.Add(NewAlgoStatusMenuItem("Reduce Only", AlgoStatus.ReduceOnly, [widgetPosition]));
         if (widgetPosition.AlgoStatus != AlgoStatus.Live)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Resume Algo", "▶", () => PerformChangeAlgoStatus(widgetPosition, AlgoStatus.Live)));
+            contextMenu.Items.Add(NewAlgoStatusMenuItem("Resume Algo", AlgoStatus.Live, [widgetPosition]));
 
         // Step 2: order entry
         contextMenu.Items.Add(new Separator());
@@ -151,7 +192,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
 
         // Step 3: a transfer between books, which only a server workspace sees
         if (_context.Primary is ServerContext serverContext)
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Transfer Position…", "⇄", () => _ = TransferPosition(serverContext, widgetPosition)));
+            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Transfer Position…", "↔️", () => _ = TransferPosition(serverContext, widgetPosition)));
 
         // Step 4: the ladder, and the equity curve the strategy records (greyed in a server workspace, which records none)
         contextMenu.Items.Add(new Separator());
@@ -203,18 +244,19 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    /// Stops, reduces or resumes the algo of every position the grid shows. Why Rows: only the UI thread writes it, so a click mid-refresh sees a whole list
-    private void PerformChangeAllAlgoStatus(AlgoStatus targetAlgoStatus)
+    /// Stops, reduces or resumes the algo of each of these positions: every row for the All items and buttons, the selected rows for the selection's menu.
+    private void PerformChangeAlgoStatus(IReadOnlyList<WidgetPosition> widgetPositions, AlgoStatus targetAlgoStatus)
     {
-        foreach (WidgetPosition widgetPosition in Rows)
+        foreach (WidgetPosition widgetPosition in widgetPositions)
             PerformChangeAlgoStatus(widgetPosition, targetAlgoStatus);
     }
 
-    public void OnStopAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.Stopped);
+    // Why Rows: only the UI thread writes it, so a click mid-refresh sees a whole list
+    public void OnStopAllClick(object? sender, RoutedEventArgs e) => PerformChangeAlgoStatus(Rows, AlgoStatus.Stopped);
 
-    public void OnReduceOnlyAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.ReduceOnly);
+    public void OnReduceOnlyAllClick(object? sender, RoutedEventArgs e) => PerformChangeAlgoStatus(Rows, AlgoStatus.ReduceOnly);
 
-    public void OnResumeAllClick(object? sender, RoutedEventArgs e) => PerformChangeAllAlgoStatus(AlgoStatus.Live);
+    public void OnResumeAllClick(object? sender, RoutedEventArgs e) => PerformChangeAlgoStatus(Rows, AlgoStatus.Live);
 
     /// Adds a row for each instrument newly allocated to the primary client, refreshes every row and posts them to the grid with
     /// their total profit, total realized profit and total floating profit in the title bar. Timer thread.

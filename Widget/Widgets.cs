@@ -7,10 +7,37 @@ using Tools;
 
 namespace Widget;
 
+/// One widget a GUI head offers: the name its menu or picker shows, its type key (its class name, as a saved layout names it), and
+/// whether the phone offers it (a widget fed by rows alone; one that reads the box's files has none there).
+public readonly record struct WidgetKind(string Name, string TypeKey, bool IsOnPhone)
+{
+    public override string ToString() => Name;   // Why: a picker shows its items by ToString
+}
+
 /// What every head of the GUI (a desk Workspace window, the phone's view) builds or shows the same way: a widget from its type key,
 /// a profit figure on a text block, and the latency text beside the clock. UI thread; cold path.
 public static class Widgets
 {
+    /// Every widget, in the desk's Widgets menu order; the phone offers those IsOnPhone.
+    public static readonly WidgetKind[] s_widgetKinds =
+    [
+        new("Instruments", nameof(InstrumentHeadersWidget), IsOnPhone: true),
+        new("Chart", nameof(ChartWidget), IsOnPhone: false),
+        new("Fills", nameof(FillsWidget), IsOnPhone: false),
+        new("Markouts", nameof(MarkoutsWidget), IsOnPhone: false),
+        new("Positions", nameof(PositionsWidget), IsOnPhone: true),
+        new("Orders", nameof(OrdersWidget), IsOnPhone: true),
+        new("Algos", nameof(AlgoWidget), IsOnPhone: true),
+        new("Ladder", nameof(LadderWidget), IsOnPhone: true),
+        new("Send Order", nameof(SendOrderWidget), IsOnPhone: true),
+        new("Audit Trail", nameof(AuditTrailWidget), IsOnPhone: false),
+        new("Risk Limits", nameof(RiskLimitsWidget), IsOnPhone: true),
+        new("Message Efficiency", nameof(MessageEfficiencyWidget), IsOnPhone: true),
+        new("Rate Limits", nameof(RateLimitWidget), IsOnPhone: true),
+        new("Calendar", nameof(CalendarWidget), IsOnPhone: true),
+        new("Alerts", nameof(AlertsWidget), IsOnPhone: false),
+    ];
+
     /// Writes this profit on a widget's text block: the figure to two decimals, green above zero and red below.
     public static void ShowProfit(TextBlock textBlock, double profit)
     {
@@ -31,7 +58,6 @@ public static class Widgets
         nameof(SendOrderWidget) => new SendOrderWidget(workspaceContext),
         nameof(InstrumentHeadersWidget) => new InstrumentHeadersWidget(workspaceContext),
         nameof(RiskLimitsWidget) => new RiskLimitsWidget(workspaceContext),
-        nameof(RiskLimitRequestsWidget) => new RiskLimitRequestsWidget(workspaceContext),
         nameof(MessageEfficiencyWidget) => new MessageEfficiencyWidget(workspaceContext),
         nameof(RateLimitWidget) => new RateLimitWidget(workspaceContext),
         nameof(CalendarWidget) => new CalendarWidget(workspaceContext),

@@ -686,9 +686,13 @@ public struct PositionOrderTarget()
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly int GetTargetPositionQuantity(int maxPositionQuantity) => Math.Clamp(TargetPositionQuantity, -maxPositionQuantity, maxPositionQuantity);
 
+    /// The signed lots still to trade to the target within the limit: positive buys, negative sells, 0 at it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly int GetRemainingQuantity(int positionQuantity, int maxPositionQuantity) => GetTargetPositionQuantity(maxPositionQuantity) - positionQuantity;
+
     /// True once the position stands at the target within the limit: the order ends and the strategy trades again.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly bool IsReached(int positionQuantity, int maxPositionQuantity) => positionQuantity == GetTargetPositionQuantity(maxPositionQuantity);
+    public readonly bool IsReached(int positionQuantity, int maxPositionQuantity) => GetRemainingQuantity(positionQuantity, maxPositionQuantity) == 0;
 
     /// The algo's state for this revision, with this status, written at this time.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -718,20 +722,14 @@ public struct PositionOrderTarget()
     private readonly void NewPeggedTargets(int positionQuantity, int maxPositionQuantity, in MarketByPrice64 marketByPrice64, Timestamp now, ref StackList<Target> targets)
     {
         // Step 1: the side and size still to trade, to the target within the limit
-        int remainingQuantity = GetTargetPositionQuantity(maxPositionQuantity) - positionQuantity;
+        int remainingQuantity = GetRemainingQuantity(positionQuantity, maxPositionQuantity);
         if (remainingQuantity == 0)
             return;
         int sign = Math.Sign(remainingQuantity);
 
-        // Step 2: the reference: our side's best price, or the mid rounded away from crossing
-        bool isMid = ReferencePriceType == ReferencePriceType.Mid;
-        bool hasReference = isMid ? marketByPrice64.BidsCount > 0 && marketByPrice64.AsksCount > 0
-                                  : sign > 0 ? marketByPrice64.BidsCount > 0 : marketByPrice64.AsksCount > 0;
-        if (!hasReference)
+        // Step 2: the reference
+        if (!TryGetReferenceTicks(sign, in marketByPrice64, out int referenceTicks))
             return;
-        int bestBidTicks = marketByPrice64.BestBid.Ticks;
-        int bestAskTicks = marketByPrice64.BestAsk.Ticks;
-        int referenceTicks = isMid ? (bestBidTicks + bestAskTicks + (sign > 0 ? 0 : 1)) >> 1 : sign > 0 ? bestBidTicks : bestAskTicks;
 
         // Step 3: the nearest level: one tick closer each CreepInterval since acceptance, never past the reference
         int nearestTicksFrom = Math.Max(0, TicksFrom - (int)((now - OrderHeader.NicTimestamp) / CreepInterval));
@@ -744,6 +742,25 @@ public struct PositionOrderTarget()
             targets.Add(new Target(referenceTicks - sign * (nearestTicksFrom + levelIndex), sign * levelQuantity));
             remainingAbsQuantity -= levelQuantity;
         }
+    }
+
+    /// The reference a ladder on this side (sign +1 buys, -1 sells) pegs to: our side's best price, or the mid rounded away from
+    /// crossing; false while that side is empty. Called by the algo (hot) and the order widget's ladder marks (cold).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetReferenceTicks(int sign, in MarketByPrice64 marketByPrice64, out int referenceTicks)
+    {
+        bool isMid = ReferencePriceType == ReferencePriceType.Mid;
+        bool hasReference = isMid ? marketByPrice64.BidsCount > 0 && marketByPrice64.AsksCount > 0
+                                  : sign > 0 ? marketByPrice64.BidsCount > 0 : marketByPrice64.AsksCount > 0;
+        if (!hasReference)
+        {
+            referenceTicks = 0;
+            return false;
+        }
+        int bestBidTicks = marketByPrice64.BestBid.Ticks;
+        int bestAskTicks = marketByPrice64.BestAsk.Ticks;
+        referenceTicks = isMid ? (bestBidTicks + bestAskTicks + (sign > 0 ? 0 : 1)) >> 1 : sign > 0 ? bestBidTicks : bestAskTicks;
+        return true;
     }
 
     public override string ToString() => Json.Serialize(this);

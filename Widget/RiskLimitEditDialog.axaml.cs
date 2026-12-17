@@ -7,11 +7,9 @@ using Tools;
 
 namespace Widget;
 
-/// <summary>
 /// Edits the quantity limits of a single RiskLimit. Seeded with the live limit for display and
 /// closes with a ControlRiskLimit request (config fields only) on confirm, or null on cancel. The
-/// server owns the row: it applies the request in place and stamps the timestamp.
-/// </summary>
+/// server owns the row: it applies the request in place and stamps the timestamp. UI thread; cold path.
 public partial class RiskLimitEditDialog : Window
 {
     private ControlRiskLimit _controlRiskLimit;
@@ -23,13 +21,7 @@ public partial class RiskLimitEditDialog : Window
 
     public RiskLimitEditDialog(string symbol, RiskLimit riskLimit) : this()
     {
-        _controlRiskLimit = new ControlRiskLimit
-        {
-            InstrumentId = riskLimit.InstrumentId,
-            MaxOrderQuantity = riskLimit.MaxOrderQuantity,
-            MaxPositionQuantity = riskLimit.MaxPositionQuantity,
-            MaxFillsPerSession = riskLimit.MaxFillsPerSession,
-        };
+        _controlRiskLimit = ControlRiskLimit.FromRiskLimit(in riskLimit);
         SymbolText.Text = symbol;
         MaxOrderQuantityInput.Text = riskLimit.MaxOrderQuantity.ToString();
         MaxPositionQuantityInput.Text = riskLimit.MaxPositionQuantity.ToString();

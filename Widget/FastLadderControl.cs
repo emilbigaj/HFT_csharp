@@ -7,6 +7,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using Avalonia.Media.TextFormatting;
+using Side = Data.Side;
 
 namespace Widget;
 
@@ -66,6 +67,15 @@ public sealed class RenderedLadderRow
         BuyOrderId = 0;
         SellOrderId = 0;
     }
+}
+
+/// The Position tab's marks on the ladder: the reference, in half ticks so a Mid can fall between two prices (a border round a
+/// price, a line between two), and the prices the algo would put orders at, a run of ticks whose bid (buying) or ask (selling)
+/// cells are highlighted; none when IsShown is false. UI; cold path.
+public readonly record struct LadderMarks(bool IsShown, int ReferenceHalfTicks, Side OrderSide, int LowestOrderTicks, int HighestOrderTicks)
+{
+    /// True when the algo would put an order at this price.
+    public bool IsOrderTicks(int ticks) => IsShown && ticks >= LowestOrderTicks && ticks <= HighestOrderTicks;
 }
 
 public sealed class LadderRightClickEventArgs : EventArgs
@@ -263,8 +273,12 @@ public sealed class FastLadderControl : Control
         }
     }
 
-    public void UpdateRows(List<RenderedLadderRow> newRowsBuffer)
+    private LadderMarks _ladderMarks;   // drawn over the rows; default (none) unless a Send Order Position tab sets them
+
+    /// Hands the ladder this pass's rows and marks (none by default) and redraws it.
+    public void UpdateRows(List<RenderedLadderRow> newRowsBuffer, LadderMarks ladderMarks = default)
     {
+        _ladderMarks = ladderMarks;
         _rows.Clear();
         _rows.AddRange(newRowsBuffer);
         RecalculatePriceWidth();
@@ -405,10 +419,15 @@ public sealed class FastLadderControl : Control
             if (!IsCompactMode && !string.IsNullOrEmpty(row.MyBuyQty))
                 context.FillRectangle(Palette.WorkActiveWhite, new Rect(xMyBuy, currentY, _columns[0].Width, RowHeight));
 
-            if (!string.IsNullOrEmpty(row.BidQty))
+            bool isOrderTicks = _ladderMarks.IsOrderTicks(row.Ticks);
+            if (isOrderTicks && _ladderMarks.OrderSide == Side.Buy)
+                context.FillRectangle(Palette.LadderBidOrderLightBlue, new Rect(xBid, currentY, _columns[1].Width, RowHeight));
+            else if (!string.IsNullOrEmpty(row.BidQty))
                 context.FillRectangle(Palette.BidActiveBlue, new Rect(xBid, currentY, _columns[1].Width, RowHeight));
 
-            if (!string.IsNullOrEmpty(row.AskQty))
+            if (isOrderTicks && _ladderMarks.OrderSide == Side.Sell)
+                context.FillRectangle(Palette.LadderAskOrderLightPurple, new Rect(xAsk, currentY, _columns[3].Width, RowHeight));
+            else if (!string.IsNullOrEmpty(row.AskQty))
                 context.FillRectangle(Palette.AskActivePurple, new Rect(xAsk, currentY, _columns[3].Width, RowHeight));
 
             if (!IsCompactMode && !string.IsNullOrEmpty(row.MySellQty))
@@ -432,6 +451,31 @@ public sealed class FastLadderControl : Control
         }
 
         RenderGridLines(context, bounds, actualWidth);
+        RenderReferenceMark(context, xPrice);
+    }
+
+    /// Draws the reference over the grid: a border round its price, or a line across the price column when it falls between two.
+    private void RenderReferenceMark(DrawingContext context, double xPrice)
+    {
+        // Step 1: none unless set, nor before the first rows
+        if (!_ladderMarks.IsShown || _rows.Count == 0)
+            return;
+        double referenceRowIndex = _rows[0].Ticks - _ladderMarks.ReferenceHalfTicks / 2.0;   // rows run down from the top price, one tick each
+        double xPriceEnd = xPrice + _columns[2].Width;
+        IPen referencePen = _ladderMarks.OrderSide == Side.Buy ? Palette.LadderBidReferencePen : Palette.LadderAskReferencePen;
+
+        // Step 2: between two prices, a line on their shared edge
+        bool isBetweenPrices = (_ladderMarks.ReferenceHalfTicks & 1) != 0;
+        if (isBetweenPrices)
+        {
+            double referenceY = HeaderHeight + (referenceRowIndex + 0.5) * RowHeight;
+            context.DrawLine(referencePen, new Point(xPrice, referenceY), new Point(xPriceEnd, referenceY));
+            return;
+        }
+
+        // Step 3: on a price, a border inside its cell
+        double inset = referencePen.Thickness / 2;
+        context.DrawRectangle(null, referencePen, new Rect(xPrice + inset, HeaderHeight + referenceRowIndex * RowHeight + inset, _columns[2].Width - 2 * inset, RowHeight - 2 * inset));
     }
 
     private void RenderGridLines(DrawingContext context, Rect bounds, double width)

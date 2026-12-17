@@ -109,14 +109,13 @@ public partial class WidgetContainer : UserControl
 
     private void OnHoverCursorUpdate(object? sender, PointerEventArgs e)
     {
-        if (_isDragging || _isResizing) return;
+        if (_isDragging || _isResizing || !IsFromFrame(e)) return;
 
-        Point pt = e.GetPosition(this);
-        WidgetResizeEdge edge = HitTestResizeEdge(pt);
+        WidgetResizeEdge resizeEdge = HitTestResizeEdge(e);
 
-        if (edge != WidgetResizeEdge.None)
+        if (resizeEdge != WidgetResizeEdge.None)
         {
-            this.Cursor = edge switch
+            this.Cursor = resizeEdge switch
             {
                 WidgetResizeEdge.Left or WidgetResizeEdge.Right => new Cursor(StandardCursorType.SizeWestEast),
                 WidgetResizeEdge.Top or WidgetResizeEdge.Bottom => new Cursor(StandardCursorType.SizeNorthSouth),
@@ -145,7 +144,7 @@ public partial class WidgetContainer : UserControl
         }
 
         if (!pointerPoint.Properties.IsLeftButtonPressed) return;
-        if (HitTestResizeEdge(e.GetPosition(this)) == WidgetResizeEdge.None)
+        if (HitTestResizeEdge(e) == WidgetResizeEdge.None)
             StartDrag(e);
     }
 
@@ -154,10 +153,9 @@ public partial class WidgetContainer : UserControl
     {
         BringToFront();
 
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || !IsFromFrame(e)) return;
 
-        Point containerPoint = e.GetPosition(this);
-        WidgetResizeEdge resizeEdge = HitTestResizeEdge(containerPoint);
+        WidgetResizeEdge resizeEdge = HitTestResizeEdge(e);
 
         if (resizeEdge != WidgetResizeEdge.None)
         {
@@ -168,7 +166,7 @@ public partial class WidgetContainer : UserControl
 
         if (e.Handled) return;
 
-        if (containerPoint.Y <= TitleBarHeight)
+        if (e.GetPosition(this).Y <= TitleBarHeight)
             StartDrag(e);
         else if (PART_ContentPresenter.Content is IInputElement inputElement)
             inputElement.Focus();
@@ -257,23 +255,29 @@ public partial class WidgetContainer : UserControl
         e.Handled = true;
     }
 
-    private WidgetResizeEdge HitTestResizeEdge(Point p)
-    {
-        double w = Bounds.Width;
-        double h = Bounds.Height;
-        bool l = p.X <= ResizeBorderThickness;
-        bool r = p.X >= w - ResizeBorderThickness;
-        bool t = p.Y <= ResizeBorderThickness;
-        bool b = p.Y >= h - ResizeBorderThickness;
+    /// Whether the pointer is over the frame's own visuals, not a popup (a ComboBox's drop-down): a popup's events bubble here from
+    /// outside the frame, and one opened above it would otherwise read as a press on its top edge or title bar.
+    private bool IsFromFrame(PointerEventArgs e) => e.Source is Visual sourceVisual && (sourceVisual == this || this.IsVisualAncestorOf(sourceVisual));
 
-        if (l && t) return WidgetResizeEdge.TopLeft;
-        if (r && t) return WidgetResizeEdge.TopRight;
-        if (l && b) return WidgetResizeEdge.BottomLeft;
-        if (r && b) return WidgetResizeEdge.BottomRight;
-        if (l) return WidgetResizeEdge.Left;
-        if (r) return WidgetResizeEdge.Right;
-        if (t) return WidgetResizeEdge.Top;
-        if (b) return WidgetResizeEdge.Bottom;
+    /// The resize edge under the pointer; None off the edges.
+    private WidgetResizeEdge HitTestResizeEdge(PointerEventArgs e)
+    {
+        // Step 1: which edges the pointer is within the border thickness of
+        Point containerPoint = e.GetPosition(this);
+        bool isLeft = containerPoint.X <= ResizeBorderThickness;
+        bool isRight = containerPoint.X >= Bounds.Width - ResizeBorderThickness;
+        bool isTop = containerPoint.Y <= ResizeBorderThickness;
+        bool isBottom = containerPoint.Y >= Bounds.Height - ResizeBorderThickness;
+
+        // Step 2: a corner where two meet
+        if (isLeft && isTop) return WidgetResizeEdge.TopLeft;
+        if (isRight && isTop) return WidgetResizeEdge.TopRight;
+        if (isLeft && isBottom) return WidgetResizeEdge.BottomLeft;
+        if (isRight && isBottom) return WidgetResizeEdge.BottomRight;
+        if (isLeft) return WidgetResizeEdge.Left;
+        if (isRight) return WidgetResizeEdge.Right;
+        if (isTop) return WidgetResizeEdge.Top;
+        if (isBottom) return WidgetResizeEdge.Bottom;
         return WidgetResizeEdge.None;
     }
 

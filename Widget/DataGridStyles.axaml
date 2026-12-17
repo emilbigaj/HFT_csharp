@@ -1,8 +1,17 @@
-<!-- Every widget's DataGrid styles: Avalonia's Fluent DataGrid, with its rows kept out of the horizontal scrollbar's row.
+<!-- Every widget's DataGrid styles: Avalonia's Fluent DataGrid, with its rows kept out of the horizontal scrollbar's row, and no
+     sort-arrow slot kept at the right of an unsorted column's header.
      Why: the theme lays the rows over that row too, so at the bottom of the scroll the bar hid the last row by its own height (see Spec.md "DataGrid scrollbar") -->
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+	<Styles.Resources>
+		<!-- Why 0: the theme's 32 px minimum left that much dead space in every header and cut names short; a sorted column's arrow still takes its own width -->
+		<x:Double x:Key="DataGridSortIconMinWidth">0</x:Double>
+	</Styles.Resources>
 	<StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
+	<!-- Why 12 on the right: the same gap as the theme's left -->
+	<Style Selector="DataGridColumnHeader">
+		<Setter Property="Padding" Value="12,0,12,0"/>
+	</Style>
 	<Style Selector="DataGrid /template/ DataGridRowsPresenter#PART_RowsPresenter">
 		<Setter Property="Grid.RowSpan" Value="1"/>
 	</Style>
