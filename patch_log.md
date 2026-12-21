@@ -14,6 +14,10 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 - No call site changed (they keep the name `Bitset64`); layout unchanged (8 bytes); Debug and Release build clean.
   Differential test old vs new: 0 differences in 3,000,000 random cases. Benchmark in Spec.md "Bitset".
 - Breaks: the strategy codebases' own `HFT.targets` need the same four `<Using>` lines before they build against a new Staging.
+- Same day, follow-up: the four lines moved into `Tools/Bitset.props`, which `HFT.targets` imports and `Tools.csproj` copies
+  beside `Tools.dll`, so the aliases travel with the snapshot. Each strategy's `HFT.targets` needs one line,
+  `<Import Project="$(StagingBin)\Bitset.props" />`, and Staging's `HFT.targets` must copy `Bitset.props` from `Build\bin`
+  (it copies only `*.dll` and `Logging.*` today).
 
 ## 2026-12-21 — Logging: warnings that its symbol tables must never outlive a trading-server run
 

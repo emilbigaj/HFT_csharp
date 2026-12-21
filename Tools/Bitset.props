@@ -1,0 +1,10 @@
+<Project>
+	<!-- The four widths of Tools.Bitset<T>. Ships next to Tools.dll (Tools.csproj copies it to the output), so every consumer,
+	     HFT's projects and the strategy codebases through Staging, names the widths of the very Tools.dll it builds against -->
+	<ItemGroup>
+		<Using Include="Tools.Bitset&lt;ulong&gt;" Alias="Bitset64" />
+		<Using Include="Tools.Bitset&lt;uint&gt;" Alias="Bitset32" />
+		<Using Include="Tools.Bitset&lt;ushort&gt;" Alias="Bitset16" />
+		<Using Include="Tools.Bitset&lt;byte&gt;" Alias="Bitset8" />
+	</ItemGroup>
+</Project>

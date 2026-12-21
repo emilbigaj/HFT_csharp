@@ -2,4 +2,8 @@
 
 	<Import Project="..\HFT.targets" />
 
+	<ItemGroup>
+		<None Include="Bitset.props" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
 </Project>

@@ -1725,7 +1725,7 @@ unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports
 ## Bitset: one generic struct, four widths (2026-12-21)
 
 `Tools/Bitset.cs` is `Bitset<T>` over an unsigned integer; `Bitset64`, `Bitset32`, `Bitset16` and `Bitset8` are global
-aliases for `Bitset<ulong>`, `<uint>`, `<ushort>` and `<byte>`, declared once in `HFT.targets` (`<Using ... Alias=...>`).
+aliases for `Bitset<ulong>`, `<uint>`, `<ushort>` and `<byte>`, declared once in `Tools/Bitset.props` (`<Using ... Alias=...>`).
 Why: a narrower set (for example `AlgoState.ReasonsByBehaviour` as 16 × `Bitset32`, 64 B instead of 128) needed the same
 members, and a copy per width is four copies of one file. Behaviour and layout of `Bitset64` are unchanged: a struct of
 one `ulong`, 8 bytes; an old-vs-new differential test (2,000,000 random masks and indexes over every member, plus 1,000,000
@@ -1738,8 +1738,13 @@ for `Bitset8` against the 64-bit one truncated) found 0 differences.
   `Interlocked.Or`, so a compare-exchange loop), and `GetNthSetBit` (64-bit `pdep`, else the 32-bit form).
 - **Narrow `GetNthSetBit` past the last set bit** returns 32, not the width; callers ask only for n < `Count`.
 - **JSON**: `BitsetJsonConverter<T>` writes every width as its mask, one number, as `Bitset64` always was.
-- **The strategy codebases** (PRODUCTION_Equity, _Forex, _Ladder, _Metals) build against Staging through their own copy of
-  `HFT.targets`; a global alias does not travel with `Tools.dll`, so each copy must carry the same four `<Using>` lines.
+- **Where the aliases live.** A global alias is not written into the DLL, so every consuming project must declare it.
+  `Tools/Bitset.props` holds the four lines; `HFT.targets` imports it from source, and `Tools.csproj` copies it into the
+  output, so it ships beside the `Tools.dll` that defines `Bitset<T>`. The strategy codebases (PRODUCTION_Equity, _Forex,
+  _Ladder, _Metals) build against the Staging snapshot, not HFT's source; each imports `$(StagingBin)\Bitset.props`, so its
+  aliases always match the Staging `Tools.dll` it compiles against. Why not import `HFT\HFT.targets` there: it changes
+  with HFT's working tree before Staging is rebuilt (an alias naming `Bitset<ulong>` against an old Staging `Tools.dll`
+  that has no such type breaks every strategy), and it builds and runs HFT's Generator.
 
 ## The strategy loop's thread (2026-12-16)
 
