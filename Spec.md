@@ -1740,11 +1740,29 @@ for `Bitset8` against the 64-bit one truncated) found 0 differences.
 - **JSON**: `BitsetJsonConverter<T>` writes every width as its mask, one number, as `Bitset64` always was.
 - **Where the aliases live.** A global alias is not written into the DLL, so every consuming project must declare it.
   `Tools/Bitset.props` holds the four lines; `HFT.targets` imports it from source, and `Tools.csproj` copies it into the
-  output, so it ships beside the `Tools.dll` that defines `Bitset<T>`. The strategy codebases (PRODUCTION_Equity, _Forex,
-  _Ladder, _Metals) build against the Staging snapshot, not HFT's source; each imports `$(StagingBin)\Bitset.props`, so its
-  aliases always match the Staging `Tools.dll` it compiles against. Why not import `HFT\HFT.targets` there: it changes
-  with HFT's working tree before Staging is rebuilt (an alias naming `Bitset<ulong>` against an old Staging `Tools.dll`
-  that has no such type breaks every strategy), and it builds and runs HFT's Generator.
+  output, so it ships beside the `Tools.dll` that defines `Bitset<T>`. Strategies get it through `Strategy.targets`
+  (see "One build for every strategy").
+
+## One build for every strategy (2026-12-21)
+
+The strategy codebases build against the Staging snapshot (`Staging\Staging\bin\<Configuration>\net10.0`), never HFT's
+source, so work in progress in HFT cannot break them until Staging is rebuilt. Their build settings used to be a 50-line
+`HFT.targets` copied into every codebase (15 identical copies, one more with an extra line). Now:
+- `HFT\Strategy.targets` (in git) is that build: framework, AOT, GC settings, the Staging references and copies, and
+  `Bitset.props`. `Build.csproj` copies it into `Build\bin`; `Staging\HFT.targets` copies it and `Bitset.props` into
+  Staging's bin folder, so it is part of the snapshot and always matches the DLLs beside it (`StagingBin` is its own folder).
+- Each strategy codebase's `HFT.targets` is three lines importing
+  `..\Staging\Staging\bin\$(Configuration)\net10.0\Strategy.targets`; a codebase's own extras go below the import. Its
+  projects still import `..\HFT.targets`.
+- Why not import `HFT\HFT.targets` from a strategy: it changes with HFT's working tree before Staging is rebuilt (an alias
+  naming `Bitset<ulong>` against an old Staging `Tools.dll` that has no such type breaks every strategy), and it builds and
+  runs HFT's Generator.
+- A change to `Strategy.targets` reaches strategies at the next Staging build, with the DLLs. Converted 2026-12-21: the 13
+  PRODUCTION folders (backups `HFT.targets.backup-2026-12-21` beside each). Not converted: Bitcoin, QueueConveyor and
+  Template (same old copy), and the codebases on their own build (Features and the Markout ones link `HFT\Build` live;
+  MarketMaking, Adrian, ProxyTest, Databento).
+- PRODUCTION_Second's extra `System.Threading.ThreadPool.ThreadTimeoutMs = -1` was dropped: the GC monitor no longer uses a
+  pool timer (see "The GC monitor runs on the Clock thread").
 
 ## The strategy loop's thread (2026-12-16)
 
@@ -3772,8 +3790,8 @@ loop is on the main thread and `Clock.Now` reads the system time, so a late Cloc
   second. Scenarios start the monitor on their realtime path.
 - The alternative, switching the pool's idle timeout off (`System.Threading.ThreadPool.ThreadTimeoutMs = -1`), also stops
   the churn (two workers by 22 s, then none in 20 minutes) but is a per-strategy build setting and leaves the timer, the
-  gate thread and two workers in the process. It is set in `PRODUCTION_Second\HFT.targets`; with this change it is
-  unnecessary and harmless.
+  gate thread and two workers in the process. It was set in `PRODUCTION_Second\HFT.targets` until 2026-12-21, when that
+  file became the shared strategy build ("One build for every strategy").
 - Not verified: a real strategy on the box after a deploy. Anything else in a strategy that uses the thread pool would
   start it again; `ls /proc/<pid>/task` with the threads' names shows it (`.NET TP Worker`).
 

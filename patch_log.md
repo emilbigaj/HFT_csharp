@@ -4,6 +4,22 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-21 — One build for every strategy: HFT\Strategy.targets, shipped through Staging
+
+- Why: every strategy codebase carried a 50-line copy of the same `HFT.targets`; the user asked for one file in Staging that
+  each strategy imports.
+- `HFT\Strategy.targets` (new) is the common copy, with `StagingBin` = its own folder and `Bitset.props` imported.
+  `Build.csproj` copies it into `Build\bin`; `Staging\HFT.targets` (outside git, backup `HFT.targets.backup-2026-12-21`)
+  copies it and `Bitset.props` into Staging's bin. Staging rebuilt Debug and Release: it now ships the generic `Tools.dll`,
+  and the working tree's uncommitted `Strategy/Strategy.cs` (Ladder's optional `FutureSelector` on `GetFuture`/`GetFutureChain`).
+- The 13 PRODUCTION folders' `HFT.targets` are now a 3-line import (backups beside each); PRODUCTION_Second's thread-pool
+  timeout line dropped (unneeded since the GC monitor moved to the Clock thread); its Spec.md updated.
+- Built Debug and Release: 10 folders clean (Dairy, Equity, Forex, Grains, Ladder, Livestock, Metals, Mock, SpreadLadder,
+  Second). PRODUCTION, PRODUCTION - Claude and PRODUCTION_Template fail only on library API they were never ported to
+  (`Target`, gone 2026-12-07; `CoreGroupScenario`, now `CMECoreGroupScenario`; the `ClientName` override): their code is
+  unchanged since before 2026-12-13, and no error concerns the build file or `Bitset64`. Bitcoin (old copy kept) fails only
+  on the same `ClientName` override; its `Bitset64` users are not in its solution.
+
 ## 2026-12-21 — Bitset<T>: one generic struct; Bitset64/32/16/8 are global aliases
 
 - Why: the user asked to move the codebase to a generic `Bitset<T>` and define the four widths, so a narrower set (first

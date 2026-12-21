@@ -1,0 +1,57 @@
+<Project>
+
+	<!-- The build every strategy codebase shares. Build.csproj copies this file into the HFT build output and Staging copies
+	     it into its bin folder, so each strategy's HFT.targets imports it from the Staging snapshot it builds against and
+	     gets the settings that belong to those DLLs. Edit it here, never in Staging or a strategy. -->
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net10.0</TargetFramework>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<LangVersion>preview</LangVersion>
+		<Nullable>enable</Nullable>
+		<IsAotCompatible>true</IsAotCompatible>
+		<!-- This file sits in the Staging bin folder it describes, next to the DLLs -->
+		<StagingBin>$(MSBuildThisFileDirectory.TrimEnd('\'))</StagingBin>
+		<!-- Native (non-.NET) libraries shipped by Avalonia: copy to output, never reference -->
+		<StagingNativeDlls>$(StagingBin)\av_libglesv2.dll;$(StagingBin)\libHarfBuzzSharp.dll;$(StagingBin)\libSkiaSharp.dll</StagingNativeDlls>
+	</PropertyGroup>
+
+	<!-- Deploy build: `dotnet publish <project> -c Release -r win-x64` produces the native exe.
+	     x86-64-v4 assumes AVX-512 on the target CPU; the binary fail-fasts on older hardware. -->
+	<PropertyGroup Condition="'$(Configuration)' == 'Release'">
+		<PublishAot>true</PublishAot>
+		<OptimizationPreference>Speed</OptimizationPreference>
+		<IlcInstructionSet>x86-64-v4</IlcInstructionSet>
+	</PropertyGroup>
+
+	<!-- Latency-first GC. Runtime GC config comes from the app project, not from referenced DLLs,
+	     so this must live here even though HFT\HFT.targets sets the same - keep the two in sync. -->
+	<PropertyGroup>
+		<ServerGarbageCollection>false</ServerGarbageCollection>
+		<ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<RuntimeHostConfigurationOption Include="System.GC.RetainVM" Value="true" />
+		<!-- ILC ignores the ConcurrentGarbageCollection property (only ServerGarbageCollection and
+		     these knobs flow into the native binary) - this bakes background GC off for AOT too -->
+		<RuntimeHostConfigurationOption Include="System.GC.Concurrent" Value="false" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Reference Include="$(StagingBin)\*.dll" Exclude="$(StagingNativeDlls)" />
+		<None Include="$(StagingBin)\*.dll">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<Visible>false</Visible>
+		</None>
+		<None Include="$(StagingBin)\Logging.*" Exclude="$(StagingBin)\Logging.dll">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<Visible>false</Visible>
+		</None>
+	</ItemGroup>
+
+	<!-- Bitset64/32/16/8, the aliases of the Tools.dll beside this file -->
+	<Import Project="$(MSBuildThisFileDirectory)Bitset.props" />
+
+</Project>

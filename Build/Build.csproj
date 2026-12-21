@@ -15,4 +15,9 @@
     <ProjectReference Include="..\Workspace\Workspace.csproj" />
   </ItemGroup>
 
+	<!-- The strategy codebases' shared build, shipped beside the DLLs so Staging passes it on -->
+	<ItemGroup>
+		<None Include="..\Strategy.targets" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
 </Project>
