@@ -4,6 +4,29 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-21 — Bitset<T>: one generic struct; Bitset64/32/16/8 are global aliases
+
+- Why: the user asked to move the codebase to a generic `Bitset<T>` and define the four widths, so a narrower set (first
+  candidate `AlgoState.ReasonsByBehaviour` as `Array16<Bitset32>`) needs no copy of the file.
+- `Tools/Bitset.cs` rewritten as `Bitset<T> where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>`; atomics and
+  `pdep` branch on `typeof(T)`. `HFT.targets` declares `global using Bitset64 = Tools.Bitset<ulong>` and the 32/16/8
+  forms for every project but Generator. `Tools/Json.cs`: `BitsetJsonConverter<T>` registered for all four widths.
+- No call site changed (they keep the name `Bitset64`); layout unchanged (8 bytes); Debug and Release build clean.
+  Differential test old vs new: 0 differences in 3,000,000 random cases. Benchmark in Spec.md "Bitset".
+- Breaks: the strategy codebases' own `HFT.targets` need the same four `<Using>` lines before they build against a new Staging.
+
+## 2026-12-21 — Logging: warnings that its symbol tables must never outlive a trading-server run
+
+- Why: the user asked whether a Logging process left running for weeks still names instruments correctly after production
+  restarts twice. It does, only because every audit tap and its id-to-symbol table is torn down when the trading server's
+  link goes; checked on the box (Logging up since 12-16, production stopped 12-18 and started 12-20, no `UnknownSymbol` after).
+  The user: write a strong warning, as any change that remembers the tables across a restart breaks everything.
+- `Logging/LoggingServer.cs` — comments only: on `AuditWriter._symbols`, at its `TryAdd`, at the `ServerSocket` construction
+  (never set `Persistance`) and at `OnChildSubscribed`'s reuse of an existing tap.
+- `Spec.md` — new "Logging forgets symbols at every server restart": why it is right today, the box check, and the four
+  changes that must not be made without making the tables follow the restart.
+- No behaviour change. C++: nothing to port (Logging is C# only).
+
 ## 2026-12-17 — Ladder: an unknown queue position (-1) shows "?" and sorts last, not "1"
 
 - Why: the user saw queue position "equal the display quantity" below CME's 10th level. ILink3 traced it: the CME server

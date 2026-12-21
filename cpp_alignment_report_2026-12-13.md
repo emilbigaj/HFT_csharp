@@ -35,6 +35,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P92 | `ThrowIfCalendarNotRunning`'s message tells the operator to start the environment's publisher (`CalendarPublisher Production\|NewRelease`) | MUST PORT (text) | none |
 | P93 | `PositionOrderTarget::TryGetReferenceTicks` and `GetRemainingQuantity` extracted from `NewPeggedTargets` / `IsReached`, behaviour unchanged (the C# widget's ladder marks call them) | SHOULD MIRROR (structure) | none |
 | C53 | Session events one folder per CME environment (`Z:\SessionEvent\CME\<environment>`, each from its own TradingSessionList.dat); `CalendarPublisher` takes the environment | NOTHING TO PORT (C#; CME reader done in CME 68ade25) | none |
+| P94 | `Bitset<T>` generic over an unsigned integer; `Bitset64/32/16/8` its widths; `Bitset64` layout and behaviour unchanged, no narrow width used yet | SHOULD MIRROR (structure) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

@@ -2533,6 +2533,16 @@ the `Statistic` record before them, are gone. Port this version only.
   message; HFT_cpp ported it with P93 (ec514d7).
 - **Not lockstep:** nothing on a wire or in shared memory.
 
+### P94. SHOULD MIRROR: `Bitset<T>` is generic; `Bitset64`, `Bitset32`, `Bitset16`, `Bitset8` are its four widths (C# `Tools/Bitset.cs`, `HFT.targets`; Spec.md "Bitset"; 2026-12-21)
+
+- **Structure only, no behaviour or layout change.** C# `Bitset64` is now `Bitset<ulong>`, one generic struct over an
+  unsigned integer, with every member it had; `Bitset32`/`16`/`8` are `Bitset<uint>`/`<ushort>`/`<byte>`. `Bitset64` is
+  still one `ulong`, 8 bytes, so no row moves. A C++ equivalent is a `template <typename T> struct Bitset` with
+  `using Bitset64 = Bitset<uint64_t>` and so on; the 16- and 8-bit atomics are a compare-exchange loop.
+- **Why:** the next step of the instrument-scaling design shrinks `AlgoState.ReasonsByBehaviour` to 16 × `Bitset32`; that
+  is a layout change and will come as its own P item when approved. Nothing uses a narrow width yet.
+- **Not lockstep:** nothing on a wire or in shared memory.
+
 ---
 
 ## 8. Do not port (C#-only)

@@ -388,6 +388,7 @@ public class LoggingServer : IDisposable
         if (Alerts == null)
             Log($"LoggingServer.LoggingServer({Name}): no {alertConfigFilePath}; alerts are written to file and not sent to Telegram");
         _clientSocketHeaders = new SocketHeader?[Capacity];
+        // WARNING: never set Persistance here: a server restart must tear down every tap and its symbol table, or every symbol goes wrong (see Spec.md "Logging forgets symbols at every server restart")
         _serverSocket = new ServerSocket(name, Capacity);
         _serverSocket.AllocateClientId = ClientIdAllocator;
         _serverSocket.DeallocateClient = ClientDeallocator;
@@ -536,6 +537,7 @@ public class LoggingServer : IDisposable
             string uniqueName = socketHeader.Name;
             if (_clients.TryGetValue(uniqueName, out IReader? existing))
             {
+                // WARNING: this keeps the old tap and its symbol table; safe only because a server restart has always torn it down by now (see Spec.md "Logging forgets symbols at every server restart")
                 if (!existing.IsPendingDispose)
                     return;
 
@@ -1043,6 +1045,11 @@ public class AuditWriter : ObjectWriter
     private readonly Dictionary<string, ObjectWriter> _positionWriters = new Dictionary<string, ObjectWriter>();
     private readonly Dictionary<string, ObjectWriter> _riskLimitWriters = new Dictionary<string, ObjectWriter>();
 
+    // WARNING: an instrument id names a symbol for ONE run of the trading server only; a restart hands the ids out again.
+    // These tables are right only because the whole AuditWriter is thrown away when the trading server's link goes.
+    // If they ever survive a server restart (Persistance on Logging's socket, a tap kept across a restart, the table
+    // moved somewhere longer-lived), every symbol is wrong, fills/positions/risk limits land in the wrong symbol's files,
+    // and the server loads those files back as its positions and limits (see Spec.md "Logging forgets symbols at every server restart").
     private readonly Dictionary<int, string> _symbols = new Dictionary<int, string>();
     private readonly Dictionary<int, byte[]> _symbolJsons = new Dictionary<int, byte[]>();   // per instrument: "Symbol":"<symbol>", as UTF-8, built once when the symbol is learned
     private readonly byte[] _serverNameJson;   // "ServerName":"<server>", as UTF-8, written into each line of a client's position files so the server can tell at startup which positions are its own; empty for a writer with no server
@@ -1130,7 +1137,7 @@ public class AuditWriter : ObjectWriter
                     string symbol = allocateInstrument.Symbol.ToString();
                     if (!string.IsNullOrEmpty(symbol))
                     {
-                        _symbols.TryAdd(allocateInstrument.InstrumentId, symbol);
+                        _symbols.TryAdd(allocateInstrument.InstrumentId, symbol);   // WARNING: never overwritten, so this table must die with the server run (see the warning on _symbols)
                     }
                     return Json.SerializeToLine(allocateInstrument);
                 }

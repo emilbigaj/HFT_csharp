@@ -8,6 +8,15 @@
 		<NoWarn>$(NoWarn);CS0660;CS0661;CA1416</NoWarn>
 	</PropertyGroup>
 
+	<!-- The four widths of Tools.Bitset<T>, named once for every project that sees Tools. The strategy codebases' own HFT.targets
+	     must carry the same four lines: a global alias does not travel with the Tools.dll that defines the type -->
+	<ItemGroup Condition="'$(ProjectName)' != 'Generator'">
+		<Using Include="Tools.Bitset&lt;ulong&gt;" Alias="Bitset64" />
+		<Using Include="Tools.Bitset&lt;uint&gt;" Alias="Bitset32" />
+		<Using Include="Tools.Bitset&lt;ushort&gt;" Alias="Bitset16" />
+		<Using Include="Tools.Bitset&lt;byte&gt;" Alias="Bitset8" />
+	</ItemGroup>
+
 	<ItemGroup Condition="'$(ProjectName)' != 'Generator'">
 		<ProjectReference Include="$(MSBuildThisFileDirectory)Generator\Generator.csproj">
 			<ReferenceOutputAssembly>false</ReferenceOutputAssembly>

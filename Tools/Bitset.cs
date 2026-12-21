@@ -1,47 +1,34 @@
 ﻿//BEGIN_FILE HFT/Tools/Bitset.cs
 using System;
-using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 using System.Threading;
 
 namespace Tools;
 
-/// <summary>
-/// Fixed-width 64-bit bitset optimized for ultra-low-latency operations.
-/// </summary>
-/// <remarks>
-/// <para><b>Design goals:</b> branch-minimal hot paths, zero allocations, and predictable codegen.
-/// All operations are <c>O(1)</c> unless stated otherwise. 
-/// Ideal for order-book masks, level activity tracking, and bit-wise utilities in HFT pipelines.</para>
-/// 
-/// <para><b>Thread-safety:</b> mutable value type; do not share the same instance across threads 
-/// without external synchronization.</para>
-///
-/// <para><b>Indexing:</b> valid bit indices are 0 – 63 inclusive.
-/// Caller is responsible for ensuring valid indices; out-of-range access is undefined.</para>
-/// </remarks>
+/// A fixed-width bitset over one unsigned integer: Bitset64, Bitset32, Bitset16 and Bitset8 are its four widths, named once as
+/// global aliases in HFT.targets. Hot path: every member is a few instructions, no allocation (ToString and ToBitString excepted,
+/// which are cold). Generic over T so the JIT and NativeAOT compile each width on its own, with the same code a hand-written
+/// width would get (measured against the old Bitset64, see Spec.md "Bitset"). A mutable value type: share one across threads only
+/// through the Atomic members. Valid indexes are 0 to Length - 1; an index outside that is out of contract.
 [DebuggerDisplay("{ToString()}")]
-public struct Bitset64
+public struct Bitset<T> where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
 {
-    private ulong _bits;
+    private T _bits;
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Construction
-    // ─────────────────────────────────────────────────────────────────────────
+    private static int s_length => Unsafe.SizeOf<T>() * 8;   // Why a property: a JIT-time constant per width, no static field and so no class-init check
 
-    /// <summary>Creates a new bitset with all bits cleared.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Bitset64() => _bits = 0UL;
+    public Bitset() => _bits = T.Zero;
 
-    /// <summary>Creates a new bitset with a specified raw mask.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Bitset64(ulong initial) => _bits = initial;
+    public Bitset(T initial) => _bits = initial;
 
-    /// <summary>Gets or sets the underlying 64-bit mask.</summary>
-    public ulong Raw
+    /// The underlying mask.
+    public T Raw
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => _bits;
@@ -49,333 +36,321 @@ public struct Bitset64
         set => _bits = value;
     }
 
-    public readonly int Length => 64;
+    /// The number of bits: 64, 32, 16 or 8.
+    public readonly int Length
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_length;
+    }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Bit access
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>Gets or sets the bit at <paramref name="index"/>.</summary>
+    /// The bit at index.
     public bool this[int index]
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => (_bits & (1UL << index)) != 0UL;
+        readonly get => (_bits & (T.One << index)) != T.Zero;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         set
         {
-            ulong mask = 1UL << index;
+            T mask = T.One << index;
             _bits = value ? (_bits | mask) : (_bits & ~mask);
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Mutations
-    // ─────────────────────────────────────────────────────────────────────────
-
+    /// The mask, read with acquire semantics, for a set another thread changes through AtomicSet and AtomicClear.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ulong AtomicLoad()
+    public T AtomicLoad()
     {
-        return Volatile.Read(ref _bits);
+        // Why typeof: Volatile has no generic read for integers; the JIT keeps only this width's branch
+        if (typeof(T) == typeof(ulong))
+            return T.CreateTruncating(Volatile.Read(ref Unsafe.As<T, ulong>(ref _bits)));
+        if (typeof(T) == typeof(uint))
+            return T.CreateTruncating(Volatile.Read(ref Unsafe.As<T, uint>(ref _bits)));
+        if (typeof(T) == typeof(ushort))
+            return T.CreateTruncating(Volatile.Read(ref Unsafe.As<T, ushort>(ref _bits)));
+        return T.CreateTruncating(Volatile.Read(ref Unsafe.As<T, byte>(ref _bits)));
     }
 
+    /// Sets the bit at index with one atomic read-modify-write.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void AtomicSet(int index)
     {
-        ulong mask = 1UL << index;
-        Interlocked.Or(ref _bits, mask);
+        // Why typeof: Interlocked has no generic Or; 64 and 32 bits have a native one, 16 and 8 a compare-exchange loop
+        if (typeof(T) == typeof(ulong))
+            Interlocked.Or(ref Unsafe.As<T, ulong>(ref _bits), 1UL << index);
+        else if (typeof(T) == typeof(uint))
+            Interlocked.Or(ref Unsafe.As<T, uint>(ref _bits), 1U << index);
+        else
+            AtomicUpdateNarrow(T.One << index, isSet: true);
     }
 
+    /// Clears the bit at index with one atomic read-modify-write.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void AtomicClear(int index)
     {
-        ulong mask = ~(1UL << index);
-        Interlocked.And(ref _bits, mask);
+        if (typeof(T) == typeof(ulong))
+            Interlocked.And(ref Unsafe.As<T, ulong>(ref _bits), ~(1UL << index));
+        else if (typeof(T) == typeof(uint))
+            Interlocked.And(ref Unsafe.As<T, uint>(ref _bits), ~(1U << index));
+        else
+            AtomicUpdateNarrow(T.One << index, isSet: false);
     }
 
-    /// <summary>Sets the bit at <paramref name="index"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Set(int index) => _bits |= (1UL << index);
+    /// Sets or clears mask's bits in a 16- or 8-bit set by compare-exchange, retrying while another thread changed it in between.
+    private void AtomicUpdateNarrow(T mask, bool isSet)
+    {
+        while (true)
+        {
+            T bits = AtomicLoad();
+            T updatedBits = isSet ? (bits | mask) : (bits & ~mask);
+            bool isExchanged = typeof(T) == typeof(ushort)
+                ? Interlocked.CompareExchange(ref Unsafe.As<T, ushort>(ref _bits), ushort.CreateTruncating(updatedBits), ushort.CreateTruncating(bits)) == ushort.CreateTruncating(bits)
+                : Interlocked.CompareExchange(ref Unsafe.As<T, byte>(ref _bits), byte.CreateTruncating(updatedBits), byte.CreateTruncating(bits)) == byte.CreateTruncating(bits);
+            if (isExchanged)
+                return;
+        }
+    }
 
-    /// <summary>Clears the bit at <paramref name="index"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Clear(int index) => _bits &= ~(1UL << index);
+    public void Set(int index) => _bits |= T.One << index;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Clear(int index) => _bits &= ~(T.One << index);
 
     /// Moves a set bit: when fromIndex is set it is cleared and toIndex set; otherwise nothing changes.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Replace(int fromIndex, int toIndex)
     {
-        ulong fromBit = 1UL << fromIndex;
-        if ((_bits & fromBit) == 0UL)
+        T fromBit = T.One << fromIndex;
+        if ((_bits & fromBit) == T.Zero)
             return;
-        _bits = (_bits & ~fromBit) | (1UL << toIndex);
+        _bits = (_bits & ~fromBit) | (T.One << toIndex);
     }
 
-    /// <summary>Toggles the bit at <paramref name="index"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Toggle(int index) => _bits ^= (1UL << index);
+    public void Toggle(int index) => _bits ^= T.One << index;
 
-    /// <summary>Sets all bits to 1.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void SetAll() => _bits = ~0UL;
+    public void SetAll() => _bits = T.AllBitsSet;
 
-    /// <summary>Clears all bits to 0.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void ClearAll() => _bits = 0UL;
+    public void ClearAll() => _bits = T.Zero;
 
-    /// <summary>Fills all bits with the given value.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Fill(bool value) => _bits = value ? ~0UL : 0UL;
+    public void Fill(bool value) => _bits = value ? T.AllBitsSet : T.Zero;
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Properties (no-parameter queries)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>Number of set bits (population count).</summary>
-    public int Count
+    /// The number of set bits.
+    public readonly int Count
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => BitOperations.PopCount(_bits);
+        get => int.CreateTruncating(T.PopCount(_bits));
     }
 
-    /// <summary>True if all 64 bits are 0.</summary>
-    public bool IsEmpty
+    public readonly bool IsEmpty
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _bits == 0UL;
+        get => _bits == T.Zero;
     }
 
-    /// <summary>True if all 64 bits are 1.</summary>
-    public bool IsFull
+    public readonly bool IsFull
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _bits == ~0UL;
+        get => _bits == T.AllBitsSet;
     }
 
-    /// <summary>Lowest set bit index or −1 if empty.</summary>
-    public int LowestSet
+    /// The lowest set bit's index, or -1 when empty.
+    public readonly int LowestSet
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _bits == 0UL ? -1 : BitOperations.TrailingZeroCount(_bits);
+        get => _bits == T.Zero ? -1 : int.CreateTruncating(T.TrailingZeroCount(_bits));
     }
 
-    /// <summary>Highest set bit index or −1 if empty.</summary>
-    public int HighestSet
+    /// The highest set bit's index, or -1 when empty.
+    public readonly int HighestSet
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _bits == 0UL ? -1 : (63 - BitOperations.LeadingZeroCount(_bits));
+        get => _bits == T.Zero ? -1 : s_length - 1 - int.CreateTruncating(T.LeadingZeroCount(_bits));
     }
 
-    /// <summary>
-    /// Gets the index of the highest cleared bit (the last '0').
-    /// Returns -1 if all bits are set (full).
-    /// </summary>
-    public int HighestClear
+    /// The highest clear bit's index, or -1 when full.
+    public readonly int HighestClear
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ulong inverted = ~_bits;
-            if (inverted == 0UL) return -1;
-            return 63 - BitOperations.LeadingZeroCount(inverted);
+            T invertedBits = ~_bits;
+            return invertedBits == T.Zero ? -1 : s_length - 1 - int.CreateTruncating(T.LeadingZeroCount(invertedBits));
         }
     }
 
-    /// <summary>
-    /// Gets the index of the lowest cleared bit (the first '0').
-    /// Returns -1 if all bits are set (full).
-    /// </summary>
-    public int LowestClear
+    /// The lowest clear bit's index, or -1 when full.
+    public readonly int LowestClear
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ulong inverted = ~_bits;
-            if (inverted == 0UL) return -1;
-            return BitOperations.TrailingZeroCount(inverted);
+            T invertedBits = ~_bits;
+            return invertedBits == T.Zero ? -1 : int.CreateTruncating(T.TrailingZeroCount(invertedBits));
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Scanning / selection
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Clears all bits whose index is strictly greater than <paramref name="maxIndexInclusive"/>.
-    /// </summary>
+    /// Clears every bit above maxIndexInclusive.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void ClearAbove(int maxIndexInclusive)
     {
-        if (maxIndexInclusive >= 63) return;
-        if (maxIndexInclusive < 0) { _bits = 0UL; return; }
-        ulong keepMask = (1UL << (maxIndexInclusive + 1)) - 1UL;
-        _bits &= keepMask;
+        if (maxIndexInclusive >= s_length - 1) return;
+        if (maxIndexInclusive < 0) { _bits = T.Zero; return; }
+        _bits &= (T.One << (maxIndexInclusive + 1)) - T.One;
+    }
+
+    /// The bits from..to inclusive; when from > to, the mask wraps past the top bit to the bottom.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T MaskBetween(int from, int to)
+    {
+        T upToTo = to == s_length - 1 ? T.AllBitsSet : (T.One << (to + 1)) - T.One;
+        T fromOn = from == 0 ? T.AllBitsSet : ~((T.One << from) - T.One);
+        return from <= to ? (upToTo & fromOn) : (fromOn | upToTo);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ulong MaskBetween(int from, int to)
-    {
-        ulong upToTo = (to == 63) ? ~0UL : ((1UL << (to + 1)) - 1UL);
-        ulong fromOn = (from == 0) ? ~0UL : ~((1UL << from) - 1UL);
-        return (from <= to) ? (upToTo & fromOn) : (fromOn | upToTo);
-    }
+    public void ClearOutside(int from, int to) => _bits &= MaskBetween(from, to);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void ClearOutside(int from, int to)
-    {
-        ulong keepMask = MaskBetween(from, to);
-        _bits &= keepMask;
-    }
-
+    /// Clears every bit below minIndexInclusive.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void ClearBelow(int minIndexInclusive)
     {
         if (minIndexInclusive <= 0) return;
-        if (minIndexInclusive >= 64) { _bits = 0UL; return; }
-        _bits &= ~((1UL << minIndexInclusive) - 1UL);
+        if (minIndexInclusive >= s_length) { _bits = T.Zero; return; }
+        _bits &= ~((T.One << minIndexInclusive) - T.One);
+    }
+
+    /// The lowest set bit at or above from, or -1 when there is none.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly int FirstSet(int from)
+    {
+        if ((uint)from >= (uint)s_length) return -1;
+        T shiftedBits = _bits >> from;
+        return shiftedBits == T.Zero ? -1 : from + int.CreateTruncating(T.TrailingZeroCount(shiftedBits));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int FirstSet(int from)
-    {
-        if ((uint)from >= 64U) return -1;
-        ulong shifted = _bits >> from;
-        return shifted == 0UL ? -1 : from + BitOperations.TrailingZeroCount(shifted);
-    }
+    public readonly Bitset<T> RotateRight(int count) => new(T.RotateRight(_bits, count));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Bitset64 RotateRight(int count)
-    {
-        return new Bitset64(BitOperations.RotateRight(_bits, count));
-    }
-
+    /// Clears the lowest set bit and gives its index; false when empty.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryPopLowest(out int index)
     {
-        ulong b = _bits;
-        if (b == 0UL) { index = -1; return false; }
-        index = BitOperations.TrailingZeroCount(b);
-        _bits = b & (b - 1UL);
+        T bits = _bits;
+        if (bits == T.Zero) { index = -1; return false; }
+        index = int.CreateTruncating(T.TrailingZeroCount(bits));
+        _bits = bits & (bits - T.One);
         return true;
     }
 
+    /// Clears the highest set bit and gives its index; false when empty.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryPopHighest(out int index)
     {
-        ulong b = _bits;
-        if (b == 0UL) { index = -1; return false; }
-        index = 63 - BitOperations.LeadingZeroCount(b);
-        _bits &= ~(1UL << index);
+        T bits = _bits;
+        if (bits == T.Zero) { index = -1; return false; }
+        index = s_length - 1 - int.CreateTruncating(T.LeadingZeroCount(bits));
+        _bits &= ~(T.One << index);
         return true;
     }
 
+    /// The index of the n-th set bit, counting from 0 at the lowest, by one pdep instruction.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int GetNthSetBit(int n)
+    public readonly int GetNthSetBit(int n)
     {
-        ulong result = System.Runtime.Intrinsics.X86.Bmi2.X64.ParallelBitDeposit(1UL << n, _bits);
-        return BitOperations.TrailingZeroCount(result);
+        // Why typeof: pdep has a 64-bit and a 32-bit form; the narrower widths zero-extend into the 32-bit one
+        if (typeof(T) == typeof(ulong))
+            return BitOperations.TrailingZeroCount(Bmi2.X64.ParallelBitDeposit(1UL << n, ulong.CreateTruncating(_bits)));
+        return BitOperations.TrailingZeroCount(Bmi2.ParallelBitDeposit(1U << n, uint.CreateTruncating(_bits)));
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Relations and operators
-    // ─────────────────────────────────────────────────────────────────────────
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Overlaps(Bitset64 other) => (_bits & other._bits) != 0UL;
+    public readonly bool Overlaps(Bitset<T> other) => (_bits & other._bits) != T.Zero;
 
     /// A copy with the bit at index set, for a set of enum values: new Bitset64().With((int)Commodity.Corn).With((int)Commodity.Wheat).
-    public readonly Bitset64 With(int index) => new(_bits | (1UL << index));
+    public readonly Bitset<T> With(int index) => new(_bits | (T.One << index));
 
     /// True when the set is empty (a filter's "any") or holds the bit at index.
-    public readonly bool IsEmptyOrContains(int index) => _bits == 0UL || (_bits & (1UL << index)) != 0UL;
+    public readonly bool IsEmptyOrContains(int index) => _bits == T.Zero || (_bits & (T.One << index)) != T.Zero;
 
     /// True when the set is empty (a filter's "any") or shares a bit with other.
-    public readonly bool IsEmptyOrOverlaps(Bitset64 other) => _bits == 0UL || (_bits & other._bits) != 0UL;
+    public readonly bool IsEmptyOrOverlaps(Bitset<T> other) => _bits == T.Zero || (_bits & other._bits) != T.Zero;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsSubsetOf(Bitset64 other) => (_bits & ~other._bits) == 0UL;
+    public readonly bool IsSubsetOf(Bitset<T> other) => (_bits & ~other._bits) == T.Zero;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsSupersetOf(Bitset64 other) => other.IsSubsetOf(this);
+    public readonly bool IsSupersetOf(Bitset<T> other) => other.IsSubsetOf(this);
 
-    public static Bitset64 operator &(Bitset64 a, Bitset64 b) => new Bitset64(a._bits & b._bits);
-    public static Bitset64 operator |(Bitset64 a, Bitset64 b) => new Bitset64(a._bits | b._bits);
-    public static Bitset64 operator ^(Bitset64 a, Bitset64 b) => new Bitset64(a._bits ^ b._bits);
-    public static Bitset64 operator ~(Bitset64 a) => new Bitset64(~a._bits);
-    public static bool operator ==(Bitset64 a, Bitset64 b) => a._bits == b._bits;
-    public static bool operator !=(Bitset64 a, Bitset64 b) => a._bits != b._bits;
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Enumeration
-    // ─────────────────────────────────────────────────────────────────────────
+    public static Bitset<T> operator &(Bitset<T> left, Bitset<T> right) => new(left._bits & right._bits);
+    public static Bitset<T> operator |(Bitset<T> left, Bitset<T> right) => new(left._bits | right._bits);
+    public static Bitset<T> operator ^(Bitset<T> left, Bitset<T> right) => new(left._bits ^ right._bits);
+    public static Bitset<T> operator ~(Bitset<T> bitset) => new(~bitset._bits);
+    public static bool operator ==(Bitset<T> left, Bitset<T> right) => left._bits == right._bits;
+    public static bool operator !=(Bitset<T> left, Bitset<T> right) => left._bits != right._bits;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Enumerator GetEnumerator() => new Enumerator(_bits);
+    public readonly Enumerator GetEnumerator() => new Enumerator(_bits);
 
+    /// Walks the set bits' indexes from the lowest up.
     public struct Enumerator
     {
-        private ulong _remaining;
+        private T _remainingBits;
         private int _current;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal Enumerator(ulong bits)
+        internal Enumerator(T bits)
         {
-            _remaining = bits;
+            _remainingBits = bits;
             _current = -1;
         }
 
-        public int Current => _current;
+        public readonly int Current => _current;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool MoveNext()
         {
-            if (_remaining == 0UL) return false;
-            int idx = BitOperations.TrailingZeroCount(_remaining);
-            _remaining &= _remaining - 1UL;
-            _current = idx;
+            if (_remainingBits == T.Zero) return false;
+            _current = int.CreateTruncating(T.TrailingZeroCount(_remainingBits));
+            _remainingBits &= _remainingBits - T.One;
             return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Enumerator GetEnumerator() => this;
+        public readonly Enumerator GetEnumerator() => this;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Equality / ToString
-    // ─────────────────────────────────────────────────────────────────────────
-
-    public override string ToString()
+    /// "[ 3, 17, 40 ]", or "[]" when empty. Cold.
+    public override readonly string ToString()
     {
-        ulong b = _bits;
-        if (b == 0) return "[]";
-
-        var sb = new System.Text.StringBuilder(2 + Count * 4);
-        sb.Append("[ ");
-
-        bool first = true;
-        while (b != 0)
+        if (_bits == T.Zero) return "[]";
+        StringBuilder stringBuilder = new StringBuilder(2 + Count * 4);
+        stringBuilder.Append("[ ");
+        bool isFirst = true;
+        foreach (int bitIndex in this)
         {
-            int i = BitOperations.TrailingZeroCount(b);
-            b &= b - 1;
-
-            if (!first) sb.Append(", ");
-            sb.Append(i);
-            first = false;
+            if (!isFirst) stringBuilder.Append(", ");
+            stringBuilder.Append(bitIndex);
+            isFirst = false;
         }
-
-        sb.Append(" ]");
-        return sb.ToString();
+        stringBuilder.Append(" ]");
+        return stringBuilder.ToString();
     }
 
-    public string ToBitString()
+    /// "| 1 | 0 | ... |", one cell per bit from index 0 up. Cold.
+    public readonly string ToBitString()
     {
-        System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
-        sb.Append('|');
-        for (int i = 0; i < 64; i++)
+        StringBuilder stringBuilder = new StringBuilder(s_length * 4 + 1);
+        stringBuilder.Append('|');
+        for (int bitIndex = 0; bitIndex < s_length; bitIndex++)
         {
-            sb.Append(' ');
-            sb.Append(((_bits >> i) & 1UL) != 0UL ? '1' : '0');
-            sb.Append(" |");
+            stringBuilder.Append(' ');
+            stringBuilder.Append(this[bitIndex] ? '1' : '0');
+            stringBuilder.Append(" |");
         }
-        return sb.ToString();
+        return stringBuilder.ToString();
     }
 }

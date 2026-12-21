@@ -1722,6 +1722,25 @@ change. No harm was found on disk or in memory before it: the server overwrites 
 site sets its strings, and the 9,581 segment session events all hold an empty `ProductGroupRoot`. Sizes and layouts are
 unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports C++ as not affected (nothing to port).
 
+## Bitset: one generic struct, four widths (2026-12-21)
+
+`Tools/Bitset.cs` is `Bitset<T>` over an unsigned integer; `Bitset64`, `Bitset32`, `Bitset16` and `Bitset8` are global
+aliases for `Bitset<ulong>`, `<uint>`, `<ushort>` and `<byte>`, declared once in `HFT.targets` (`<Using ... Alias=...>`).
+Why: a narrower set (for example `AlgoState.ReasonsByBehaviour` as 16 × `Bitset32`, 64 B instead of 128) needed the same
+members, and a copy per width is four copies of one file. Behaviour and layout of `Bitset64` are unchanged: a struct of
+one `ulong`, 8 bytes; an old-vs-new differential test (2,000,000 random masks and indexes over every member, plus 1,000,000
+for `Bitset8` against the 64-bit one truncated) found 0 differences.
+- **Cost.** JIT, .NET 10, scratch benchmark of the old struct against the generic one: Set+Test 1.352 vs 1.363 ns, walking
+  the set bits 4.333 vs 7.283 ns (the same tzcnt/blsr/popcnt instructions, only the block layout differs, 113 vs 115 B
+  of code), GetNthSetBit 4.782 vs 4.781 ns, AtomicSet 2.701 vs 2.540 ns (noise ±0.23). NativeAOT code was not measured.
+- **Width-specific code** is a `typeof(T) == typeof(...)` branch, folded away per width by the JIT: `AtomicLoad`
+  (`Volatile.Read`), `AtomicSet`/`AtomicClear` (`Interlocked.Or`/`And` for 64 and 32 bits; 16 and 8 bits have no
+  `Interlocked.Or`, so a compare-exchange loop), and `GetNthSetBit` (64-bit `pdep`, else the 32-bit form).
+- **Narrow `GetNthSetBit` past the last set bit** returns 32, not the width; callers ask only for n < `Count`.
+- **JSON**: `BitsetJsonConverter<T>` writes every width as its mask, one number, as `Bitset64` always was.
+- **The strategy codebases** (PRODUCTION_Equity, _Forex, _Ladder, _Metals) build against Staging through their own copy of
+  `HFT.targets`; a global alias does not travel with `Tools.dll`, so each copy must carry the same four `<Using>` lines.
+
 ## The strategy loop's thread (2026-12-16)
 
 A realtime strategy's socket loop spins at SCHED_FIFO 99 on its CoreGroup's strategy core. It used to spin on the main
@@ -2436,6 +2455,36 @@ Three things make that safe:
   thread drops the reader when it drops the link.
 
 The trading server's reads are unchanged: `TryRead` is still gated, so nothing a dead strategy left unread is processed.
+
+### Logging forgets symbols at every server restart (2026-12-21)
+
+**WARNING: Logging's symbol tables must never outlive one run of the trading server. If they ever do, Logging names
+records with the wrong symbols, writes fills, positions and risk limits into the wrong symbol's files, and the server
+reads those files back at its next start: wrong positions and wrong risk limits in production.**
+
+Every audit tap (`AuditWriter`) keeps its own table from instrument id to symbol (`_symbols`), filled from the
+`AllocateInstrument` records that pass through it and never overwritten (`TryAdd`). An instrument id means one symbol
+only for one run of the trading server: a restart hands ids out again, in a new order. The table is right only because
+it is thrown away at every restart:
+
+- Logging's own socket has no `Persistance`, so when the trading server's process dies its links close within a
+  millisecond and are torn down a second later (`OnDirectUnsubscribed`); the `.server` link takes every client tap with
+  it (`UnsubscribeChildren`), and each tap's table goes with its writer.
+- The new server is refused (`ConnectRefusal.Closing`) until that teardown is done, so it always connects to fresh taps,
+  and every instrument it allocates or restores (`LoadInstruments`) is announced again.
+
+Checked on the CME box (2026-12-21): Logging ran from 2026-12-16 07:36 through the production stop of 2026-12-18 16:01
+(87 server links and 13 client taps torn down) and the start of 2026-12-20 17:40 (87 and 8 built fresh); the audits after
+the restart hold no `UnknownSymbol`. So production can restart over a weekend under a Logging process that keeps running.
+
+Never do any of these without first making the tables follow the restart (cleared, or keyed by something stable such as
+the exchange instrument id):
+- set `Persistance` on Logging's `ServerSocket`;
+- keep a tap, or its `AuditWriter`, across a `.server` link's teardown (`OnChildSubscribed` reuses a tap that is not
+  being disposed);
+- move the symbol table out of `AuditWriter` into anything longer-lived (the `LoggingServer`, a static, a file);
+- let `AllocateInstrument` overwrite an entry instead, as a "fix": a record read before the new allocation would still be
+  named from the old run.
 
 ### A connect never restarts a ring (2026-11-24)
 

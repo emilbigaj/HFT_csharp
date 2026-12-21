@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -123,7 +124,10 @@ public static class Json
         Options.Converters.Add(new DurationJsonConverter());     // Duration ↔ string
         Options.Converters.Add(new DoubleJsonConverter());
         Options.Converters.Add(new FloatJsonConverter());
-        Options.Converters.Add(new Bitset64JsonConverter());
+        Options.Converters.Add(new BitsetJsonConverter<ulong>());
+        Options.Converters.Add(new BitsetJsonConverter<uint>());
+        Options.Converters.Add(new BitsetJsonConverter<ushort>());
+        Options.Converters.Add(new BitsetJsonConverter<byte>());
         Options.Converters.Add(new ExceptionJsonConverterFactory());
 
         // The MutableResolver chain only contains source-gen contexts; GetTypeInfo
@@ -231,18 +235,12 @@ public sealed class TimeZoneInfoJsonConverter : JsonConverter<TimeZoneInfo>
     }
 }
 
-public sealed class Bitset64JsonConverter : JsonConverter<Bitset64>
+/// A bitset as its mask, one JSON number, at every width.
+public sealed class BitsetJsonConverter<T> : JsonConverter<Bitset<T>> where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<T>
 {
-    public override Bitset64 Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        ulong raw = reader.GetUInt64();
-        return new Bitset64(raw);
-    }
+    public override Bitset<T> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => new(T.CreateChecked(reader.GetUInt64()));
 
-    public override void Write(Utf8JsonWriter writer, Bitset64 value, JsonSerializerOptions options)
-    {
-        writer.WriteNumberValue(value.Raw);
-    }
+    public override void Write(Utf8JsonWriter writer, Bitset<T> value, JsonSerializerOptions options) => writer.WriteNumberValue(ulong.CreateTruncating(value.Raw));
 }
 
 public sealed class TimeSpanJsonConverter : JsonConverter<TimeSpan>
