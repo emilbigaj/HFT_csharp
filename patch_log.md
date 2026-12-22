@@ -3218,7 +3218,7 @@ numbers 21 and 101–128 and `<contract>.Statistics.Tick.zstd` below never shipp
 ## 2026-10-28 — The THREADRIPPER and Adrian desks reach the CME box over Tailscale
 
 - `Publish/RiskDesk/Templates/Adrian/MirrorConfig.json` — dials the box's Tailscale address `100.119.146.54:27793` (was:
-  listening on 27793 for the box's public address 204.14.4.196). `Templates/THREADRIPPER/MirrorConfig.json` (edited by
+  listening on 27793 for the box's public address). `Templates/THREADRIPPER/MirrorConfig.json` (edited by
   hand) dials the same address, the VPN one kept in a comment. Why: the TNS VPN drops constantly, and each drop closes a
   desk's stand-ins, which cancels its remote orders. Both configs load and pass `MirrorConfig.ThrowIfInvalid`. Needs on
   the box: each desk's Tailscale address in the Local Mirror's `IPWhitelist`, and Adrian's address dropped from its
