@@ -41,7 +41,7 @@ public enum ReferencePriceType : byte   // explicit values: in the row; what a P
 }
 
 [RegisterJson]
-public enum AlgoBehaviour : byte   // explicit values: indexes in the AlgoState row, at most 16; the strategy's label for the trader, which an algo may act on (Algo.IsBehaviourActive)
+public enum AlgoBehaviour : byte   // explicit values: indexes in the AlgoState row, at most 14 (16 until 2026-12-21); the strategy's label for the trader, which an algo may act on (Algo.IsBehaviourActive)
 {
     Pull = 0,           // rests nothing, either side
     PullBids = 1,       // rests no bids
@@ -59,7 +59,7 @@ public enum AlgoBehaviour : byte   // explicit values: indexes in the AlgoState 
 }
 
 [RegisterJson]
-public enum AlgoBehaviourReason : byte   // explicit values: bit positions in the AlgoState row, at most 64; renumbered into groups 2026-12-13
+public enum AlgoBehaviourReason : byte   // explicit values: bit positions in the AlgoState row, at most 32 (64 until 2026-12-21); renumbered into groups 2026-12-13
 {
     // The strategy itself
     Initializing = 0,      // the strategy's statistics are not yet initialized
@@ -780,21 +780,30 @@ public struct PositionOrderState()
     public override string ToString() => Json.Serialize(this);
 }
 
-/// What one algo is doing because its strategy's code said so, and why: for each AlgoBehaviour, the reasons holding it on. Several
-/// can hold at once, like a reject's reasons. A label for the AlgoWidget, which an algo may act on (Algo.IsBehaviourActive). Written only by that strategy's
-/// algo, when a reason changes (the server resets it at allocation). Hot path to write, cold to read (see Spec.md "Algo behaviours").
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 192)]   // Why: 144 bytes used, three cache lines; Size pads the tail, not a fixed buffer: that puts a stack-cookie check in every frame holding the struct
+/// One client's row for one position: its active orders, and what its algo is doing because the strategy's code said so, and why
+/// (for each AlgoBehaviour, the reasons holding it on; several can hold at once, like a reject's reasons). Read by the AlgoWidget;
+/// an algo may act on its behaviours (Algo.IsBehaviourActive). Written only by that client's Position, on the strategy thread, when
+/// an order starts or ends or a reason changes (the server resets it at allocation). Hot path to write, cold to read (see Spec.md
+/// "Algo behaviours").
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]   // Why: two cache lines, the orders in the first, the behaviours and their timestamp (read together) in the second; 192 bytes with 16 x Bitset64 before 2026-12-21
 [RegisterJson]
 [method: MethodImpl(MethodImplOptions.AggressiveInlining)]   // Why: the compiler zeroes every field, so the JIT judges the constructor too big to inline
 public struct AlgoState()
 {
     public Header<OrderType> Header = new(OrderType.AlgoState);   // @0: 4 bytes, the type in the first
-    private byte _reserved0;                                       // @4
-    private byte _reserved1;                                       // @5
-    private byte _reserved2;                                       // @6
-    private byte _reserved3;                                       // @7
-    public Timestamp Timestamp;                                    // @8: when a reason last changed
-    public Array16<Bitset64> ReasonsByBehaviour;                   // @16: indexed by AlgoBehaviour, the AlgoBehaviourReasons holding it on
+    private byte _reserved4;                                       // @4
+    private byte _reserved5;                                       // @5
+    private byte _reserved6;                                       // @6
+    private byte _reserved7;                                       // @7
+    public Bitset64 IsOrderActive;                                 // @8: the client's order slots working for this position, set at Create, cleared at Done
+    private ulong _reserved16;                                     // @16
+    private ulong _reserved24;                                     // @24
+    private ulong _reserved32;                                     // @32
+    private ulong _reserved40;                                     // @40
+    private ulong _reserved48;                                     // @48
+    private ulong _reserved56;                                     // @56
+    public Timestamp Timestamp;                                    // @64, the second line: when a reason last changed
+    public Array14<Bitset32> ReasonsByBehaviour;                   // @72: indexed by AlgoBehaviour, the AlgoBehaviourReasons holding it on
 
     /// "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)": each behaviour that is on, with its reasons; empty when
     /// none is. Cold: the widget's and the JSON's.
@@ -803,9 +812,9 @@ public struct AlgoState()
         get
         {
             List<string> behaviourStrings = new();
-            for (int behaviourIndex = 0; behaviourIndex < Array16<Bitset64>.Length; behaviourIndex++)
+            for (int behaviourIndex = 0; behaviourIndex < Array14<Bitset32>.Length; behaviourIndex++)
             {
-                Bitset64 reasons = ReasonsByBehaviour[behaviourIndex];
+                Bitset32 reasons = ReasonsByBehaviour[behaviourIndex];
                 if (reasons.IsEmpty)
                     continue;
                 List<string> reasonNames = new();

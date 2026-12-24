@@ -4,6 +4,32 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-21 — AlgoState in two cache lines: the order slots in the first, the behaviours and their timestamp in the second
+
+- Why: the user, on 18 reasons in 64-bit sets: not 192 bytes for behaviours that may never happen; "use Bitset32"; put the
+  position's `IsOrderActive` in the row, so the widget can see orders the server never answered; then "cut the array down
+  to 14 and put timestamp at the start of the cacheline, because Timestamp and behaviours are read together".
+  (A one-line version, 20 reasons × `Bitset16` of behaviours with private counts, was built the same day and dropped for
+  this simpler one before any commit; see Spec.md "Algo behaviours".)
+- `Execution/Order.cs`: `AlgoState` is 128 bytes: `IsOrderActive` @8 (`Bitset64`); `Timestamp` @64; `ReasonsByBehaviour`
+  @72 (`Array14<Bitset32>`); `AlgoBehaviour` at most 14, `AlgoBehaviourReason` at most 32. `BehavioursString` prints as before.
+- `Provider/Position.cs` owns the row: `_isOrderActive` is now the row's `IsOrderActive`, stored in place at Create and Done;
+  `SetBehaviour`/`IsBehaviourActive` moved here from `Strategy/Algo.cs` (one-line calls now). The row is fetched only for a
+  `ClientContext`'s positions.
+- `Tools/Array.cs`: `Array14<T>` and its converter; `Bitset32` registered (was `Bitset64`). `Tools/Json.cs`: the four Bitset
+  widths in `SystemJsonContext` (a set inside an inline array has no generated metadata otherwise; AlgoState's JSON threw
+  without it). `Tools/Bitset.cs`: a narrow width's indexer tests through `uint` (64-bit path unchanged).
+- Checked in scratch: 2,000 random SetBehaviour sequences give the same active behaviours and the same `BehavioursString`
+  as the old row; JSON round-trips; the Bitset differential test still finds 0 differences. Debug and Release build with
+  0 errors.
+- Hot path (BenchmarkDotNet, real SharedArray row, 8 rules a pass, old -> new): no change 4.96 -> 4.42 ns, one flip 8.57 -> 9.57 ns,
+  IsBehaviourActive x 8 3.03 -> 3.89 ns; a Create and its Done 0.98 ns for the two in-place stores; 0 B. The flip and
+  IsActive gaps are the benchmark loop's alignment, not the row: the disassembly is the same loop (the new row tests a bit
+  with shrx+and instead of bt+setb+movzx and copies 128 bytes instead of 192), only the old one got an alignment nop, and
+  with DOTNET_JitAlignLoops=0 the new row is equal or faster in all three (8.1 -> 7.9, 12.2 -> 11.6, 5.6 -> 5.2 ns).
+- Layout change, lockstep (P95, L21): every process mapping `<server>/AlgoStates`, the C++ server included, deploys
+  together, with the old region removed. Audit lines written before show the old `ReasonsByBehaviour` shape (16 entries).
+
 ## 2026-12-21 — One build for every strategy: HFT\Strategy.targets, shipped through Staging
 
 - Why: every strategy codebase carried a 50-line copy of the same `HFT.targets`; the user asked for one file in Staging that

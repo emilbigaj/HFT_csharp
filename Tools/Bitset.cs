@@ -47,7 +47,9 @@ public struct Bitset<T> where T : unmanaged, IBinaryInteger<T>, IUnsignedNumber<
     public bool this[int index]
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        readonly get => (_bits & (T.One << index)) != T.Zero;
+        readonly get => typeof(T) == typeof(ulong)
+            ? (_bits & (T.One << index)) != T.Zero
+            : ((uint.CreateTruncating(_bits) >> (index & (s_length - 1))) & 1U) != 0;   // Why: a narrow T's generic shift adds zero-extensions, about 0.5 ns a test (see Spec.md "Bitset")
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         set
         {

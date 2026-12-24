@@ -1497,12 +1497,12 @@ for `VolatilitySpike` while the second month's one-second volatility is above 6 
   `TemplateLadderAlgo` checks its own book without a label (2026-12-09). Why: when the algo also wrote InvalidQuote from its
   own book alone, an unquoted front month had the strategy set the bit and the algo clear it on every book change, two row
   writes a pass and a widget showing no Pull.
-- **Several at once, each with its own reasons.** The row holds, for each behaviour, a `Bitset64` of the reasons holding it on.
+- **Several at once, each with its own reasons.** The row holds, for each behaviour, a `Bitset32` of the reasons holding it on.
   A behaviour is on while any of its reasons is set. Why not one reason set shared by every behaviour: say Pull is on for both
   InvalidQuote and SessionClose. When the quote comes back, clearing InvalidQuote must leave Pull on for SessionClose, and the
   widget must be able to say which reason holds which behaviour. `AlgoState.BehavioursString` shows it as
   `Pull(SessionClose) | WidenExits(VolatilitySpike, EconomicEvent)`, in the `|` style of a reject's reasons.
-- **Behaviours** (`AlgoBehaviour`, at most 16): Pull, PullBids, PullAsks, PullExits, Widen, WidenBids, WidenAsks,
+- **Behaviours** (`AlgoBehaviour`, at most 14; 16 until 2026-12-21): Pull, PullBids, PullAsks, PullExits, Widen, WidenBids, WidenAsks,
   WidenEntries, WidenExits, ReduceOnly, HedgeOnly, Wait and Creep.
   - Entries add to the position and exits reduce it.
   - There is no PullEntries, because that is ReduceOnly.
@@ -1510,7 +1510,7 @@ for `VolatilitySpike` while the second month's one-second volatility is above 6 
   - Creep steps toward its price a tick at a time.
   - This ReduceOnly is the strategy's, acted on by its algo (`TemplateLadderAlgo`). The risk switch's ReduceOnly on the
     position is separate, and the RiskLayer enforces it (see "Algo stop").
-- **Reasons** (`AlgoBehaviourReason`, at most 64), in groups since 2026-12-13 (the user: logical order; renumbered, so the
+- **Reasons** (`AlgoBehaviourReason`, at most 32; 64 until 2026-12-21), in groups since 2026-12-13 (the user: logical order; renumbered, so the
   widget lists them in this order too):
   - the strategy: Initializing 0 (its statistics are not yet initialized);
   - the market: InvalidQuote 1, LiquidityGone 2, VolatilitySpike 3, BidAskForecast 4, DailyPriceBands 5;
@@ -1523,18 +1523,41 @@ for `VolatilitySpike` while the second month's one-second volatility is above 6 
     rolled out of, the position moving off it).
   A working position order is not a reason:
   the widget reads that from the position's `PositionOrderTarget` row.
-- **The row.** `AlgoState` (`OrderType` 21, 192 bytes). `Header<OrderType>` takes 4 bytes, then `Timestamp` @8 (when a reason
-  last changed), then `ReasonsByBehaviour` @16 (16 × `Bitset64`, indexed by behaviour).
-  - There is one row per position in `<server>/AlgoStates`, created right after `PositionOrderStates`, at
-    `GetLocalPositionIndex(strategyId, instrumentId)`.
-  - Only the strategy's algo writes it, and only when a reason changes.
-  - The server resets it at `AllocatePosition`, so a restarted strategy starts with no behaviours, as it starts with no
-    position order.
-- **Cost on the hot path.** Measured with BenchmarkDotNet in a scratch copy, 8 rules a pass, on a desktop:
-  - 5.7 ns a pass when nothing changes: one bit compare a rule;
-  - 7.5 ns for the first draft, which wrote two bits a rule;
-  - about 8.5 ns more when a rule flips, for `Clock.Now` and the row write;
+- **The row.** `AlgoState` (`OrderType` 21, 128 bytes, two cache lines, one job each):
+  - first line: `Header<OrderType>` @0 (4 bytes), 4 reserved, `IsOrderActive` @8 (`Bitset64`, the client's order slots
+    working for this position), 48 reserved;
+  - second line: `Timestamp` @64 (when a reason last changed), then `ReasonsByBehaviour` @72 (14 × `Bitset32`, indexed by
+    behaviour). Why together: the timestamp and the behaviours are written and read together, so one line serves both.
+  - Until 2026-12-21 it was 192 bytes: 16 × `Bitset64` of reasons by behaviour, 128 bytes for a table of 13 behaviours × 18
+    reasons. 32-bit sets and 14 behaviours fit the table and its timestamp in one line. The shared-memory entry (64-byte
+    frame header + row) went from 256 to 192 bytes. Every process that maps `<server>/AlgoStates` (server, strategies,
+    Workspace, Mirror, C++ server) deploys together; the Mirror's layout hash changes with it (L21).
+  - Declined the same day: one 64-byte line with the table turned round (20 reasons × `Bitset16` of behaviours) and the
+    order slots in it. It halved the entry to 128 bytes, but needed `Array20`, a private reason count per behaviour for
+    `IsBehaviourActive`, and a reversed `BehavioursString`, about 35 lines more for the same speed. The user chose the
+    simpler two lines; the cost is 64 bytes more per position (at 64 clients the region reaches the 2 GB limit at about
+    174,000 instruments instead of 262,000).
+  - There is one row per position and client in `<server>/AlgoStates`, created right after `PositionOrderStates`, at
+    `GetLocalPositionIndex(clientId, instrumentId)`.
+  - The client's `Position` owns it (`Algo.SetBehaviour` and `IsBehaviourActive` call it): it writes the row when a reason
+    changes, and stores `IsOrderActive` in place at every Create and Done (`Client.Create`, `Client.OnOrderState`).
+    Why in place: one aligned 8-byte store, which a reader's copy never sees torn, costs about 0.6 ns where a row write
+    costs about 5.6, and it touches only the first line. Why in this row: the widget can show an order the algo sent that
+    the server never answered. A position of a GUI's manual client keeps its slots in the GUI's own client-id row, which no
+    widget reads yet.
+  - The server resets it at `AllocatePosition`, so a restarted strategy starts with no behaviours and no order slots, as it
+    starts with no position order.
+- **Cost on the hot path.** Measured with BenchmarkDotNet in a scratch copy, through a real `SharedArray` row, 8 rules a
+  pass, on a desktop (2026-12-21, 192-byte row before, 128-byte row now):
+  - a pass when nothing changes: 4.96 ns before, 4.42 ns now (one bit test a rule);
+  - a pass with one flip: 8.57 ns before, 9.57 ns now (`Clock.Now` and the row write);
+  - `IsBehaviourActive` × 8: 3.03 ns before, 3.89 ns now (one 4-byte compare a behaviour);
+  - a Create and its Done: 0.98 ns for the two in-place stores of `IsOrderActive`;
   - no allocation.
+  - The flip and `IsBehaviourActive` gaps are where the JIT placed the benchmark's loop, not the row: the code is the same
+    loop (the new row tests a bit with fewer instructions and copies 128 bytes instead of 192), only the old loop got an
+    alignment pad, and with loop alignment off (`DOTNET_JitAlignLoops=0`) the new row is equal or faster in all three.
+  - A narrow set's bit test goes through `uint` (see "Bitset"); through generic 16-bit math it was 0.5 ns slower.
   On the box, the first write after the widget has read the row costs more (a reader on another core), but that happens only
   on a change. A rule that flips every pass writes every pass, and nothing smooths it out.
 
@@ -1726,7 +1749,7 @@ unchanged, and so is the Mirror's layout hash (it hashes sizes). HFT_cpp reports
 
 `Tools/Bitset.cs` is `Bitset<T>` over an unsigned integer; `Bitset64`, `Bitset32`, `Bitset16` and `Bitset8` are global
 aliases for `Bitset<ulong>`, `<uint>`, `<ushort>` and `<byte>`, declared once in `Tools/Bitset.props` (`<Using ... Alias=...>`).
-Why: a narrower set (for example `AlgoState.ReasonsByBehaviour` as 16 × `Bitset32`, 64 B instead of 128) needed the same
+Why: a narrower set (for example `AlgoState.ReasonsByBehaviour`, 14 × `Bitset32` since 2026-12-21, 56 B instead of 128) needed the same
 members, and a copy per width is four copies of one file. Behaviour and layout of `Bitset64` are unchanged: a struct of
 one `ulong`, 8 bytes; an old-vs-new differential test (2,000,000 random masks and indexes over every member, plus 1,000,000
 for `Bitset8` against the 64-bit one truncated) found 0 differences.
@@ -1735,7 +1758,9 @@ for `Bitset8` against the 64-bit one truncated) found 0 differences.
   of code), GetNthSetBit 4.782 vs 4.781 ns, AtomicSet 2.701 vs 2.540 ns (noise ±0.23). NativeAOT code was not measured.
 - **Width-specific code** is a `typeof(T) == typeof(...)` branch, folded away per width by the JIT: `AtomicLoad`
   (`Volatile.Read`), `AtomicSet`/`AtomicClear` (`Interlocked.Or`/`And` for 64 and 32 bits; 16 and 8 bits have no
-  `Interlocked.Or`, so a compare-exchange loop), and `GetNthSetBit` (64-bit `pdep`, else the 32-bit form).
+  `Interlocked.Or`, so a compare-exchange loop), `GetNthSetBit` (64-bit `pdep`, else the 32-bit form), and the indexer's
+  read: a narrow width tests its bit through `uint` (the index masked to the width, as before), because generic 16-bit math
+  added zero-extensions, about 0.5 ns a test in `AlgoState`'s `SetBehaviour`; the 64-bit read is unchanged.
 - **Narrow `GetNthSetBit` past the last set bit** returns 32, not the width; callers ask only for n < `Count`.
 - **JSON**: `BitsetJsonConverter<T>` writes every width as its mask, one number, as `Bitset64` always was.
 - **Where the aliases live.** A global alias is not written into the DLL, so every consuming project must declare it.

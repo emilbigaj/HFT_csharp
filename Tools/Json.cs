@@ -25,6 +25,10 @@ public sealed class RegisterJsonAttribute : Attribute
 [JsonSerializable(typeof(List<object>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(Dictionary<string, object>))]
+[JsonSerializable(typeof(Bitset64))]    // Why the four: a set inside an inline array (AlgoState.ReasonsByBehaviour) is reached by no context's generator
+[JsonSerializable(typeof(Bitset32))]
+[JsonSerializable(typeof(Bitset16))]
+[JsonSerializable(typeof(Bitset8))]
 public sealed partial class SystemJsonContext : JsonSerializerContext
 {
     [System.Runtime.CompilerServices.ModuleInitializer]

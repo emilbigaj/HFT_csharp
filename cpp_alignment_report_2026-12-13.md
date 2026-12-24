@@ -36,6 +36,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P93 | `PositionOrderTarget::TryGetReferenceTicks` and `GetRemainingQuantity` extracted from `NewPeggedTargets` / `IsReached`, behaviour unchanged (the C# widget's ladder marks call them) | SHOULD MIRROR (structure) | none |
 | C53 | Session events one folder per CME environment (`Z:\SessionEvent\CME\<environment>`, each from its own TradingSessionList.dat); `CalendarPublisher` takes the environment | NOTHING TO PORT (C#; CME reader done in CME 68ade25) | none |
 | P94 | `Bitset<T>` generic over an unsigned integer; `Bitset64/32/16/8` its widths; `Bitset64` layout and behaviour unchanged, no narrow width used yet | SHOULD MIRROR (structure) | none |
+| P95 | `AlgoState` 128 bytes: `IsOrderActive` (`Bitset64`) @8 in the first line; `Timestamp` @64 and `ReasonsByBehaviour` @72 (14 × `Bitset32`; was 16 × `Bitset64` @16) in the second; behaviours at most 14, reasons at most 32; the client's `Position` owns the row; new `Array14<T>` | MUST PORT | L21 |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

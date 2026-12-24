@@ -96,17 +96,41 @@ public sealed class Position
     {
         Fill?.Invoke(in fill);
     }
-    public void OnOrderDone(int localOrderIndex)
+    public void OnOrderDone(int localOrderIndex) => SetOrderActive(localOrderIndex, isActive: false);
+
+    public void OnOrderActive(int localOrderIndex) => SetOrderActive(localOrderIndex, isActive: true);
+
+    // Marks one order slot working or not and stores the slots into the row, so the widget sees an order the server has not answered yet.
+    // Hot path, strategy thread: one bit and one 8-byte store; no allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetOrderActive(int localOrderIndex, bool isActive)
     {
-        _isOrderActive.Clear(localOrderIndex);
+        _algoState.IsOrderActive[localOrderIndex] = isActive;
+        _algoStateEntry.GetRef().IsOrderActive = _algoState.IsOrderActive;   // Why in place, not a row write: one aligned 8-byte store, never seen torn (see Spec.md "Algo behaviours")
     }
 
-    public void OnOrderActive(int localOrderIndex)
+    // Turns one behaviour on or off for one reason, and publishes the row when that changed it; returns isActive, so a rule reads as
+    // one if (see Spec.md "Algo behaviours"). Hot path: a bit compare; on a change a Clock.Now and a row write. No allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool SetBehaviour(AlgoBehaviour algoBehaviour, AlgoBehaviourReason algoBehaviourReason, bool isActive)
     {
-        _isOrderActive.Set(localOrderIndex);
+        // Step 1: nothing to do when the reason already reads so
+        ref Bitset32 reasons = ref _algoState.ReasonsByBehaviour[(int)algoBehaviour];
+        if (reasons[(int)algoBehaviourReason] == isActive)
+            return isActive;
+
+        // Step 2: record the change and publish it for the AlgoWidget
+        reasons[(int)algoBehaviourReason] = isActive;
+        _algoState.Timestamp = Clock.Now;
+        _algoStateEntry.Write(in _algoState);
+        return isActive;
     }
 
-    // _isOrderActive holds LOCAL slots, but order rows are addressed globally. The owner comes from
+    // True while any reason holds this behaviour on. Hot path: one compare.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsBehaviourActive(AlgoBehaviour algoBehaviour) => !_algoState.ReasonsByBehaviour[(int)algoBehaviour].IsEmpty;
+
+    // IsOrderActive holds LOCAL slots, but order rows are addressed globally. The owner comes from
     // the context, not from this row's header: the header is persisted and restamped by the server on
     // allocation (and AllocateInstrument can return early without writing it at all), so it is not a
     // sound source of identity. _ownerClientId is fixed for the life of the context.
@@ -119,8 +143,9 @@ public sealed class Position
         return orderId;
     }
 
-    public Bitset64 IsOrderActive => _isOrderActive;
-    private Bitset64 _isOrderActive = new Bitset64();
+    public Bitset64 IsOrderActive => _algoState.IsOrderActive;
+    private readonly SharedArrayEntry<AlgoState> _algoStateEntry;   // this client's row for the position; none for a ServerContext's positions, which never take an order
+    private AlgoState _algoState = new();                            // this client's copy of that row; only the strategy thread writes it
     private readonly Context _context;
     private readonly int _clientId;
 
@@ -130,6 +155,8 @@ public sealed class Position
         _context = context;
         _clientId = clientId;
         _headerEntry = context.GetPositionHeader(instrument.InstrumentId);
+        if (context is ClientContext clientContext)
+            _algoStateEntry = clientContext.GetAlgoState(clientContext.ClientId, instrument.InstrumentId);
     }
 
 
@@ -154,7 +181,7 @@ public sealed class Position
 
         // Step 2: our resting levels per side, while the book shows every order's latest state
         bool isBookCaughtUp = true;
-        Bitset64 isOrderActive = _isOrderActive;
+        Bitset64 isOrderActive = _algoState.IsOrderActive;
         StackList<Level> userBids = new StackList<Level>(stackalloc Level[isOrderActive.Count]);
         StackList<Level> userAsks = new StackList<Level>(stackalloc Level[isOrderActive.Count]);
         while (isBookCaughtUp && !isOrderActive.IsEmpty)
@@ -251,7 +278,7 @@ public sealed class Position
             // We can access private members of Position because we are a nested type
             _position = position;
             _context = position._context;
-            _isOrderActive = position._isOrderActive;
+            _isOrderActive = position._algoState.IsOrderActive;
             _current = default;
         }
 

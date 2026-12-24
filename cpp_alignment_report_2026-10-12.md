@@ -2543,6 +2543,36 @@ the `Statistic` record before them, are gone. Port this version only.
   is a layout change and will come as its own P item when approved. Nothing uses a narrow width yet.
 - **Not lockstep:** nothing on a wire or in shared memory.
 
+### P95. MUST PORT, LOCKSTEP: `AlgoState` is 128 bytes: the position's order slots in the first line, the behaviours and their timestamp in the second (C# `Execution/Order.cs`, `Provider/Position.cs`, `Strategy/Algo.cs`, `Tools/Array.cs`, `Tools/Bitset.cs`; Spec.md "Algo behaviours"; 2026-12-21)
+
+- **New layout** (`OrderType` 21, `Pack = 1`, `Size = 128`):
+
+  | Offset | Field | Bytes |
+  |---|---|---|
+  | 0 | `Header<OrderType>` | 4 |
+  | 4 | reserved | 4 |
+  | 8 | `IsOrderActive`: `Bitset64`, the client's order slots working for this position | 8 |
+  | 16 | reserved | 48 |
+  | 64 | `Timestamp` (when a reason last changed) | 8 |
+  | 72 | `ReasonsByBehaviour`: 14 × `Bitset32`, indexed by `AlgoBehaviour`, the `AlgoBehaviourReason`s holding it on | 56 |
+
+  Was 192 bytes: `Timestamp` @8, `ReasonsByBehaviour` @16 as 16 × `Bitset64`. Same meaning per set (bit r of behaviour b's
+  set = reason r holds b on), narrower. The shared-memory entry of `<server>/AlgoStates` goes from 256 to 192 bytes
+  (64-byte frame header + row).
+- **`AlgoBehaviour`** at most 14 (13 used, values unchanged); **`AlgoBehaviourReason`** at most 32 (18 used, values unchanged).
+- **Who writes it (C# client side):** the client's `Position` owns the row. `SetBehaviour` writes the whole row on a change,
+  as before. `IsOrderActive` is set at Create and cleared at Done and stored in place into the row (one aligned 8-byte store
+  in the first line, no seqlock write); it replaces the client's private `Position._isOrderActive`. A C++ `Client` that owns
+  positions mirrors this; the C++ server only maps the region and resets a row at `AllocatePosition` (a fresh `AlgoState`
+  with the header set, everything else zero).
+- **`Bitset<T>` indexer read** for narrow widths tests the bit through `uint` with the index masked to the width: same
+  behaviour as before, cheaper code. The 64-bit path is unchanged.
+- **New `Array14<T>`** inline array (JSON: an array of 14 numbers).
+- **Why:** 192 bytes for 13 behaviours × 18 reasons; the order slots in the row so the widget sees orders the server never
+  answered; the timestamp beside the behaviours because they are written and read together.
+- **Lockstep (L21):** the C++ server maps `<server>/AlgoStates` and resets its rows; it deploys with this C# commit. JSON
+  changes: `IsOrderActive` is new, `ReasonsByBehaviour` has 14 entries.
+
 ---
 
 ## 8. Do not port (C#-only)
@@ -2971,6 +3001,11 @@ listed.
     and new ends refuse each other.
   - Strategy code built on the library must rename: `InstrumentHeader256` is `InstrumentHeader`, `x.AsInstrumentHeader().Y`
     is `x.Definition.Y` or `x.State.Y`, `instrument.Header.TickSize` is `instrument.Header.State.TickSize`.
+- **L21. AlgoState 128 bytes (P95): the C++ server, every C# process on the box and every desk package together, with the
+  old `AlgoStates` region removed under `/dev/shm`.**
+  - Each entry shrinks from 256 to 192 bytes and `Timestamp` and the reason sets move, so an old reader of a new region, or
+    the reverse, misreads every row.
+  - The Mirror's layout hash changes (the row size is in it), so old and new ends refuse each other.
 
 ---
 
