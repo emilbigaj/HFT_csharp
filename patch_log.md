@@ -35,7 +35,8 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 - **Breaks strategies:** `Algo.Target`/`TryTarget` throw past the position's order rows, so a strategy that works more than 8 orders in a
   position must call `GetPosition(instrument, n)`. `Client.HasFreeOrderSlot` is `Position.HasFreeOrderSlot`; `OrderId.InstrumentId` is
   `Context.GetInstrumentId(orderId)`; a hand-made id for a slot is `Position.GetOrderId(slot)`; `Context.PositionIds` is
-  `PositionInstrumentIds`.
+  `PositionInstrumentIds`. Those that work more than 8 today: Equity's MNQ (10 levels a side), Nikkei (12) and Second, Metals, Ladder,
+  Mock, SpreadLadder and Forex; MNQ's, Metals' and Ladder's `PositionExtensions.cs` also build slot ids by hand. None is changed yet.
 - **Lockstep** (P96, P97, P98, L22): the CME server, every strategy, Logging, every GUI and the Mirror together, on a weekend with nothing
   resting. Audit and fill lines from before are not named in the widgets.
 - Docs: Spec.md "Strategy 0", "Positions, orders and their ids" (new) and the sections it changes.

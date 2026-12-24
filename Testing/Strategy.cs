@@ -28,7 +28,7 @@ public class TestingStrategy : Strategy.Strategy
             friend = lead;
         if (future == null || lead == null || friend == null)
             return;
-        Position position = GetPosition(future);
+        Position position = GetPosition(future, OrderIdAllocator.MaxOrdersPerPosition);   // Make rests up to 20 orders
 
         Make makeQuote = new Make(position, Client, lead, friend);
 
