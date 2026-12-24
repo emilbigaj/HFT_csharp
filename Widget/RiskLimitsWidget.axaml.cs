@@ -152,6 +152,9 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         _refreshTimer = new WidgetRefreshTimer(nameof(RiskLimitsWidget), 250, Refresh);
     }
 
+    // Requests are for the firm's limits only: a strategy workspace edits its strategy's own at once (see Spec.md "Risk limit requests").
+    private bool IsServerWorkspace => _context.Primary is ServerContext;
+
     // The principal's own rows, as its RiskLayer checks them: the firm's limit against the firm's exposure, or a strategy's against its own.
     private RiskLimit GetRiskLimit(int instrumentId) => _context.Primary.GetRiskLimit(instrumentId).Read();
 
@@ -166,7 +169,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         // Step 1: each allocated instrument's row, and its request row while its request waits
         List<WidgetRiskLimit> activeRows = new(_rowsByInstrumentId.Count);
         List<WidgetRiskLimitRequest> activeRequestRows = new(_requestRowsByInstrumentId.Count);
-        foreach (int instrumentId in _context.Primary.PositionIds)
+        foreach (int instrumentId in _context.Primary.PositionInstrumentIds)
         {
             _rowsByInstrumentId.TryGetValue(instrumentId, out WidgetRiskLimit? widgetRiskLimit);
             // Why the catch: an instrument not fully ready yet gets its rows, or their new values, on a later pass
@@ -182,7 +185,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                 }
                 widgetRiskLimit.Refresh(in riskLimit, in workingRisk, positionQuantity);
 
-                RiskLimitRequest riskLimitRequest = _context.Primary.GetRiskLimitRequest(instrumentId).Read();
+                RiskLimitRequest riskLimitRequest = IsServerWorkspace ? _context.Primary.GetRiskLimitRequest(_context.Primary.GetPositionId(instrumentId)).Read() : new RiskLimitRequest();
                 if (riskLimitRequest.State == RiskLimitRequestState.Requested)
                 {
                     if (!_requestRowsByInstrumentId.TryGetValue(instrumentId, out WidgetRiskLimitRequest? widgetRiskLimitRequest))
@@ -232,8 +235,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         {
             foreach (WidgetRiskLimitRequest widgetRiskLimitRequest in widgetRiskLimitRequests)
             {
-                _context.AllocatePositionToManualClient(widgetRiskLimitRequest.InstrumentId);
-                RiskLimitRequest answer = widgetRiskLimitRequest.RiskLimitRequest.NewAnswer(state, _context.Manual.Context.ClientId);
+                RiskLimitRequest answer = widgetRiskLimitRequest.RiskLimitRequest.NewAnswer(state, _context.NewOrderId(widgetRiskLimitRequest.InstrumentId));
                 _context.Manual.OnRiskLimitRequest(in answer);
             }
         }
@@ -266,12 +268,13 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetRiskLimit.ShortSymbol));
             contextMenu.Items.Add(new Separator());
             contextMenu.Items.Add(WidgetMenus.NewMenuItem("Edit RiskLimit", "✏️", async () => await EditRiskLimit(widgetRiskLimit, isRequest: false)));
-            contextMenu.Items.Add(WidgetMenus.NewMenuItem("Request RiskLimit", "✉️", async () => await EditRiskLimit(widgetRiskLimit, isRequest: true)));
+            if (IsServerWorkspace)
+                contextMenu.Items.Add(WidgetMenus.NewMenuItem("Request RiskLimit", "✉️", async () => await EditRiskLimit(widgetRiskLimit, isRequest: true)));
             contextMenu.Items.Add(new Separator());
         }
 
-        // Step 3: anywhere on Limits, a request per picked .risklimit file
-        if (shownDataGrid == RiskLimitsGrid)
+        // Step 3: anywhere on a server workspace's Limits, a request per picked .risklimit file
+        if (shownDataGrid == RiskLimitsGrid && IsServerWorkspace)
         {
             MenuItem importRequestsMenuItem = new() { Header = "Import Requests", Icon = WidgetMenus.NewEmojiIcon("📥") };
             importRequestsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Files…", "📄", async () => await ImportRequests(isFolder: false)));
@@ -302,8 +305,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                 if (!isRow || riskLimitLine == null)
                     continue;
                 RiskLimit riskLimit = Json.Deserialize<RiskLimit>(riskLimitLine);
-                riskLimit.InstrumentId = widgetRiskLimit!.InstrumentId;   // Why: the file's id is its own server's numbering
-                SendRiskLimit(ControlRiskLimit.FromRiskLimit(in riskLimit), isRequest: true);
+                SendRiskLimit(ControlRiskLimit.FromRiskLimit(in riskLimit, _context.NewOrderId(widgetRiskLimit!.InstrumentId)), widgetRiskLimit.InstrumentId, isRequest: true);
             }
         }
         catch (Exception exception)
@@ -355,15 +357,12 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         return false;
     }
 
-    /// Sends the limits as the principal's on the instrument's execution channel: applied at once as a ControlRiskLimit, or left
+    /// Sends the limits of the principal's position on the instrument's execution channel: applied at once as a ControlRiskLimit, or left
     /// waiting for an answer as a RiskLimitRequest. The server stamps and applies it, the logging server appends the .risklimit line.
-    private void SendRiskLimit(ControlRiskLimit controlRiskLimit, bool isRequest)
+    private void SendRiskLimit(ControlRiskLimit controlRiskLimit, int instrumentId, bool isRequest)
     {
-        _context.AllocatePositionToManualClient(controlRiskLimit.InstrumentId);
-        controlRiskLimit.ClientId = _context.Manual.Context.ClientId;
-        controlRiskLimit.StrategyId = _context.Primary.StrategyId;
         if (isRequest)
-            _context.Manual.OnRiskLimitRequest(controlRiskLimit.NewRiskLimitRequest());
+            _context.Manual.OnRiskLimitRequest(controlRiskLimit.NewRiskLimitRequest(instrumentId));
         else
             _context.Manual.OnControlRiskLimit(in controlRiskLimit);
     }
@@ -379,13 +378,13 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             if (TopLevel.GetTopLevel(this) is not Window window)
                 return;
             RiskLimit riskLimit = GetRiskLimit(widgetRiskLimit.InstrumentId);
-            RiskLimitEditDialog riskLimitEditDialog = new(widgetRiskLimit.ShortSymbol, riskLimit);
+            RiskLimitEditDialog riskLimitEditDialog = new(widgetRiskLimit.ShortSymbol, riskLimit, _context.NewOrderId(widgetRiskLimit.InstrumentId));
             ControlRiskLimit? editedControlRiskLimit = await riskLimitEditDialog.ShowDialog<ControlRiskLimit?>(window);
             if (editedControlRiskLimit == null)
                 return;
 
             // Step 2: send it; the grid shows it on its next refresh
-            SendRiskLimit(editedControlRiskLimit.Value, isRequest);
+            SendRiskLimit(editedControlRiskLimit.Value, widgetRiskLimit.InstrumentId, isRequest);
         }
         catch (Exception exception)
         {

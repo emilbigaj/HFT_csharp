@@ -1,11 +1,9 @@
 ﻿using System;
-using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
 using Tools;
 
 namespace Execution
@@ -14,260 +12,132 @@ namespace Execution
     public static class OrderIdAllocator
     {
         // --- Configuration ---
-        // 64-bit id layout (low -> high): localIndex 6 | clientId 6 | strategyId 6 | instrumentId 14 | generation 32
-        public const int LocalIndexBits = 6;
+        // 64-bit id layout (low -> high): localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 | generation 32
+        public const int LocalArrayIndexBits = 6;
+        public const int PositionBits = 18;
         public const int ClientBits = 6;
-        public const int StrategyBits = 6;
-        public const int InstrumentBits = 14;
         public const int GenerationBits = 32;
-        public const int IndexBits = LocalIndexBits + ClientBits; // global order index
-        public const int OrdersPerClient = 1 << LocalIndexBits;
-        public const int OrdersPerClientBitShift = LocalIndexBits;
-        public const int MaxClientId = (1 << ClientBits) - 1;         // 63
-        public const int MaxStrategyId = (1 << StrategyBits) - 1;     // 63
-        public const int NoInstrumentId = (1 << InstrumentBits) - 1;  // 16 383, reserved: CME iLink 3's mass-cancel OrderRequestId sentinel (see Spec.md)
-        public const int MaxInstrumentId = NoInstrumentId - 1;        // 16 382
+        public const int MaxOrdersPerPosition = 1 << LocalArrayIndexBits;   // 64: an algo position's largest order block, and every manual client's
+        public const int DefaultOrdersPerPosition = 8;                      // the order block of a position whose strategy asked for no number
+        public const int MaxPositionsCapacity = 1 << PositionBits;          // 262,144: what an order id can name, per pool
+        public const int MaxClientId = (1 << ClientBits) - 1;               // 63
+        public const int ManualOrderRowsCapacity = (MaxClientId + 1) * MaxOrdersPerPosition;   // 4,096: every client id's block of manual orders
 
-        // The ServerStrategy: the StrategyId every order originated from a server workspace is
-        // attributed to. It is a RESERVED clientId — ServerContext.Connect pre-sets bit 0 in
-        // ClientIds so AllocateClientId can never hand it to a connecting client, which is what
-        // makes ClientId != StrategyId (i.e. IsAlgoOrder() == false) for manual server orders.
-        // Reserving it also keeps the slot addressable: ThrowIfClientIdOutOfRange and the
-        // RiskLayer's StrategyIdNotAllocated check both test that bit.
+        // The ServerStrategy: the StrategyId of every order a server workspace sends. It is a RESERVED clientId:
+        // ServerContext.Connect pre-sets bit 0 in ClientIds, so AllocateClientId never hands it to a connecting client. It
+        // holds no strategy position: its book is the server's own, less every strategy's (see Spec.md "Two pools of positions").
         public const int ServerStrategyId = 0;
 
-        // --- Derived Masks & Shifts ---
-        private const ulong s_indexMask = (1UL << IndexBits) - 1;
-        private const ulong s_strategyMask = (1UL << StrategyBits) - 1;
-        private const ulong s_instrumentMask = (1UL << InstrumentBits) - 1;
+        // Milliseconds since Sunday 00:00 UTC, times 4, plus 1 (0 marks a template): a process started later in the week starts above
+        // every generation an earlier one used, unless it created over 4,000 orders a second since its start (see Spec.md "Order ids").
+        private static ulong s_generation = GetFirstGeneration(DateTime.UtcNow);
 
-        private const int s_strategyShift = IndexBits;
-        private const int s_instrumentShift = IndexBits + StrategyBits;
-        private const int s_generationShift = IndexBits + StrategyBits + InstrumentBits;
+        /// The generation a process started at this UTC time counts from.
+        public static ulong GetFirstGeneration(DateTime utcNow) => (ulong)(utcNow - utcNow.Date.AddDays(-(int)utcNow.DayOfWeek)).TotalMilliseconds * 4UL + 1UL;
 
-        // --- State ---
-        private static ulong s_generation;
-
-        static OrderIdAllocator()
-        {
-            s_generation = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        }
-
-        // Pure slot/generation allocation: ClientId/StrategyId/InstrumentId are already inside
-        // orderId (stamped by Client.Create / packed by the caller). This method only
-        // assigns LocalIndex + Generation; identity validation is the caller's job.
+        // Pure slot/generation allocation: the position, the client and IsManual are already inside orderId (stamped by
+        // Client.Create / packed by the caller). This method only assigns LocalArrayIndex + Generation, from the first
+        // orderRowCount slots; identity validation is the caller's job.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool TryAllocate(ref Bitset64 isOrderActive, ref OrderId orderId)
+        public static bool TryAllocate(ref Bitset64 isOrderActive, int orderRowCount, ref OrderId orderId)
         {
-            if (orderId.IsAllocated) // reuse/recovery of a real id: re-activate its slot
-            {
-                int localIndex = orderId.LocalIndex;
-                if (isOrderActive[localIndex])
-                    return false;
-                isOrderActive.Set(localIndex);
-                s_generation = Math.Max(s_generation, orderId.Generation + 1UL);
-                return true;
-            }
-            else // template id: allocate a slot, keep the ids
-            {
-                int localIndex = isOrderActive.LowestClear;
+            int localArrayIndex = isOrderActive.LowestClear;
+            if ((uint)localArrayIndex >= (uint)orderRowCount)   // Why unsigned: LowestClear is -1 when all 64 are taken
+                return false;
 
-                if (localIndex < 0)
-                    return false;
-
-                isOrderActive.Set(localIndex);
-                ulong currentGen = s_generation++;
-
-                orderId.LocalIndex = localIndex;
-                orderId.Generation = (uint)currentGen;
-                return true;
-            }
+            isOrderActive.Set(localArrayIndex);
+            orderId.LocalArrayIndex = localArrayIndex;
+            orderId.Generation = (uint)s_generation++;
+            return true;
         }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void ThrowIfInstrumentIdOutOfRange(int instrumentId)
-        {
-            if ((uint)instrumentId > (uint)MaxInstrumentId)
-                ThrowInstrumentIdOutOfRange(instrumentId);
-        }
-
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void ThrowIfClientIdOutOfRange(int clientId)
-        {
-            if ((uint)clientId > (uint)MaxClientId)
-                ThrowClientIdOutOfRange(clientId);
-        }
-
-        [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowInstrumentIdOutOfRange(int instrumentId) =>
-            throw new ArgumentOutOfRangeException(nameof(instrumentId), $"OrderIdAllocator::ThrowIfInstrumentIdOutOfRange({instrumentId}), instrumentId should not be greater than: {MaxInstrumentId}");
-
-        [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowClientIdOutOfRange(int clientId) =>
-            throw new ArgumentOutOfRangeException(nameof(clientId), $"OrderIdAllocator::ThrowIfClientIdOutOfRange({clientId}), clientId should not be greater than: {MaxClientId}");
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void ThrowIfStrategyIdOutOfRange(int strategyId)
-        {
-            if ((uint)strategyId > (uint)MaxStrategyId)
-                ThrowStrategyIdOutOfRange(strategyId);
-        }
-
-        [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowStrategyIdOutOfRange(int strategyId) =>
-            throw new ArgumentOutOfRangeException(nameof(strategyId), $"OrderIdAllocator::ThrowIfStrategyIdOutOfRange({strategyId}), strategyId should not be greater than: {MaxStrategyId}");
-
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void Free(ref Bitset64 activeOrders, ulong orderId)
-        {
-            // Resolve Local Index directly from ID
-            int localIndex = GetLocalIndex(orderId);
-            activeOrders.Clear(localIndex);
-        }
-
-        // --- Data Extraction ---
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetFirstGlobalIndex(int clientId)
-        {
-            return OrdersPerClient * clientId;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetLastGlobalIndex(int clientId)
-        {
-            return GetFirstGlobalIndex(clientId) + OrdersPerClient - 1;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetGlobalIndex(ulong orderId)
-        {
-            return (int)(orderId & s_indexMask);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetStrategyId(ulong orderId)
-        {
-            return (int)((orderId >> s_strategyShift) & s_strategyMask);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetInstrumentId(ulong orderId)
-        {
-            return (int)((orderId >> s_instrumentShift) & s_instrumentMask);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static ulong GetGeneration(ulong orderId)
-        {
-            return orderId >> s_generationShift;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetLocalIndex(ulong orderId)
-        {
-            return GetGlobalIndex(orderId) & (OrdersPerClient - 1);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetClientId(ulong orderId)
-        {
-            return GetGlobalIndex(orderId) >> OrdersPerClientBitShift;
-        }
-
-        // --- Helpers ---
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int ToGlobalIndex(int clientId, int localOrderIndex)
-        {
-            return (clientId * OrdersPerClient) + localOrderIndex;
-        }
-
     }
 
-    // Typed view over the packed 64-bit order id. ClientOrderId is the raw value; ClientId,
-    // StrategyId, InstrumentId, LocalIndex, Generation are all decoded from it — reference them
-    // through the OrderId (e.g. header.OrderId.InstrumentId) so it is clear they share one source.
-    // Generation 0 marks a template: ids-only, not yet allocated (real ids have generation >= the
-    // unix-seconds seed). Callers build Create templates with an initializer (set what you own —
-    // typically InstrumentId); TryAllocate stamps LocalIndex + Generation. Serializes as a nested
-    // object: ClientOrderId is the source of truth on read; the decoded fields are emitted for
+    // Typed view over the packed 64-bit order id. ClientOrderId is the raw value; the rest is decoded from it: the order's slot, the
+    // position it trades (a strategy's, or the server's own when IsServerPosition), who sent it and whether by hand. Which
+    // instrument and strategy that position is, the position's row says: Context.GetInstrumentId and GetStrategyId (see Spec.md "Order ids").
+    // Generation 0 marks a template: a position and a sender, not yet an order. Client.Create stamps the slot and the generation.
+    // Serializes as a nested object: ClientOrderId is the source of truth on read; the decoded fields are emitted for
     // readability and are effectively ignored (their setters just re-derive the same bits).
     [RegisterJson]
     [StructLayout(LayoutKind.Sequential, Pack = 1)] // 8 bytes
     public struct OrderId : IEquatable<OrderId>
     {
-        public ulong ClientOrderId;
-
         // Masks/shifts derived from the OrderIdAllocator bit layout:
-        // localIndex 6 | clientId 6 | strategyId 6 | instrumentId 14 | generation 32
-        private const ulong s_localIndexMask = (1UL << OrderIdAllocator.LocalIndexBits) - 1;
-        private const int s_clientShift = OrderIdAllocator.LocalIndexBits;
+        // localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 | generation 32
+        private const ulong s_localArrayIndexMask = (1UL << OrderIdAllocator.LocalArrayIndexBits) - 1;
+        private const int s_positionShift = OrderIdAllocator.LocalArrayIndexBits;
+        private const ulong s_positionMask = ((1UL << OrderIdAllocator.PositionBits) - 1) << s_positionShift;
+        private const int s_clientShift = s_positionShift + OrderIdAllocator.PositionBits;
         private const ulong s_clientMask = ((1UL << OrderIdAllocator.ClientBits) - 1) << s_clientShift;
-        private const int s_strategyShift = s_clientShift + OrderIdAllocator.ClientBits;
-        private const ulong s_strategyMask = ((1UL << OrderIdAllocator.StrategyBits) - 1) << s_strategyShift;
-        private const int s_instrumentShift = s_strategyShift + OrderIdAllocator.StrategyBits;
-        private const ulong s_instrumentMask = ((1UL << OrderIdAllocator.InstrumentBits) - 1) << s_instrumentShift;
-        private const int s_generationShift = s_instrumentShift + OrderIdAllocator.InstrumentBits;
+        private const int s_isManualShift = s_clientShift + OrderIdAllocator.ClientBits;
+        private const int s_isServerPositionShift = s_isManualShift + 1;
+        private const int s_generationShift = s_isServerPositionShift + 1;
         private const ulong s_generationMask = ((1UL << OrderIdAllocator.GenerationBits) - 1) << s_generationShift;
-        private const ulong s_globalIndexMask = (1UL << OrderIdAllocator.IndexBits) - 1;
 
-        public int LocalIndex
+        public int LocalArrayIndex   // the order's slot in its block of rows: its position's, or its client's for a manual order
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (int)(ClientOrderId & s_localIndexMask); }
+            readonly get { return (int)(ClientOrderId & s_localArrayIndexMask); }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { ClientOrderId = (ClientOrderId & ~s_localIndexMask) | ((uint)value & s_localIndexMask); }
+            set { ClientOrderId = (ClientOrderId & ~s_localArrayIndexMask) | ((uint)value & s_localArrayIndexMask); }
         }
 
-        public int ClientId
+        public int PositionId   // a StrategyPositionId, or a ServerPositionId when IsServerPosition
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (int)((ClientOrderId & s_clientMask) >> s_clientShift); }
+            readonly get { return (int)((ClientOrderId & s_positionMask) >> s_positionShift); }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set { ClientOrderId = (ClientOrderId & ~s_positionMask) | (((ulong)(uint)value << s_positionShift) & s_positionMask); }
+        }
+
+        public int ClientId   // who sent it: an algo's own strategy, or the GUI's client for a manual order
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            readonly get { return (int)((ClientOrderId & s_clientMask) >> s_clientShift); }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set { ClientOrderId = (ClientOrderId & ~s_clientMask) | (((ulong)(uint)value << s_clientShift) & s_clientMask); }
         }
 
-        public int StrategyId
+        public bool IsManual
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (int)((ClientOrderId & s_strategyMask) >> s_strategyShift); }
+            readonly get { return ((ClientOrderId >> s_isManualShift) & 1UL) != 0; }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { ClientOrderId = (ClientOrderId & ~s_strategyMask) | (((ulong)(uint)value << s_strategyShift) & s_strategyMask); }
+            set { ClientOrderId = (ClientOrderId & ~(1UL << s_isManualShift)) | ((value ? 1UL : 0UL) << s_isManualShift); }
         }
 
-        public int InstrumentId
+        public bool IsServerPosition   // the server's own position: a server workspace's orders
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (int)((ClientOrderId & s_instrumentMask) >> s_instrumentShift); }
+            readonly get { return ((ClientOrderId >> s_isServerPositionShift) & 1UL) != 0; }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { ClientOrderId = (ClientOrderId & ~s_instrumentMask) | (((ulong)(uint)value << s_instrumentShift) & s_instrumentMask); }
+            set { ClientOrderId = (ClientOrderId & ~(1UL << s_isServerPositionShift)) | ((value ? 1UL : 0UL) << s_isServerPositionShift); }
         }
 
         public uint Generation
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (uint)(ClientOrderId >> s_generationShift); }
+            readonly get { return (uint)(ClientOrderId >> s_generationShift); }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set { ClientOrderId = (ClientOrderId & ~s_generationMask) | ((ulong)value << s_generationShift); }
         }
 
-        public int GlobalIndex
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return (int)(ClientOrderId & s_globalIndexMask); }
-        }
-
-        public bool IsAllocated
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return Generation > 0; }
-        }
+        public ulong ClientOrderId;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool IsAlgoOrder() => ClientId == StrategyId;
+        public readonly bool IsAlgoOrder() => !IsManual;
+
+        /// True when both ids name one position.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool IsSamePosition(OrderId other) => ((ClientOrderId ^ other.ClientOrderId) & (s_positionMask | 1UL << s_isServerPositionShift)) == 0;
+
+        /// True when both ids name one order, whichever position each books to: a spread's leg fill carries its order's id with the leg's position in it.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool IsSameOrder(OrderId other) => ((ClientOrderId ^ other.ClientOrderId) & ~s_positionMask) == 0;
+
+        /// This order's id booked to one leg's position: what a spread's leg fill carries.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly OrderId NewLegOrderId(int legPositionId) => this with { PositionId = legPositionId };
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static implicit operator ulong(OrderId orderId) => orderId.ClientOrderId;

@@ -4,6 +4,42 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-25 — Positions have ids of their own; any number of instruments; one market-data ring per product group
+
+- Why: the user, 2026-12-17: a server could use 64 instruments (a `Bitset64`); grain spreads alone are 3,374, stocks and options
+  to come. The ten points were agreed one at a time from 2026-12-21 to 2026-12-24, then "implement all ten points".
+- Order id: `localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 | generation 32`; the generation
+  starts at the week's milliseconds × 4 + 1. Strategy and instrument come from the position's row.
+- Positions in two pools (`ServerPositionId`, `StrategyPositionId`); `PositionHeader` in two cache lines, the first naming the
+  position, its order rows and a spread's leg positions, the second moved by fills. Order rows: 64 per client id for manual
+  orders, 1 to 64 per position (8 unless asked) for algo orders. `ServerHeader` holds capacities and counts instead of a set.
+- Strategy 0 has no rows of its own and no detached socket: its book is the server's position less every strategy's. Risk-limit
+  requests are for the firm's limits only. Controls name a position by a template order id.
+- A returning strategy starts stopped, with its behaviours and position order cleared. The week's positions are kept in
+  `<server>/Positions/<Sunday>.allocateposition` (`LoadAllocatedPositions`, `SavePosition`; the CME server calls them).
+- One 16 MB ring per product group and exchange channel instead of 2 MB per instrument; `ProductGroupId` is a `short`,
+  `MarketDataChannelId` is new in the instrument row; message efficiency has 1,024 rows.
+- Logging puts `"Symbol"` and `"Strategy"` first in every line. The Fills and Audit widgets take the symbol from the line: a
+  saved fill could show another symbol after a server restart. `OwnOrderAudit` forgets an order when it ends.
+- `IdSet` (Tools) replaces `Bitset64` for instrument ids in the feed, the client, the simulator and `ContractEventFilter`. The
+  simulator keeps one order-state table for the exchange, not one per instrument, and makes an instrument's queues at first use.
+  The Mirror reads only rows in use.
+- Found while testing: a position loaded at startup must not fix its number of order rows, or one held over the weekend would
+  stay at 8. It has none until its strategy first asks.
+- Tested: a day's ZC backtest, outright, spread and both, byte-identical client events before and after (144,890, 1,492 and
+  144,701); a live-mode harness (two strategies, a server and a strategy workspace, a restart with the week's file, a new week without
+  it), a remote desk over the Mirror, and every order, position, risk and audit widget drawn headless on both workspaces, all checks
+  passed. Not run: a real Workspace window, the phone (it builds), the CME box, Linux AOT (a native Windows build round-trips the records).
+- Hot path (one thread, real client and server, desktop, before → after): a client's create 182 → 156 ns, amend 158 → 142; the client
+  reading an ack 98 → 111 and 77 → 89; a whole outright order 1,478 → 1,497, a whole spread order 2,025 → 2,062, within the runs' spread; 0 B.
+- **Breaks strategies:** `Algo.Target`/`TryTarget` throw past the position's order rows, so a strategy that works more than 8 orders in a
+  position must call `GetPosition(instrument, n)`. `Client.HasFreeOrderSlot` is `Position.HasFreeOrderSlot`; `OrderId.InstrumentId` is
+  `Context.GetInstrumentId(orderId)`; a hand-made id for a slot is `Position.GetOrderId(slot)`; `Context.PositionIds` is
+  `PositionInstrumentIds`.
+- **Lockstep** (P96, P97, P98, L22): the CME server, every strategy, Logging, every GUI and the Mirror together, on a weekend with nothing
+  resting. Audit and fill lines from before are not named in the widgets.
+- Docs: Spec.md "Strategy 0", "Positions, orders and their ids" (new) and the sections it changes.
+
 ## 2026-12-22 — Desks and phones take the build of the end they connect to, from GitHub releases; every box deploy is a release
 
 - Why: the user, to stop copying `HFT.apk` and the desk exes by hand. A desk or phone that is the same build as the end it

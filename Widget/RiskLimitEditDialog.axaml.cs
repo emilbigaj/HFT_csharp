@@ -19,9 +19,9 @@ public partial class RiskLimitEditDialog : Window
         InitializeComponent();
     }
 
-    public RiskLimitEditDialog(string symbol, RiskLimit riskLimit) : this()
+    public RiskLimitEditDialog(string symbol, RiskLimit riskLimit, OrderId orderId) : this()
     {
-        _controlRiskLimit = ControlRiskLimit.FromRiskLimit(in riskLimit);
+        _controlRiskLimit = ControlRiskLimit.FromRiskLimit(in riskLimit, orderId);
         SymbolText.Text = symbol;
         MaxOrderQuantityInput.Text = riskLimit.MaxOrderQuantity.ToString();
         MaxPositionQuantityInput.Text = riskLimit.MaxPositionQuantity.ToString();

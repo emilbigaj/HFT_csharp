@@ -97,14 +97,14 @@ public sealed partial class AlgoWidget : UserControl, IWidget, IDisposable
         if (_context.Primary is not ClientContext)
             return;
         List<WidgetAlgo> activeRows = new(_rowsByInstrumentId.Count);
-        foreach (int instrumentId in _context.Primary.PositionIds)
+        foreach (int instrumentId in _context.Primary.PositionInstrumentIds)
         {
             _rowsByInstrumentId.TryGetValue(instrumentId, out WidgetAlgo? widgetAlgo);
             // Why the catch: an instrument not fully ready yet gets its row, or its row's new values, on a later pass
             try
             {
                 AlgoStatus algoStatus = _context.Primary.GetPosition(instrumentId).AlgoStatus;
-                bool isAlgoStateCopied = _context.Primary.GetAlgoState(_context.Primary.StrategyId, instrumentId).TryCopy(out AlgoState algoState);
+                bool isAlgoStateCopied = _context.Primary.GetAlgoState(_context.Primary.GetPositionId(instrumentId)).TryCopy(out AlgoState algoState);
                 string? positionOrderStatusText = _context.Primary.NewPositionOrderStatusText(instrumentId);
                 if (widgetAlgo == null)
                 {

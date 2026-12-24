@@ -42,15 +42,15 @@ public unsafe abstract class Algo
     /// </summary>
     public bool IsOneOrderPerPrice { get; set; } = true;
 
-    private const int s_maxOrders = 64;
+    private const int s_maxOrders = OrderIdAllocator.MaxOrdersPerPosition;
 
     public Algo(Client client, Position position)
     {
         Position = position;
         Instrument = Position.Instrument;
         Client = client;
-        _positionOrderTargetEntry = client.Context.GetPositionOrderTarget(client.Context.ClientId, Instrument.InstrumentId);
-        _positionOrderStateEntry = client.Context.GetPositionOrderState(client.Context.ClientId, Instrument.InstrumentId);
+        _positionOrderTargetEntry = client.Context.GetPositionOrderTarget(Position.PositionId);
+        _positionOrderStateEntry = client.Context.GetPositionOrderState(Position.PositionId);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -174,7 +174,7 @@ public unsafe abstract class Algo
         UpdatePositionOrderState(OrderStateStatus.Active);
 
         // Step 2: the ladder, through the path a strategy's targets take
-        StackList<Target> ladderTargets = new(stackalloc Target[s_maxOrders]);
+        StackList<Target> ladderTargets = new(stackalloc Target[Position.OrderRowCount]);
         _positionOrderTarget.NewTargets(positionQuantity, GetMaxPositionQuantity(), in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
         return TargetCore(ref ladderTargets, isBestEffort: true);
     }
@@ -215,7 +215,7 @@ public unsafe abstract class Algo
         // 0. Validate strategy logic
         // ---------------------------------------------------------
 
-        if (targets.Count > s_maxOrders)
+        if (targets.Count > Position.OrderRowCount)
             ThrowOrderCountExceeded(targets.Count);
 
         // One pass: drop zero quantities (a target with no side is not a target), take IOCs out (they never rest, so they
@@ -628,7 +628,7 @@ public unsafe abstract class Algo
             OrderHeader = new OrderHeader
             {
                 // Why the ids: TryClipToRiskLimit reads the strategy's reduce-only switch from them before Client.Create stamps them again
-                OrderId = new OrderId { ClientId = Client.Context.ClientId, StrategyId = Client.Context.StrategyId, InstrumentId = Instrument.InstrumentId },
+                OrderId = Position.NewOrderId(),
                 Seq = 1
             },
             OrderProfile = new OrderProfile
@@ -654,7 +654,7 @@ public unsafe abstract class Algo
         if (_isBestEffort)
         {
             int quantity = orderTarget.OrderProfile.Quantity;
-            bool isSendable = (orderTarget.OrderTargetAction != OrderTargetAction.Create || Client.HasFreeOrderSlot)
+            bool isSendable = (orderTarget.OrderTargetAction != OrderTargetAction.Create || Position.HasFreeOrderSlot)
                 && (orderTarget.OrderTargetAction == OrderTargetAction.Cancel || Client.RiskLayer.TryClipToRiskLimit(ref orderTarget));
             _isTargetAchieved &= isSendable && orderTarget.OrderProfile.Quantity == quantity;
             if (!isSendable)
@@ -674,9 +674,9 @@ public unsafe abstract class Algo
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-    protected static void ThrowOrderCountExceeded(int count)
+    protected void ThrowOrderCountExceeded(int count)
     {
-        throw new InvalidOperationException($"Order count {count} exceeds limit {s_maxOrders}");
+        throw new InvalidOperationException($"Algo.Target: {count} orders on {Instrument.Symbol}, must be at most the {Position.OrderRowCount} order rows its position has; get the position with more: GetPosition(instrument, {count}), up to {s_maxOrders}");
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]

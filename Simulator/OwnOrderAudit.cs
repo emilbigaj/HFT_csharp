@@ -114,7 +114,9 @@ public static class OwnOrderAudit
         ulong clientOrderId = orderState.OrderHeader.OrderId.ClientOrderId;
         bool hasPreviousState = lastStateByClientOrderId.TryGetValue(clientOrderId, out OrderState previousState);
         bool isExchangeEvent = orderState.OrderStateReason is OrderStateReason.Acked or OrderStateReason.Canceled;
-        if (isExchangeEvent || orderState.OrderStateReason == OrderStateReason.Fill)
+        if (orderState.OrderStateStatus == OrderStateStatus.Done)
+            lastStateByClientOrderId.Remove(clientOrderId);   // Why: an id can come back in a later week, as a new order
+        else if (isExchangeEvent || orderState.OrderStateReason == OrderStateReason.Fill)
             lastStateByClientOrderId[clientOrderId] = orderState;
         if (!isExchangeEvent)
             return false;

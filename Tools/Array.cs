@@ -54,6 +54,14 @@ public struct Array4<T> where T : struct
     private T _element0;
 }
 
+[JsonConverter(typeof(InlineArrayConverterFactory))]
+[InlineArray(6)]
+public struct Array6<T> where T : struct
+{
+    public const int Length = 6;
+    private T _element0;
+}
+
 
 [JsonConverter(typeof(InlineArrayConverterFactory))]
 [InlineArray(8)]
@@ -166,6 +174,7 @@ public sealed class InlineArrayConverterFactory : JsonConverterFactory
     public static void Register<T>() where T : struct
     {
         s_registry[(typeof(Array4<>), typeof(T))] = () => new Array4Converter<T>();
+        s_registry[(typeof(Array6<>), typeof(T))] = () => new Array6Converter<T>();
         s_registry[(typeof(Array8<>), typeof(T))] = () => new Array8Converter<T>();
         s_registry[(typeof(Array14<>), typeof(T))] = () => new Array14Converter<T>();
         s_registry[(typeof(Array16<>), typeof(T))] = () => new Array16Converter<T>();
@@ -182,7 +191,7 @@ public sealed class InlineArrayConverterFactory : JsonConverterFactory
 
         Type genericDef = typeToConvert.GetGenericTypeDefinition();
 
-        return genericDef == typeof(Array4<>) || genericDef == typeof(Array8<>) || genericDef == typeof(Array14<>) || genericDef == typeof(Array16<>) || genericDef == typeof(Array30<>) || genericDef == typeof(Array32<>) || genericDef == typeof(Array64<>);
+        return genericDef == typeof(Array4<>) || genericDef == typeof(Array6<>) || genericDef == typeof(Array8<>) || genericDef == typeof(Array14<>) || genericDef == typeof(Array16<>) || genericDef == typeof(Array30<>) || genericDef == typeof(Array32<>) || genericDef == typeof(Array64<>);
     }
 
     public override JsonConverter? CreateConverter(Type typeToConvert, JsonSerializerOptions options)
@@ -212,6 +221,21 @@ public sealed class Array4Converter<T> : JsonConverter<Array4<T>> where T : stru
     public override void Write(Utf8JsonWriter writer, Array4<T> value, JsonSerializerOptions options)
     {
         ArraySerializer.Write(writer, MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<Array4<T>, T>(ref Unsafe.AsRef(in value)), 4), options);
+    }
+}
+
+public sealed class Array6Converter<T> : JsonConverter<Array6<T>> where T : struct
+{
+    public override Array6<T> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        Array6<T> result = default;
+        ArraySerializer.Read(ref reader, MemoryMarshal.CreateSpan(ref Unsafe.As<Array6<T>, T>(ref result), 6), options);
+        return result;
+    }
+
+    public override void Write(Utf8JsonWriter writer, Array6<T> value, JsonSerializerOptions options)
+    {
+        ArraySerializer.Write(writer, MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<Array6<T>, T>(ref Unsafe.AsRef(in value)), 6), options);
     }
 }
 

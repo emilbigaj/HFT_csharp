@@ -57,7 +57,7 @@ public sealed class WidgetOrderAudit
     public int Seq => OrderHeader.Seq;
     public Timestamp ExchangeTimestamp => OrderHeader.ExchangeTimestamp;
     public Timestamp NicTimestamp => OrderHeader.NicTimestamp;
-    public int InstrumentId => OrderHeader.OrderId.InstrumentId;
+    public int InstrumentId => Instrument.InstrumentId;
 
     public WidgetOrderAudit(
         Instrument instrument,
@@ -145,7 +145,7 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
     public double DefaultWidth => 800;
     public double DefaultHeight => 500;
 
-    private readonly ConcurrentDictionary<string, Instrument> _instrumentBySymbol = new ConcurrentDictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
+    private readonly InstrumentsBySymbol _instrumentsBySymbol;
 
     // Cached pointer position for context menu hit testing
     private Avalonia.Point _lastPointerPos;
@@ -153,6 +153,7 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
     public AuditTrailWidget()
     {
         _context = null!;
+        _instrumentsBySymbol = null!;
         InitializeComponent();
         DataContext = this;
         _columnRegexFilters = new ColumnRegexFilters<WidgetOrderAudit>(AuditGrid, s_columnText, ApplyFilter);
@@ -162,6 +163,7 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
     public AuditTrailWidget(WorkspaceContext context)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
+        _instrumentsBySymbol = new InstrumentsBySymbol(_context.Primary);
         Title = $"Audit Trail ({_context.Primary.DirectoryName})";
 
         InitializeComponent();
@@ -299,22 +301,6 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
         return audits;
     }
 
-    private bool TryGetInstrument(string symbol, out Instrument? instrument)
-    {
-        if (string.IsNullOrWhiteSpace(symbol)) { instrument = null!; return false; }
-        if (_instrumentBySymbol.TryGetValue(symbol, out instrument)) return true;
-        foreach (Instrument candidate in _context.Primary.EnumerateInstruments())
-        {
-            if (candidate.Symbol == symbol)
-            {
-                _instrumentBySymbol[symbol] = candidate;
-                instrument = candidate;
-                return true;
-            }
-        }
-        return false;
-    }
-
     private bool TryCreateAudit(string json, out WidgetOrderAudit widgetAudit)
     {
         widgetAudit = null!;
@@ -322,8 +308,8 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
         {
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement root = doc.RootElement;
-            if (!root.TryGetProperty("OrderHeader", out JsonElement headerProp) || !headerProp.TryGetString("Symbol", out string symbol) || string.IsNullOrEmpty(symbol)) return false;
-            if (!TryGetInstrument(symbol, out Instrument? instrument)) return false;
+            if (!root.TryGetString("Symbol", out string symbol) || string.IsNullOrEmpty(symbol)) return false;
+            if (!_instrumentsBySymbol.TryGetInstrument(symbol, out Instrument? instrument)) return false;
             if (!root.TryGetProperty("Header", out JsonElement header) || !header.TryGetString("Type", out string typeStr) || !Enum.TryParse(typeStr, true, out OrderType orderType)) return false;
 
             switch (orderType)
@@ -346,7 +332,8 @@ public sealed partial class AuditTrailWidget : UserControl, IWidget, IDisposable
                     return true;
                 case OrderType.Position:
                     var pos = Json.Deserialize<PositionHeader>(json);
-                    widgetAudit = new WidgetOrderAudit(instrument!, pos.OrderHeader, (int)OrderType.Position, (int)OrderType.Fill, quantity: pos.Quantity, ticks: null, price: pos.AvgPrice);
+                    OrderHeader lastFillOrderHeader = new() { OrderId = pos.OrderId, ExchangeTimestamp = pos.ExchangeTimestamp, NicTimestamp = pos.NicTimestamp };
+                    widgetAudit = new WidgetOrderAudit(instrument!, lastFillOrderHeader, (int)OrderType.Position, (int)OrderType.Fill, quantity: pos.Quantity, ticks: null, price: pos.AvgPrice);
                     return true;
                 default: return false;
             }

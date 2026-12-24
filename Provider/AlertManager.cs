@@ -178,7 +178,7 @@ public sealed class AlertManager : IDisposable
     private void WriteToSocket(Alert alert)
     {
         if (alert.Object is OrderRejected orderRejected)
-            alert.Symbol = GetSymbol(orderRejected.OrderHeader.OrderId.InstrumentId);
+            alert.Symbol = GetSymbol(Context.GetInstrumentId(orderRejected.OrderHeader.OrderId));
         int length = alert.ToBytes(_buffer);
         _logger.Write(_buffer.AsSpan(0, length));
     }

@@ -40,11 +40,17 @@ public sealed class Position
 {
     public AlgoStatus AlgoStatus => _headerEntry.GetReadonlyRef().AlgoStatus;
 
-    // True while this strategy's algo may trade the instrument: neither its own switch nor the server's master is Stopped. Hot path: two byte reads.
-    public bool CanAlgoTrade => _context.CanAlgoTrade(_clientId, Instrument.InstrumentId);
+    // True while this strategy's algo may trade the position: neither its own switch nor the server's master is Stopped. Hot path: two
+    // byte reads. The server's own position has no algo: its switch is the master itself.
+    public bool CanAlgoTrade => _positionOrderId.IsServerPosition ? AlgoStatus != AlgoStatus.Stopped : _context.CanAlgoTrade(PositionId);
 
-    // Context reference removed.
     public Instrument Instrument { get; }
+
+    // A StrategyPositionId; the server's own positions' is a ServerPositionId (see Spec.md "Two pools of positions").
+    public int PositionId => _positionOrderId.PositionId;
+
+    // How many working orders it may have at once: fixed for the week when the strategy first asked for the position (Client.GetPosition); 0 until then.
+    public int OrderRowCount => _headerEntry.GetReadonlyRef().OrderRowCount;
 
     public const string s_profitSeriesName = "Profit";       // a book's profit series; a root's and a contract's put their own name after it
     public const string s_positionSeriesName = "Position";   // a root's and a contract's quantity series, followed by its name
@@ -96,17 +102,48 @@ public sealed class Position
     {
         Fill?.Invoke(in fill);
     }
-    public void OnOrderDone(int localOrderIndex) => SetOrderActive(localOrderIndex, isActive: false);
 
-    public void OnOrderActive(int localOrderIndex) => SetOrderActive(localOrderIndex, isActive: true);
+    // A Create needs one of the position's order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
+    public bool HasFreeOrderSlot => (uint)_algoState.IsOrderActive.LowestClear < (uint)OrderRowCount;
 
-    // Marks one order slot working or not and stores the slots into the row, so the widget sees an order the server has not answered yet.
-    // Hot path, strategy thread: one bit and one 8-byte store; no allocation.
+    // Takes the lowest free slot of the position's block and stamps it with a new generation into the order's id; false when all are
+    // in use. Hot path, strategy thread: no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void SetOrderActive(int localOrderIndex, bool isActive)
+    internal bool TryAllocateOrderId(ref OrderId orderId)
     {
-        _algoState.IsOrderActive[localOrderIndex] = isActive;
-        _algoStateEntry.GetRef().IsOrderActive = _algoState.IsOrderActive;   // Why in place, not a row write: one aligned 8-byte store, never seen torn (see Spec.md "Algo behaviours")
+        if (!OrderIdAllocator.TryAllocate(ref _algoState.IsOrderActive, OrderRowCount, ref orderId))
+            return false;
+        _ackedSeqs[orderId.LocalArrayIndex] = 0;
+        return true;
+    }
+
+    // The Create went out: the widget sees the order from here, before the server has answered it. Why in place, not a row write: one
+    // aligned 8-byte store, never seen torn (see Spec.md "Algo behaviours").
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void OnOrderActive() => _algoStateEntry.GetRef().IsOrderActive = _algoState.IsOrderActive;
+
+    // The order ended, or its Create was refused here: its slot is free.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void OnOrderDone(int localArrayIndex)
+    {
+        _algoState.IsOrderActive.Clear(localArrayIndex);
+        _algoStateEntry.GetRef().IsOrderActive = _algoState.IsOrderActive;
+    }
+
+    // Whether the RiskLayer has yet to apply this state: a Done of a slot still in use, or an ack past the last one applied. An echo
+    // repeats a Done or an ack this client already saw.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsRiskEvent(in OrderState orderState)
+    {
+        int localArrayIndex = orderState.OrderHeader.OrderId.LocalArrayIndex;
+        if (!_algoState.IsOrderActive[localArrayIndex])
+            return false;
+        if (orderState.OrderStateReason == OrderStateReason.Acked && orderState.OrderHeader.Seq > _ackedSeqs[localArrayIndex])
+        {
+            _ackedSeqs[localArrayIndex] = orderState.OrderHeader.Seq;
+            return true;
+        }
+        return orderState.OrderStateStatus == OrderStateStatus.Done;
     }
 
     // Turns one behaviour on or off for one reason, and publishes the row when that changed it; returns isActive, so a rule reads as
@@ -130,33 +167,32 @@ public sealed class Position
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsBehaviourActive(AlgoBehaviour algoBehaviour) => !_algoState.ReasonsByBehaviour[(int)algoBehaviour].IsEmpty;
 
-    // IsOrderActive holds LOCAL slots, but order rows are addressed globally. The owner comes from
-    // the context, not from this row's header: the header is persisted and restamped by the server on
-    // allocation (and AllocateInstrument can return early without writing it at all), so it is not a
-    // sound source of identity. _ownerClientId is fixed for the life of the context.
+    // A template order id naming one of the position's order slots: IsOrderActive holds slots, and Context.GetOrderState and
+    // GetOrderTarget take ids. Its generation is 0, so it equals no order's id.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal OrderId GetOrderId(int localOrderIndex)
-    {
-        OrderId orderId = default;
-        orderId.ClientId = _clientId;
-        orderId.LocalIndex = localOrderIndex;
-        return orderId;
-    }
+    public OrderId GetOrderId(int localArrayIndex) => _positionOrderId with { LocalArrayIndex = localArrayIndex };
+
+    // The template a Create of this strategy's algo starts from: the position and its strategy.
+    public OrderId NewOrderId() => _positionOrderId;
 
     public Bitset64 IsOrderActive => _algoState.IsOrderActive;
-    private readonly SharedArrayEntry<AlgoState> _algoStateEntry;   // this client's row for the position; none for a ServerContext's positions, which never take an order
-    private AlgoState _algoState = new();                            // this client's copy of that row; only the strategy thread writes it
+    private readonly SharedArrayEntry<AlgoState> _algoStateEntry;   // its algo's row; none for the server's own positions, which never take an order
+    private AlgoState _algoState = new();                            // this process's copy of that row; only the strategy thread writes it
+    private readonly int[] _ackedSeqs = new int[OrderIdAllocator.MaxOrdersPerPosition];   // per order slot: the last seq whose ack the RiskLayer applied
     private readonly Context _context;
-    private readonly int _clientId;
+    private readonly OrderId _positionOrderId;                       // a template: the position, sent by its strategy
 
-    public Position(Instrument instrument, Context context, int clientId)
+    public Position(Instrument instrument, Context context, OrderId positionOrderId)
     {
         Instrument = instrument;
         _context = context;
-        _clientId = clientId;
-        _headerEntry = context.GetPositionHeader(instrument.InstrumentId);
+        _positionOrderId = positionOrderId;
+        _headerEntry = context.GetPositionHeader(positionOrderId);
         if (context is ClientContext clientContext)
-            _algoStateEntry = clientContext.GetAlgoState(clientContext.ClientId, instrument.InstrumentId);
+        {
+            _positionOrderId.ClientId = clientContext.ClientId;
+            _algoStateEntry = clientContext.GetAlgoState(PositionId);
+        }
     }
 
 

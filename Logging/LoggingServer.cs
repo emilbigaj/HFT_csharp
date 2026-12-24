@@ -117,7 +117,7 @@ public class ClientSocketReader : IReader
     }
 
 
-    // Sort key: the NicTimestamp every order record carries; RiskLimit has no OrderHeader, so its own Timestamp; control requests and message-efficiency rows carry none, so the high-water mark.
+    // Sort key: the NicTimestamp every order record carries (a position row's is its own field); RiskLimit has no OrderHeader, so its own Timestamp; control requests and message-efficiency rows carry none, so the high-water mark.
     protected static Timestamp GetNicTimestamp(ReadOnlySpan<byte> rsrc, Timestamp @default)
     {
         Timestamp nicTimestamp;
@@ -125,6 +125,9 @@ public class ClientSocketReader : IReader
         {
             case (byte)OrderType.RiskLimit:
                 nicTimestamp = MemoryMarshal.AsRef<RiskLimit>(rsrc).Timestamp;
+                break;
+            case (byte)OrderType.Position:
+                nicTimestamp = MemoryMarshal.AsRef<PositionHeader>(rsrc).NicTimestamp;
                 break;
             case (byte)OrderType.MessageEfficiency:
             case (byte)ControlType.AlgoStatus:
@@ -908,8 +911,6 @@ public abstract class ObjectWriter : IObjectWriter
     private static readonly byte[] s_newLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
     private const int s_realtimeBufferLength = 4096;
     private const int s_simulationBufferLength = 64 * 1024;   // measured: 210 ns a record, against 194 ns at 1 MB and 1,011 ns at 4 KB
-    private static ReadOnlySpan<byte> OrderHeaderOpen => "\"OrderHeader\":{"u8;   // where a record's symbol goes: the first member of its OrderHeader
-
     private readonly ArrayBufferWriter<byte> _lineBuffer = new ArrayBufferWriter<byte>(1024);   // one record's UTF-8 JSON, reused; the writer's Lock serialises it
     private readonly Utf8JsonWriter _utf8JsonWriter;
 
@@ -941,18 +942,13 @@ public abstract class ObjectWriter : IObjectWriter
         return _lineBuffer.WrittenSpan;
     }
 
-    /// Appends one line: this JSON with the symbol's member written in as the first member of its OrderHeader.
-    /// Throws if the JSON has no OrderHeader, so a line is never written without its symbol.
-    public void WriteLineWithSymbol(ReadOnlySpan<byte> json, ReadOnlySpan<byte> symbolJson, ReadOnlySpan<byte> serverNameJson = default)
+    /// Appends one line: this JSON object with these members (each ending in its comma) written in as its first.
+    public void WriteLineWithMembers(ReadOnlySpan<byte> json, ReadOnlySpan<byte> membersJson, ReadOnlySpan<byte> moreMembersJson = default)
     {
-        int orderHeaderIndex = json.IndexOf(OrderHeaderOpen);
-        if (orderHeaderIndex < 0)
-            throw new InvalidOperationException($"ObjectWriter.WriteLineWithSymbol: {Encoding.UTF8.GetString(json)}, must contain an OrderHeader to carry its symbol; write this record type through Write(string) instead");
-        int insertIndex = orderHeaderIndex + OrderHeaderOpen.Length;
-        _fileStream.Write(json[..insertIndex]);
-        _fileStream.Write(symbolJson);
-        _fileStream.Write(serverNameJson);
-        _fileStream.Write(json[insertIndex..]);
+        _fileStream.Write("{"u8);
+        _fileStream.Write(membersJson);
+        _fileStream.Write(moreMembersJson);
+        _fileStream.Write(json[1..]);
         _fileStream.Write(s_newLineBytes);
     }
 
@@ -1045,14 +1041,25 @@ public class AuditWriter : ObjectWriter
     private readonly Dictionary<string, ObjectWriter> _positionWriters = new Dictionary<string, ObjectWriter>();
     private readonly Dictionary<string, ObjectWriter> _riskLimitWriters = new Dictionary<string, ObjectWriter>();
 
-    // WARNING: an instrument id names a symbol for ONE run of the trading server only; a restart hands the ids out again.
-    // These tables are right only because the whole AuditWriter is thrown away when the trading server's link goes.
-    // If they ever survive a server restart (Persistance on Logging's socket, a tap kept across a restart, the table
-    // moved somewhere longer-lived), every symbol is wrong, fills/positions/risk limits land in the wrong symbol's files,
+    // WARNING: an instrument id names a symbol, and a position id a symbol and a strategy, for ONE run of the trading server only; a
+    // restart hands the ids out again. These tables are right only because the whole AuditWriter is thrown away when the trading
+    // server's link goes. If they ever survive a server restart (Persistance on Logging's socket, a tap kept across a restart, the
+    // table moved somewhere longer-lived), every symbol is wrong, fills/positions/risk limits land in the wrong symbol's files,
     // and the server loads those files back as its positions and limits (see Spec.md "Logging forgets symbols at every server restart").
-    private readonly Dictionary<int, string> _symbols = new Dictionary<int, string>();
-    private readonly Dictionary<int, byte[]> _symbolJsons = new Dictionary<int, byte[]>();   // per instrument: "Symbol":"<symbol>", as UTF-8, built once when the symbol is learned
+    private readonly Dictionary<int, string> _symbols = new Dictionary<int, string>();   // per instrument id, from its AllocateInstrument
+    private readonly Dictionary<(bool IsServerPosition, int PositionId), PositionNames> _positionNames = new();   // per position, from its AllocatePosition
     private readonly byte[] _serverNameJson;   // "ServerName":"<server>", as UTF-8, written into each line of a client's position files so the server can tell at startup which positions are its own; empty for a writer with no server
+
+    /// What a position id stands for in this server run, and the members that say so in every line about it, as UTF-8, built once.
+    private sealed class PositionNames(string symbol, string strategyName)
+    {
+        public string Symbol { get; } = symbol;
+        public string StrategyName { get; } = strategyName;
+        public byte[] NamesJson { get; } = Encoding.UTF8.GetBytes(NewNamesJson(symbol, strategyName));
+    }
+
+    // "Symbol":"<symbol>","Strategy":"<strategy>", the first members of a line about a position
+    private static string NewNamesJson(string symbol, string strategyName) => $"\"Symbol\":\"{JsonEncodedText.Encode(symbol)}\",\"Strategy\":\"{JsonEncodedText.Encode(strategyName)}\",";
 
     public AuditWriter(FileSystemPath filePath, string serverName = "") : base(filePath.GetPathWithoutExtension())
     {
@@ -1082,23 +1089,34 @@ public class AuditWriter : ObjectWriter
         // The five order records are nearly all of an audit: they go out as UTF-8 with no string built. The rest stay strings.
         switch (src[0])
         {
-            case (byte)OrderType.OrderState: WriteWithSymbol<OrderState>(src); break;
-            case (byte)OrderType.OrderRejected: WriteWithSymbol<OrderRejected>(src); break;
-            case (byte)OrderType.OrderTarget: WriteWithSymbol<OrderTarget>(src); break;
-            case (byte)OrderType.Fill: WriteWithSymbol<Fill>(src, GetSymbolWriter<Fill>(_fillWriters, Context.GetFillsFilePath, GetSymbol(src))); break;
-            case (byte)OrderType.Position: WriteWithSymbol<PositionHeader>(src, GetSymbolWriter<PositionHeader>(_positionWriters, Context.GetPositionFilePath, GetSymbol(src)), _serverNameJson); break;
-            case (byte)OrderType.PositionOrderTarget: WriteWithSymbol<PositionOrderTarget>(src); break;
+            case (byte)OrderType.OrderState: WriteWithNames<OrderState>(src, GetPositionNames(src)); break;
+            case (byte)OrderType.OrderRejected: WriteWithNames<OrderRejected>(src, GetPositionNames(src)); break;
+            case (byte)OrderType.OrderTarget: WriteWithNames<OrderTarget>(src, GetPositionNames(src)); break;
+            case (byte)OrderType.Fill:
+            {
+                PositionNames positionNames = GetPositionNames(src);
+                WriteWithNames<Fill>(src, positionNames, GetSymbolWriter<Fill>(_fillWriters, Context.GetFillsFilePath, positionNames.Symbol));
+                break;
+            }
+            case (byte)OrderType.Position:
+            {
+                ref readonly PositionHeader positionHeader = ref MemoryMarshal.AsRef<PositionHeader>(src);
+                bool isServerPosition = positionHeader.StrategyPositionId < 0;
+                PositionNames positionNames = GetPositionNames(isServerPosition, isServerPosition ? positionHeader.ServerPositionId : positionHeader.StrategyPositionId);
+                WriteWithNames<PositionHeader>(src, positionNames, GetSymbolWriter<PositionHeader>(_positionWriters, Context.GetPositionFilePath, positionNames.Symbol), _serverNameJson);
+                break;
+            }
+            case (byte)OrderType.PositionOrderTarget: WriteWithNames<PositionOrderTarget>(src, GetPositionNames(src)); break;
             default: base.Write(src); break;
         }
     }
 
-    /// Writes an order record's line, symbol included, to its own per-symbol file when it has one and then to the audit file.
-    private void WriteWithSymbol<T>(ReadOnlySpan<byte> src, ObjectWriter? symbolWriter = null, ReadOnlySpan<byte> serverNameJson = default) where T : unmanaged
+    /// Writes a record's line, its symbol and strategy first, to its own per-symbol file when it has one and then to the audit file.
+    private void WriteWithNames<T>(ReadOnlySpan<byte> src, PositionNames positionNames, ObjectWriter? symbolWriter = null, ReadOnlySpan<byte> serverNameJson = default) where T : unmanaged
     {
         ReadOnlySpan<byte> json = SerializeToUtf8(in MemoryMarshal.AsRef<T>(src));
-        ReadOnlySpan<byte> symbolJson = GetSymbolJson(GetInstrumentId(src));
-        symbolWriter?.WriteLineWithSymbol(json, symbolJson, serverNameJson);
-        WriteLineWithSymbol(json, symbolJson);
+        symbolWriter?.WriteLineWithMembers(json, positionNames.NamesJson, serverNameJson);
+        WriteLineWithMembers(json, positionNames.NamesJson);
     }
 
     /// The writer of this symbol's own file of T records, opened at the path newFilePath gives the first time the symbol is seen.
@@ -1109,16 +1127,19 @@ public class AuditWriter : ObjectWriter
         return writer;
     }
 
-    /// The symbol's JSON member as UTF-8, cached once the symbol is known; an unknown instrument's is built each time, as its name may still arrive.
-    private byte[] GetSymbolJson(int instrumentId)
-    {
-        if (_symbolJsons.TryGetValue(instrumentId, out byte[]? symbolJson))
-            return symbolJson;
-        symbolJson = Encoding.UTF8.GetBytes($"\"Symbol\":\"{GetSymbol(instrumentId)}\",");
-        if (_symbols.ContainsKey(instrumentId))
-            _symbolJsons[instrumentId] = symbolJson;
-        return symbolJson;
-    }
+    /// What a position's id stands for; an unknown one's names are built each time, as its AllocatePosition may still arrive.
+    private PositionNames GetPositionNames(bool isServerPosition, int positionId) =>
+        _positionNames.TryGetValue((isServerPosition, positionId), out PositionNames? positionNames) ? positionNames
+            : new PositionNames($"UnknownSymbol_{(isServerPosition ? "ServerPosition" : "StrategyPosition")}{positionId}", "Unknown");
+
+    private PositionNames GetPositionNames(OrderId orderId) => GetPositionNames(orderId.IsServerPosition, orderId.PositionId);
+
+    // Of a record that starts with a Header and an OrderHeader
+    private PositionNames GetPositionNames(ReadOnlySpan<byte> src) => GetPositionNames(MemoryMarshal.AsRef<OrderHead>(src).OrderHeader.OrderId);
+
+    // One of the rest as a line, its position's names first
+    private string SerializeWithNames<T>(in T record, OrderId orderId) =>
+        Json.SerializeToLine(record).Insert(1, Encoding.UTF8.GetString(GetPositionNames(orderId).NamesJson));
 
     public override string SerializeToLine(ReadOnlySpan<byte> rsrc)
     {
@@ -1143,45 +1164,39 @@ public class AuditWriter : ObjectWriter
                 }
             case (byte)AllocateType.Position:
                 {
+                    // The server's reply says what the ids stand for, in its own Symbol and StrategyName; the client's request has no ids yet
                     ref readonly AllocatePosition allocatePosition = ref MemoryMarshal.AsRef<AllocatePosition>(rsrc);
-                    string symbol = GetSymbol(allocatePosition.InstrumentId);
-                    string json = Json.SerializeToLine(allocatePosition);
-                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                    OrderId orderId = allocatePosition.NewOrderId();
+                    if (allocatePosition.ServerPositionId >= 0)
+                        _positionNames[(orderId.IsServerPosition, orderId.PositionId)] = new PositionNames(allocatePosition.Symbol.ToString(), allocatePosition.StrategyName.ToString());
+                    return Json.SerializeToLine(allocatePosition);
                 }
             case (byte)ControlType.AlgoStatus:
                 {
                     ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rsrc);
-                    string symbol = GetSymbol(controlAlgoStatus.InstrumentId);
-                    string json = Json.SerializeToLine(controlAlgoStatus);
-                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                    return SerializeWithNames(in controlAlgoStatus, controlAlgoStatus.OrderId);
                 }
             case (byte)ControlType.RiskLimit:
                 {
                     ref readonly ControlRiskLimit controlRiskLimit = ref MemoryMarshal.AsRef<ControlRiskLimit>(rsrc);
-                    string symbol = GetSymbol(controlRiskLimit.InstrumentId);
-                    string json = Json.SerializeToLine(controlRiskLimit);
-                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                    return SerializeWithNames(in controlRiskLimit, controlRiskLimit.OrderId);
                 }
             case (byte)ControlType.RiskLimitRequest:
                 {
                     ref readonly RiskLimitRequest riskLimitRequest = ref MemoryMarshal.AsRef<RiskLimitRequest>(rsrc);
-                    string symbol = GetSymbol(riskLimitRequest.RiskLimit.InstrumentId);
-                    string json = Json.SerializeToLine(riskLimitRequest);
-                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                    return SerializeWithNames(in riskLimitRequest, riskLimitRequest.OrderId);
                 }
             case (byte)ControlType.TransferPosition:
                 {
+                    // Two books: the line's own names are the from book's, and the to book's strategy is named beside them
                     ref readonly ControlTransferPosition controlTransferPosition = ref MemoryMarshal.AsRef<ControlTransferPosition>(rsrc);
-                    string symbol = GetSymbol(controlTransferPosition.InstrumentId);
-                    string json = Json.SerializeToLine(controlTransferPosition);
-                    return json.Insert(1, $"\"Symbol\":\"{symbol}\",");
+                    string line = SerializeWithNames(in controlTransferPosition, controlTransferPosition.FromOrderId);
+                    return line.Insert(1, $"\"ToStrategy\":\"{JsonEncodedText.Encode(GetPositionNames(controlTransferPosition.ToOrderId).StrategyName)}\",");
                 }
             case (byte)OrderType.RiskLimit:
                 {
                     ref readonly RiskLimit riskLimit = ref MemoryMarshal.AsRef<RiskLimit>(rsrc);
-                    // Resolve by InstrumentId, not the span overload: that one reads an OrderHead
-                    // (Header + OrderHeader) off the front, and RiskLimit has no OrderHeader — it
-                    // would decode InstrumentId out of MaxOrderQuantity and friends.
+                    // Why by its InstrumentId: a limit row has no order id; its file and folder say whose it is
                     string symbol = GetSymbol(riskLimit.InstrumentId);
                     // The server posts the row here instead of writing the .risklimit file itself; the
                     // server reads this file back at allocation, so the path must match Context's.
@@ -1211,25 +1226,12 @@ public class AuditWriter : ObjectWriter
         public OrderHeader OrderHeader;
     }
 
-    protected int GetInstrumentId(ReadOnlySpan<byte> rsrc)
-    {
-        ref readonly OrderHead orderHead = ref MemoryMarshal.AsRef<OrderHead>(rsrc);
-        return orderHead.OrderHeader.OrderId.InstrumentId;
-    }
-
     protected string GetSymbol(int instrumentId)
     {
         if (_symbols.TryGetValue(instrumentId, out string? symbol))
             return symbol;
         else
             return $"UnknownSymbol_{instrumentId}";
-    }
-
-    protected string GetSymbol(ReadOnlySpan<byte> rsrc)
-    {
-        int instrumentId = GetInstrumentId(rsrc);
-        return GetSymbol(instrumentId);
-
     }
 
     public override void Flush()

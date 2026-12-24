@@ -203,7 +203,6 @@ public abstract class SharedArray : IDisposable
     public abstract void Clear(int index);
 
     public abstract void Dispose();
-    public abstract bool IsDense { get; }
 
 
 }
@@ -214,7 +213,6 @@ public sealed class SharedArray<T> : SharedArray where T : unmanaged
     public override int Capacity { get; }
     public override Access Access { get; }
     public override int TypeSize { get; }
-    public override bool IsDense { get; }
 
 
     private readonly int _entryLength;
@@ -223,13 +221,12 @@ public sealed class SharedArray<T> : SharedArray where T : unmanaged
     private readonly SharedMemoryView _view;
     private unsafe byte* _basePtr;
 
-    public SharedArray(string name, int capacity, Access access, bool isDense = true)
+    public SharedArray(string name, int capacity, Access access)
     {
         Name = name;
         Capacity = capacity;
         Access = access;
         TypeSize = Unsafe.SizeOf<T>();
-        IsDense = isDense;
 
         // 1. Capacity Check
         if (capacity <= 0)

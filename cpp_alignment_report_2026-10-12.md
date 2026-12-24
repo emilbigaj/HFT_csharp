@@ -2573,6 +2573,105 @@ the `Statistic` record before them, are gone. Port this version only.
 - **Lockstep (L21):** the C++ server maps `<server>/AlgoStates` and resets its rows; it deploys with this C# commit. JSON
   changes: `IsOrderActive` is new, `ReasonsByBehaviour` has 14 entries.
 
+### P96. MUST PORT, LOCKSTEP: positions have ids of their own, order ids carry a position, order rows belong to positions (C# `Execution/OrderIdAllocator.cs`, `Execution/Order.cs`, `Provider/*`)
+
+The model and its reasons: Spec.md "Positions, orders and their ids". What must match, byte for byte:
+
+- **`OrderId`** (8 bytes, low to high): `localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 |
+  generation 32`. `StrategyId`, `InstrumentId`, `GlobalIndex`, `IsAllocated` and `NoInstrumentId` are gone.
+  - `IsAlgoOrder()` = `!IsManual`. `IsSamePosition` compares positionId and isServerPosition. `IsSameOrder` compares everything
+    but positionId. `NewLegOrderId(legPositionId)` replaces positionId only.
+  - First generation of a process: `(milliseconds since Sunday 00:00 UTC) * 4 + 1`, truncated; then +1 per create.
+    `TryAllocate(isOrderActive, orderRowCount, orderId)` takes the lowest free of the first `orderRowCount` slots.
+  - JSON members, in order: `LocalArrayIndex, PositionId, ClientId, IsManual, IsServerPosition, Generation, ClientOrderId`.
+- **`PositionHeader`** (128 bytes, `OrderType` 14):
+
+  | Offset | Field | | Offset | Field |
+  |---|---|---|---|---|
+  | 0 | `Header<OrderType>` | | 64 | `OrderId` (the last fill's) |
+  | 4 | `int StrategyPositionId` (−1 on a server position) | | 72 | `Timestamp ExchangeTimestamp` |
+  | 8 | `int ServerPositionId` | | 80 | `Timestamp NicTimestamp` |
+  | 12 | `int InstrumentId` | | 88 | `int Quantity` |
+  | 16 | `byte StrategyId` | | 92 | `int QuantityTraded` |
+  | 17 | `AlgoStatus` (byte), 18-19 reserved | | 96 | `double AvgPrice` |
+  | 20 | `int OrderRowStart` | | 104 | `double RealizedProfit` |
+  | 24 | `byte OrderRowCount`, 25-27 reserved | | 112 | `double ExchangeFees` |
+  | 28 | `int LegPositionIds[6]`, 52-63 reserved | | 120 | `double ClearingFees` |
+
+  `OrderHeader` left it (`Seq` had no reader). A row is allocated when byte 0 is 14 (`IsAllocated`); test that, not the row's
+  sequence. After allocation the first 64 bytes change only for `AlgoStatus` (written in place, under the row's lock) and, once,
+  `OrderRowStart` then `OrderRowCount`.
+- **`ServerHeader`** (321 bytes): `ServerName` @0, `InstrumentsCapacity` @256, `InstrumentsCount` @260, `InstrumentIdsCapacity` @264,
+  `InstrumentIdsCount` @268, `StrategyPositionsCapacity` @272, `StrategyPositionsCount` @276, `ServerPositionsCapacity` @280,
+  `ServerPositionsCount` @284, `AlgoOrderRowsCapacity` @288, `AlgoOrderRowsCount` @292, `ProductGroupsCapacity` @296, `ClientIds` @300,
+  `CoreGroupIds` @308, `Persistance` @316 (1 byte), `ServerProcessId` @317. Defaults 16,384 / 16,384 / 8,192 / 8,192 / 65,536 /
+  1,024. `Timestamp`, `InstrumentIds` and `OrdersPerClient` are gone. The CME server's `InstrumentsCapacity` comes from its config,
+  262,144, and no longer from the secdef's count, so the Mirror's layout hash stops changing.
+- **Shared tables, in creation order** (the Mirror's array ids): `ClientHeaders`, `InstrumentHeaders`,
+  `InstrumentHeaderIdByInstrumentId`, `ServerPositionIdByInstrumentId` (int, −1 = none; new), `ClientIdsByInstrumentId`,
+  `MarketsByPrice`, `ServerPositionHeaders`, `StrategyPositionHeaders`, `ServerRiskLimits`, `StrategyRiskLimits`,
+  `ServerRiskLimitRequests`, `ServerWorkingRisks`, `StrategyWorkingRisks`, `ManualOrderStates`, `ManualOrderTargets`,
+  `AlgoOrderStates`, `AlgoOrderTargets`, `PositionOrderTargets`, `PositionOrderStates`, `AlgoStates`, `MessageEfficiency`, `RateLimits`,
+  `CoreGroups`, `Latency`, `ExchangeRates`, `TickBands`. Per instrument in use: the three id tables and `MarketsByPrice`. `Server…`
+  by `ServerPositionId`; `Strategy…`, `PositionOrder…` and `AlgoStates` by `StrategyPositionId`. `Manual…`: 4,096 rows, `clientId * 64 +
+  slot`. `Algo…`: `OrderRowStart + slot`. `InstrumentIdsByClientId` and `PositionIdsByClientId` are gone.
+- **Messages.** `AllocatePosition` (360 bytes): `Header` @0, `ClientId` @4 (who asks), `StrategyId` @8 (whose; 0 the server's),
+  `InstrumentHeaderId` @12, `InstrumentId` @16, `OrderRowCount` @20, `OrderRowStart` @24, `StrategyPositionId` @28, `ServerPositionId` @32,
+  `ExchangeInstrumentId` @36, `Symbol` @40 (String64), `StrategyName` @104 (String256). `ControlAlgoStatus` (13): `OrderId` @4,
+  `AlgoStatus` @12. `ControlRiskLimit` (24): `OrderId` @4, the three limits @12, @16, @20. `RiskLimitRequest` (41): `OrderId` @4, `State`
+  @12, `RiskLimit` @13. `ControlTransferPosition` (32): `FromOrderId` @4, `ToOrderId` @12, `Quantity` @20, `Price` @24. Each `OrderId` there
+  is a template (generation 0): the sending client and one position.
+- **Allocation** (`Server.AllocatePositionRows`, `ServerContext.AllocateServerPosition`, `AllocateStrategyPosition`), admin thread:
+  - a spread's legs first, each with the spread's `OrderRowCount`, then the server's position, then the strategy's; one there
+    already is returned as it is;
+  - only the strategy itself makes a strategy position (a GUI's ask is refused when there is none, and never sets order rows);
+  - a position made with `OrderRowCount` 0 (`LoadPositions`) gets its block at the strategy's first ask, and that is posted and saved as a
+    second line with the same ids;
+  - each one made is written to the server's audit (admin channel) and raises `AllocatePosition`, from which the CME server
+    appends to `<server>/Positions/<Sunday>.allocateposition` (`SavePosition`);
+  - write the rows, then the count: a reader that sees the count reads the rows.
+- **Startup order:** `LoadClients`, `LoadInstruments`, `LoadAllocatedPositions` (the week's file, ids and order rows as written), subscribe
+  `AllocatePosition`, `LoadPositions`.
+- **Admission** (`Server.IsClientReady`): once `TryCloseOutOrders` returns true, `ResetStrategyPositions`: `AlgoStatus` (Stopped in
+  realtime) and `PositionOrderTarget` under their rows' locks; `PositionOrderState` and `AlgoState` by `RecoveryWrite`.
+  `OnControlAlgoStatus` and `OnPositionOrderTarget` therefore write in place under the lock too.
+- **`TryCloseOutOrders`:** the client's 64 manual rows, then the rows of each strategy position whose `StrategyId` it is.
+- **`OnFill`:** each fill moves the server position's row and, unless `IsServerPosition`, the strategy position's. A leg fill is the order's id
+  with the leg's position id from the spread row's `LegPositionIds`; it never indexes a leg's order rows, so a leg with a smaller block is
+  fine. Check that a fill belongs to its order with `IsSameOrder`.
+- **`RiskLayer`:** limits and exposure by position in its own pool: on the server `ServerPositionId` (through the strategy position's row for a
+  strategy's order), on a client `StrategyPositionId`; a spread's legs through `LegPositionIds`. A create is refused `PositionNotAllocated` when
+  the id names no position and `StrategyIdIsWrong` when an algo's client is not the position's strategy. A slot reused for another
+  position is `InstrumentIdIsWrong` as before.
+- **The ServerStrategy** has no position rows and no detached socket: its book is the server's position less every strategy's
+  (`GetBookQuantity`); a transfer from or to it is one fill.
+- **iLink:** `OrderRequestID` = the order id's low 32 bits | a 31-bit counter seeded at each logon; an all-ones identity cancels everything.
+  Look an instrument up with `GetInstrumentId(orderId)`; −1 is another system's order.
+- **Client library:** `GetPosition(instrumentId, orderRowCount = 8)`; `Position.PositionId`, `OrderRowCount`, `HasFreeOrderSlot`, `NewOrderId()`,
+  `GetOrderId(slot)`; order slots and acked seqs live on the position, a manual client's on the client. `Algo.Target` throws past the
+  position's rows.
+
+### P97. MUST PORT, LOCKSTEP: one market-data ring per product group and channel (C# `Provider/Server.cs`, `Provider/InstrumentFeed.cs`, `Socket/Socket.cs`)
+
+- Ring name `{serverName}_{ProductGroupRoot}_{MarketDataChannelId}_data`, 16 MB (`SocketChannel.MarketDataRingLength`). Every
+  instrument of the group on that channel shares it; opened, and `Recover()`ed, by the group's first instrument only.
+- `InstrumentDefinition.MarketDataChannelId`: `int16` @36, in reserved bytes. The CME server stamps the instrument's MDP3 channel (tag
+  1180); 0 elsewhere. Not in the catalog's JSON.
+- `InstrumentState.ProductGroupId`: `int16` @10 (was `int8`); `IsImpliedMatching` moves from @11 to @71. The row stays 72 bytes.
+- `MessageEfficiency` has `ServerHeader.ProductGroupsCapacity` rows.
+- Readers skip messages of instruments they did not subscribe, and subscribe on a ring already being read as Spec.md "One ring per
+  product group" says: apply what is drained to its own books, copy, read on, and copy again if the new instrument was in it.
+- Measured worst second, in ring bytes: NQ 2.6 MB (payrolls 2026-12-04), ES 1.8 MB (Fed day 2026-10-28).
+
+### P98. MUST PORT, LOCKSTEP: records begin with their symbol and strategy (C# `Logging/LoggingServer.cs`, readers in `Widget`)
+
+- Logging is C#. What the C++ side must do: send `AllocatePosition` replies filled in (`Symbol`, `StrategyName`, the ids), and post each position
+  made to the audit's admin channel. Without them every line reads `UnknownSymbol_…`.
+- Each order, fill and position line begins `"Symbol":"…","Strategy":"…",`; a client's position file adds `"ServerName"`. `LoadPositions` reads
+  `ServerName` there and no longer inside `OrderHeader`.
+- **Cutover:** before the new server's first start, back up the open strategy positions' `.position` files and append each one's last
+  line in the new form, or `LoadPositions` skips the position until its strategy starts.
+
 ---
 
 ## 8. Do not port (C#-only)
@@ -3006,6 +3105,10 @@ listed.
   - Each entry shrinks from 256 to 192 bytes and `Timestamp` and the reason sets move, so an old reader of a new region, or
     the reverse, misreads every row.
   - The Mirror's layout hash changes (the row size is in it), so old and new ends refuse each other.
+- **L22. Position ids, order rows and product-group rings (P96, P97, P98): the CME server, every strategy, Logging, every GUI, desk, phone and Mirror
+  together,** on a weekend, with nothing resting at CME (confirmed by a mass status) and every old shared-memory region removed. Order: stop
+  everything; deploy; back up and append the open positions' last lines in the new form (P98); start the server; then the rest. Every table's
+  layout changes, so the Mirror's layout hash refuses any end left behind. Going back means the old build on every end and the backed-up position files.
 
 ---
 

@@ -30,11 +30,13 @@ public static class SocketChannel
         return channelLengths;
     }
 
-    // Per-instrument broadcast ring: one writer (the server), many readers (subscribed clients).
-    // Named "{serverName}_{symbol}_data"; Tools.Memory sanitizes the name (spaces/dashes are fine).
-    public static readonly int InstrumentDataChannelLength = Tools.Memory.HugePageLength;
+    // Broadcast ring of one product group's data on one exchange channel: one writer (the server's thread for that channel), many
+    // readers (subscribed processes). Every instrument of the group shares it, spreads included, so a thousand of them cost one ring.
+    // Named "{serverName}_{productGroupRoot}_{marketDataChannelId}_data"; Tools.Memory sanitizes the name (spaces/dashes are fine).
+    // Its length holds over a second of the busiest group's worst recorded burst: a reader never notices being lapped (see Spec.md "One ring per product group").
+    public static readonly int MarketDataRingLength = 8 * Tools.Memory.HugePageLength;
 
-    public static string GetInstrumentDataName(string serverName, string symbol) => $"{serverName}_{symbol}_data";
+    public static string GetMarketDataRingName(string serverName, string productGroupRoot, int marketDataChannelId) => $"{serverName}_{productGroupRoot}_{marketDataChannelId}_data";
 }
 
 public static class SocketUtils

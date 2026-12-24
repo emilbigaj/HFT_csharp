@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Avalonia.Collections;
 using Avalonia.Controls;
@@ -20,7 +21,7 @@ public sealed class WidgetFill
     public readonly Fill _fill;
     public Side Side => _fill.Side;
     public ulong OrderId => _fill.OrderHeader.OrderId;
-    public int InstrumentId => _fill.OrderHeader.OrderId.InstrumentId;
+    public int InstrumentId { get; }   // -1 when the context no longer reads the instrument
     public ulong FillId => _fill.FillId;
     public FillType FillType => _fill.FillType;
     public double Price => _fill.Price;
@@ -28,10 +29,11 @@ public sealed class WidgetFill
     public Timestamp ExchangeTimestamp => _fill.OrderHeader.ExchangeTimestamp;
     public Timestamp NicTimestamp => _fill.OrderHeader.NicTimestamp;
 
-    public WidgetFill(string symbol, string shortSymbol, Fill fill)
+    public WidgetFill(string symbol, Instrument? instrument, Fill fill)
     {
         Symbol = symbol;
-        ShortSymbol = shortSymbol;
+        ShortSymbol = instrument?.ShortSymbol ?? symbol;
+        InstrumentId = instrument?.InstrumentId ?? -1;
         _fill = fill;
     }
 }
@@ -41,6 +43,7 @@ public sealed class WidgetFill
 public sealed partial class FillsWidget : UserControl, IWidget, IDisposable
 {
     private readonly Context _context;
+    private readonly InstrumentsBySymbol _instrumentsBySymbol;
     public AvaloniaList<WidgetFill> Rows { get; } = new AvaloniaList<WidgetFill>();
 
     private LogReader? _logReader;
@@ -53,6 +56,7 @@ public sealed partial class FillsWidget : UserControl, IWidget, IDisposable
     public FillsWidget()
     {
         _context = null!;
+        _instrumentsBySymbol = null!;
         InitializeComponent();
         DataContext = this;
         Title = "Fills (Design)";
@@ -61,6 +65,7 @@ public sealed partial class FillsWidget : UserControl, IWidget, IDisposable
     public FillsWidget(Context context)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
+        _instrumentsBySymbol = new InstrumentsBySymbol(_context);
         Title = $"Fills ({_context.DirectoryName})";
 
         InitializeComponent();
@@ -131,11 +136,13 @@ public sealed partial class FillsWidget : UserControl, IWidget, IDisposable
             Fill fill = Tools.Json.Deserialize<Fill>(line);
             if (fill.OrderHeader.OrderId == 0 && fill.FillId == 0 && fill.Quantity == 0) return false;
 
-            bool hasInstrument = Widgets.TryGetInstrument(_context, fill.OrderHeader.OrderId.InstrumentId, out Instrument instrument);
-            string symbol = hasInstrument ? instrument.Symbol : "???";
-            string shortSymbol = hasInstrument ? instrument.ShortSymbol : "???";
+            // Why from the line, never from an id: a server restart hands the ids out again
+            using JsonDocument jsonDocument = JsonDocument.Parse(line);
+            if (!jsonDocument.RootElement.TryGetString("Symbol", out string symbol))
+                symbol = "???";
+            _instrumentsBySymbol.TryGetInstrument(symbol, out Instrument? instrument);
 
-            widgetFill = new WidgetFill(symbol, shortSymbol, fill);
+            widgetFill = new WidgetFill(symbol, instrument, fill);
             return true;
         }
         catch { return false; }

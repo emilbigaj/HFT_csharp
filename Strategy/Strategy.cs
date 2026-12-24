@@ -92,7 +92,7 @@ public class Strategy
             return;
 
         // Step 2: the strategy's row, written in place before the clock starts, as the server's allocation wrote it
-        ref SharedArrayEntry<RiskLimit> riskLimitEntry = ref Scenario.ServerSimulator!.ServerContext.GetRiskLimit(Client.Context.ClientId, instrument.InstrumentId);
+        ref SharedArrayEntry<RiskLimit> riskLimitEntry = ref Scenario.ServerSimulator!.ServerContext.GetRiskLimit(Client.Context.NewOrderId(instrument.InstrumentId));
         RiskLimit riskLimit = riskLimitEntry.GetReadonlyRef();
         riskLimit.MaxOrderQuantity = maxOrderQuantity;
         riskLimit.MaxPositionQuantity = maxPositionQuantity;
@@ -280,10 +280,11 @@ public class Strategy
         return futureHeaderIdsByContract.Values;
     }
 
-    /// The strategy's position in this instrument; the first time it is got, its markouts and its profit series start recording.
-    public Position GetPosition(Instrument instrument)
+    /// The strategy's position in this instrument, able to have orderRowCount orders working at once (1 to 64, fixed for the week the
+    /// first time it is asked for; see Client.GetPosition); the first time it is got, its markouts and its profit series start recording.
+    public Position GetPosition(Instrument instrument, int orderRowCount = OrderIdAllocator.DefaultOrdersPerPosition)
     {
-        Position position = Client.GetPosition(instrument.InstrumentId);
+        Position position = Client.GetPosition(instrument.InstrumentId, orderRowCount);
         if (Positions.TryAdd(position.Instrument.Symbol, position))
         {
             MarkoutsByPosition.TryAdd(position, NewMarkouts(position));

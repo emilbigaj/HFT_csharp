@@ -114,7 +114,7 @@ public sealed partial class OrdersWidget : UserControl, IWidget, IDisposable
                 widgetOrder.Update(in orderState, in orderTarget);
             else
             {
-                widgetOrder = new WidgetOrder(_context.Primary.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId), in orderState, in orderTarget);
+                widgetOrder = new WidgetOrder(_context.Primary.GetInstrument(_context.Primary.GetInstrumentId(orderState.OrderHeader.OrderId)), in orderState, in orderTarget);
                 _widgetOrdersByOrderId[orderId] = widgetOrder;
             }
             _activeWidgetOrders.Add(widgetOrder);

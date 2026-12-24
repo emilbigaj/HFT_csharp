@@ -12,10 +12,11 @@ using Tools;
 
 namespace Widget;
 
-/// A book a position can move between: the ServerStrategy or a strategy trading the instrument. UI thread, cold path.
-public sealed class TransferBook(int strategyId, string name)
+/// A book a position can move between, named by a template order id from this GUI: a strategy's position in the instrument, or, for
+/// the ServerStrategy's book, the server's own. UI thread, cold path.
+public sealed class TransferBook(OrderId orderId, string name)
 {
-    public int StrategyId { get; } = strategyId;
+    public OrderId OrderId { get; } = orderId;
     public string Name { get; } = name;
 }
 
@@ -26,6 +27,7 @@ public sealed class TransferBook(int strategyId, string name)
 public partial class TransferPositionDialog : Window
 {
     private readonly ServerContext _serverContext;
+    private readonly WorkspaceContext _workspaceContext;
     private readonly List<Instrument> _instruments;
     private Instrument _instrument;                 // the picked instrument
     private List<TransferBook> _transferBooks;      // the books trading the picked instrument
@@ -35,17 +37,19 @@ public partial class TransferPositionDialog : Window
     {
         InitializeComponent();
         _serverContext = null!;
+        _workspaceContext = null!;
         _instruments = [];
         _instrument = null!;
         _transferBooks = [];
         _priceFormat = "";
     }
 
-    public TransferPositionDialog(ServerContext serverContext, Instrument instrument) : this()
+    public TransferPositionDialog(ServerContext serverContext, WorkspaceContext workspaceContext, Instrument instrument) : this()
     {
         // Step 1: every instrument somebody holds a position in (one that is only read has no book to transfer), the row's picked
         _serverContext = serverContext;
-        foreach (int instrumentId in serverContext.PositionIds)
+        _workspaceContext = workspaceContext;
+        foreach (int instrumentId in serverContext.PositionInstrumentIds)
             _instruments.Add(serverContext.GetInstrument(instrumentId));
         InstrumentPicker.ItemsSource = _instruments;
         SetInstrument(instrument);
@@ -75,7 +79,7 @@ public partial class TransferPositionDialog : Window
     {
         _instrument = instrument;
         _priceFormat = $"N{instrument.TickDecimals + 2}";
-        _transferBooks = NewTransferBooks(_serverContext, instrument.InstrumentId);
+        _transferBooks = NewTransferBooks(instrument.InstrumentId);
         FromBookPicker.ItemsSource = _transferBooks;
         ToBookPicker.ItemsSource = _transferBooks;
         int fromBookIndex = Math.Max(0, _transferBooks.FindIndex(transferBook => GetPositionHeader(transferBook).Quantity != 0));
@@ -84,25 +88,27 @@ public partial class TransferPositionDialog : Window
         SetQuantityAndPrice();
     }
 
-    // The ServerStrategy, then each strategy trading the instrument; never a GUI, which books to one of these.
-    private static List<TransferBook> NewTransferBooks(ServerContext serverContext, int instrumentId)
+    // The ServerStrategy, then each strategy holding a position in the instrument.
+    private List<TransferBook> NewTransferBooks(int instrumentId)
     {
-        List<TransferBook> transferBooks = [new TransferBook(OrderIdAllocator.ServerStrategyId, "Server")];
-        Bitset64 clientIds = serverContext.GetClientIdsByInstrumentId(instrumentId).GetReadonlyRef();
-        foreach (int clientId in clientIds)
+        List<TransferBook> transferBooks = [new TransferBook(_workspaceContext.NewOrderId(_serverContext.NewOrderId(instrumentId)), "Server")];
+        int strategyPositionsCount = _serverContext.ServerHeader.GetReadonlyRef().StrategyPositionsCount;
+        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
         {
-            string clientName = serverContext.GetClientName(clientId);
-            if (clientId == OrderIdAllocator.ServerStrategyId || ManualClient.IsGuiName(clientName))
-                continue;
-            // Why: a strategy that only reads the instrument has no position row to transfer to or from
-            if (!serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef()[instrumentId])
-                continue;
-            transferBooks.Add(new TransferBook(clientId, Path.GetFileName(clientName.TrimEnd('\\', '/'))));
+            PositionHeader positionHeader = _serverContext.GetStrategyPositionHeader(strategyPositionId).GetReadonlyRef();
+            if (positionHeader.IsAllocated && positionHeader.InstrumentId == instrumentId)
+                transferBooks.Add(new TransferBook(_workspaceContext.NewOrderId(new OrderId() { PositionId = strategyPositionId }), Path.GetFileName(_serverContext.GetClientName(positionHeader.StrategyId).TrimEnd('\\', '/'))));
         }
         return transferBooks;
     }
 
-    private PositionHeader GetPositionHeader(TransferBook transferBook) => _serverContext.GetPositionHeader(transferBook.StrategyId, _instrument.InstrumentId).Read();
+    // A book's position now. Why the ServerStrategy's quantity is set: its book is what the firm holds beyond its strategies, at the firm's average price (see Spec.md "Two pools of positions")
+    private PositionHeader GetPositionHeader(TransferBook transferBook)
+    {
+        PositionHeader positionHeader = _serverContext.GetPositionHeader(transferBook.OrderId).Read();
+        positionHeader.Quantity = _serverContext.GetBookQuantity(transferBook.OrderId);
+        return positionHeader;
+    }
 
     // Plain digits, no grouping, so the text parses back as typed.
     private string FormatPrice(double price) => double.IsFinite(price) ? Math.Round(price, _instrument.TickDecimals + 2).ToString(CultureInfo.InvariantCulture) : "";
@@ -133,8 +139,8 @@ public partial class TransferPositionDialog : Window
 
         // Step 3: both books after it, through the same arithmetic a fill uses on the server
         Timestamp now = Clock.Now;
-        ShowPreviewRow(FromBook, in fromPositionHeader, controlTransferPosition.NewTransferFill(FromBook.StrategyId, -controlTransferPosition.Quantity, now), FromPreviewNameText, FromPreviewBeforeText, FromPreviewAfterText, FromPreviewRealizedText);
-        ShowPreviewRow(ToBook, in toPositionHeader, controlTransferPosition.NewTransferFill(ToBook.StrategyId, controlTransferPosition.Quantity, now), ToPreviewNameText, ToPreviewBeforeText, ToPreviewAfterText, ToPreviewRealizedText);
+        ShowPreviewRow(FromBook, in fromPositionHeader, controlTransferPosition.NewTransferFill(FromBook.OrderId, -controlTransferPosition.Quantity, now), FromPreviewNameText, FromPreviewBeforeText, FromPreviewAfterText, FromPreviewRealizedText);
+        ShowPreviewRow(ToBook, in toPositionHeader, controlTransferPosition.NewTransferFill(ToBook.OrderId, controlTransferPosition.Quantity, now), ToPreviewNameText, ToPreviewBeforeText, ToPreviewAfterText, ToPreviewRealizedText);
     }
 
     /// The request as typed: false when the lots or the price do not parse.
@@ -142,9 +148,8 @@ public partial class TransferPositionDialog : Window
     {
         controlTransferPosition = new ControlTransferPosition
         {
-            InstrumentId = _instrument.InstrumentId,
-            FromStrategyId = FromBook.StrategyId,
-            ToStrategyId = ToBook.StrategyId,
+            FromOrderId = FromBook.OrderId,
+            ToOrderId = ToBook.OrderId,
         };
         bool isQuantityTyped = int.TryParse(QuantityInput.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int lots) && lots > 0;
         bool isPriceTyped = double.TryParse(PriceInput.Text?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double price);
@@ -158,7 +163,7 @@ public partial class TransferPositionDialog : Window
     private string FormatPosition(in PositionHeader positionHeader) =>
         positionHeader.Quantity == 0 ? "flat" : $"{positionHeader.Quantity:+0;-0} @ {positionHeader.AvgPrice.ToString(_priceFormat)}";
 
-    // One book's preview row: its name, its quantity before and after the fill, and the profit the fill realizes.
+    // One book's preview row: its name, its quantity before and after the fill, and the profit the fill realizes; none for the ServerStrategy's, which gets no fill.
     private void ShowPreviewRow(TransferBook transferBook, in PositionHeader positionHeader, Fill transferFill, TextBlock nameText, TextBlock beforeText, TextBlock afterText, TextBlock realizedText)
     {
         PositionHeader positionHeaderAfter = positionHeader;
@@ -166,7 +171,7 @@ public partial class TransferPositionDialog : Window
         nameText.Text = transferBook.Name;
         beforeText.Text = $"{positionHeader.Quantity:+0;-0;0}";
         afterText.Text = $"{positionHeaderAfter.Quantity:+0;-0;0}";
-        realizedText.Text = $"realizes {positionHeaderAfter.RealizedProfit - positionHeader.RealizedProfit:N2}";
+        realizedText.Text = transferBook.OrderId.IsServerPosition ? "" : $"realizes {positionHeaderAfter.RealizedProfit - positionHeader.RealizedProfit:N2}";
     }
 
     private void OnCancelClick(object? sender, RoutedEventArgs e) => Close(null);

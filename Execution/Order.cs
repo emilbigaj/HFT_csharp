@@ -664,7 +664,7 @@ public record struct Target(int Ticks, int WorkingQuantity, TimeInForce TimeInFo
 public struct PositionOrderTarget()
 {
     public Header<OrderType> Header = new(OrderType.PositionOrderTarget);   // @0: 4 bytes, the type in the first
-    public OrderHeader OrderHeader;                       // @4: a template OrderId (sender, strategy, instrument); Seq +1 per accepted change and both timestamps = accepted at, by the server
+    public OrderHeader OrderHeader;                       // @4: a template OrderId (sender, position); Seq +1 per accepted change and both timestamps = accepted at, by the server
     public PositionOrderType PositionOrderType;           // @32
     public ReferencePriceType ReferencePriceType;         // @33
     public OrderStateStatus PositionOrderTargetStatus;    // @34: Active: the algo works it; Done: none, the strategy trades (a cancel writes Done)
@@ -780,9 +780,9 @@ public struct PositionOrderState()
     public override string ToString() => Json.Serialize(this);
 }
 
-/// One client's row for one position: its active orders, and what its algo is doing because the strategy's code said so, and why
+/// One strategy position's algo: its active orders, and what its algo is doing because the strategy's code said so, and why
 /// (for each AlgoBehaviour, the reasons holding it on; several can hold at once, like a reject's reasons). Read by the AlgoWidget;
-/// an algo may act on its behaviours (Algo.IsBehaviourActive). Written only by that client's Position, on the strategy thread, when
+/// an algo may act on its behaviours (Algo.IsBehaviourActive). Written only by that strategy's Position, on the strategy thread, when
 /// an order starts or ends or a reason changes (the server resets it at allocation). Hot path to write, cold to read (see Spec.md
 /// "Algo behaviours").
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]   // Why: two cache lines, the orders in the first, the behaviours and their timestamp (read together) in the second; 192 bytes with 16 x Bitset64 before 2026-12-21
@@ -795,7 +795,7 @@ public struct AlgoState()
     private byte _reserved5;                                       // @5
     private byte _reserved6;                                       // @6
     private byte _reserved7;                                       // @7
-    public Bitset64 IsOrderActive;                                 // @8: the client's order slots working for this position, set at Create, cleared at Done
+    public Bitset64 IsOrderActive;                                 // @8: the slots of the position's order block in use, set at Create, cleared at Done
     private ulong _reserved16;                                     // @16
     private ulong _reserved24;                                     // @24
     private ulong _reserved32;                                     // @32
@@ -850,26 +850,48 @@ public sealed class AlgoStatusJsonConverter : JsonConverter<AlgoStatus>
     public override void Write(Utf8JsonWriter writer, AlgoStatus value, JsonSerializerOptions options) => writer.WriteStringValue(value.ToString());
 }
 
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]   // Why: two cache lines, the tail padded by Size, not a fixed buffer: that puts a stack-cookie check in every frame holding the struct
+/// One position: a strategy's in an instrument, or the server's own in it (every strategy's fills summed). The first cache line says
+/// which it is and never changes after its allocation, AlgoStatus apart (a user's click), so every process reads it without waiting
+/// for the core that books fills; the second is what a fill moves. Written by the server only: at allocation on its admin thread, then
+/// on the instrument's CoreGroup thread. Hot path (see Spec.md "Two pools of positions").
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]
 [RegisterJson]
 public struct PositionHeader()
 {
-    public readonly Header<OrderType> Header = new(OrderType.Position);
-    public OrderHeader OrderHeader;                                    
-    public int Quantity = 0;                                           
-    public double AvgPrice = double.NaN;
-    public double RealizedProfit = 0;
-    public int QuantityTraded = 0;
-    public AlgoStatus AlgoStatus = AlgoStatus.Stopped;
-    private byte _reserved0;   // Why seven plain bytes: the first cache line ends here, holding what the order path reads; the fee totals start the second
-    private byte _reserved1;
-    private byte _reserved2;
-    private byte _reserved3;
-    private byte _reserved4;
-    private byte _reserved5;
-    private byte _reserved6;
-    public double ExchangeFees = 0;   // @64: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
-    public double ClearingFees = 0;   // @72: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
+    public readonly Header<OrderType> Header = new(OrderType.Position);   // @0
+    public int StrategyPositionId = -1;          // @4: its row in StrategyPositionHeaders; -1 for the server's own position
+    public int ServerPositionId = -1;            // @8: the server's position in the same instrument (its own row, for the server's)
+    public int InstrumentId = -1;                // @12
+    public byte StrategyId = 0;                  // @16: whose book: the strategy's client id, 0 for the server's
+    public AlgoStatus AlgoStatus = AlgoStatus.Stopped;   // @17: the one field here that changes; the server's row holds the master switch
+    private byte _reserved18;
+    private byte _reserved19;
+    public int OrderRowStart = 0;                // @20: its block of algo order rows: the first,
+    public byte OrderRowCount = 0;               // @24: and how many (8 unless the strategy asked for more), set once by the strategy's first ask; 0 until then, and for the server's
+    private byte _reserved25;
+    private byte _reserved26;
+    private byte _reserved27;
+    public Array6<int> LegPositionIds;           // @28: a spread's legs' positions, in its instrument's leg order, from the same pool as itself; zeros for an outright
+    private int _reserved52;
+    private ulong _reserved56;
+    public OrderId OrderId;                      // @64, the second line: the last fill's order
+    public Timestamp ExchangeTimestamp;          // @72: and its times; or a switch's
+    public Timestamp NicTimestamp;               // @80
+    public int Quantity = 0;                     // @88
+    public int QuantityTraded = 0;               // @92
+    public double AvgPrice = double.NaN;         // @96
+    public double RealizedProfit = 0;            // @104
+    public double ExchangeFees = 0;              // @112: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
+    public double ClearingFees = 0;              // @120: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
+
+    /// False for a row no position was ever written to. Why by the type byte: it is in the line that never changes, the row's sequence is not.
+    [JsonIgnore]
+    public readonly bool IsAllocated
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Header.Type == OrderType.Position;
+    }
+
     public override string ToString() => Json.Serialize(this);
 
     // RealizedProfit is after fees: each fill takes its exchange and clearing fees, which are in dollars already, out of it and adds
@@ -879,7 +901,9 @@ public struct PositionHeader()
     {
         int quantity = fill.Quantity;
         double price = fill.Price;
-        OrderHeader = fill.OrderHeader;
+        OrderId = fill.OrderHeader.OrderId;
+        ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
+        NicTimestamp = fill.OrderHeader.NicTimestamp;
 
         int oldQty = Quantity;
         int newQty = oldQty + quantity;

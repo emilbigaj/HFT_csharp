@@ -81,7 +81,6 @@ public class InstrumentSimulator
         InstrumentDetails = instrumentDetails;
         InstrumentId = instrumentId;
         _instrument = exchangeSimulator.ServerSimulator.ServerContext.GetInstrument(instrumentId);
-        _orderStates = new OrderState[ExchangeSimulator.ServerSimulator.ServerHeader.OrdersCapacity];
         _minClientOrderId = new ulong[ExchangeSimulator.ServerSimulator.ServerHeader.ClientIds.Length];
         Buys = new OrderManager(this, Side.Buy);
         Sells = new OrderManager(this, Side.Sell);
@@ -590,11 +589,13 @@ public class InstrumentSimulator
 
     private bool IsOrderEmpty(in OrderState orderState) => orderState.OrderStateStatus == OrderStateStatus.Done || orderState.OrderHeader.OrderId == 0;
 
+    private bool IsOrderHere(in OrderState orderState) => ExchangeSimulator.ServerSimulator.ServerContext.GetInstrumentId(orderState.OrderHeader.OrderId) == InstrumentId;
+
     protected void CancelAllOrders()
     {
-        foreach (ref OrderState orderState in _orderStates.AsSpan())
+        foreach (ref OrderState orderState in ExchangeSimulator.OrderStates)
         {
-            if (IsOrderEmpty(in orderState))
+            if (IsOrderEmpty(in orderState) || !IsOrderHere(in orderState))
                 continue;
 
             if (orderState.OrderHeader.OrderId == Debug.OrderId)
@@ -608,9 +609,9 @@ public class InstrumentSimulator
 
     public void CancelAllOrders(int clientId)
     {
-        foreach (ref OrderState orderState in _orderStates.AsSpan())
+        foreach (ref OrderState orderState in ExchangeSimulator.OrderStates)
         {
-            if (IsOrderEmpty(in orderState) || orderState.OrderHeader.OrderId.ClientId != clientId)
+            if (IsOrderEmpty(in orderState) || orderState.OrderHeader.OrderId.ClientId != clientId || !IsOrderHere(in orderState))
                 continue;
 
             if (orderState.OrderHeader.OrderId == Debug.OrderId)
@@ -871,13 +872,12 @@ public class InstrumentSimulator
 
         ref OrderState orderState = ref TryGetOrderState(clientOrderId, out bool found);
         if (!found)
-            throw new InvalidOperationException($"ExecutionSimulator({InstrumentDetails.Symbol}) can not Make Fill for ClientOrderId {clientOrderId}. GlobalOrderIndex is occupied by ClientOrderId {orderState.OrderHeader.OrderId}.");
+            throw new InvalidOperationException($"ExecutionSimulator({InstrumentDetails.Symbol}) can not Make Fill for ClientOrderId {clientOrderId}. its order row is occupied by ClientOrderId {orderState.OrderHeader.OrderId}.");
 
         Update(ref orderState, orderState.OrderProfile, quantityFilled, OrderStateReason.Fill);
         ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Fill(in orderState, _fillId++, ticks, quantityFilled, FillType.Maker, tickHeader.ExchangeTimestamp, tickHeader.NicTimestamp);
     }
 
-    private readonly OrderState[] _orderStates;
 
 
 
@@ -1020,10 +1020,9 @@ public class InstrumentSimulator
         UpdateMarketByPrice();
     }
 
-    private ref OrderState TryGetOrderState(ulong clientOrderId, out bool found)
+    private ref OrderState TryGetOrderState(OrderId clientOrderId, out bool found)
     {
-        int globalOrderIndex = OrderIdAllocator.GetGlobalIndex(clientOrderId);
-        ref OrderState orderState = ref _orderStates[globalOrderIndex];
+        ref OrderState orderState = ref ExchangeSimulator.GetOrderState(clientOrderId);
         found = clientOrderId == orderState.OrderHeader.OrderId && orderState.OrderStateStatus == OrderStateStatus.Active;
         return ref orderState;
     }
@@ -1071,16 +1070,7 @@ public class InstrumentSimulator
                 orderRejectedReasons.Set((int)OrderRejectedReason.NotInSession);
             }
 
-            if (orderState.OrderHeader.OrderId.StrategyId != orderTarget.OrderHeader.OrderId.StrategyId)
-            {
-                if (orderState.OrderHeader.OrderId == Debug.OrderId)
-                {
-                    Console.WriteLine($"ExecutionSimulator.Target.Found(InvalidStrategy)");
-                }
-                orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdNotValid);
-            }
-
-            if (orderState.OrderHeader.OrderId.InstrumentId != InstrumentId)
+            if (!IsOrderHere(in orderState))
             {
                 if (orderState.OrderHeader.OrderId == Debug.OrderId)
                 {
@@ -1165,7 +1155,7 @@ public class InstrumentSimulator
         else
         {
             if (!IsOrderEmpty(in orderState) && orderTarget.OrderTargetAction == OrderTargetAction.Create)
-                throw new InvalidOperationException($"ExecutionSimulator({InstrumentDetails.Symbol}) can not Create New OrderState for ClientOrderId {orderTarget.OrderHeader.OrderId}. GlobalOrderIndex is occupied by ClientOrderId {orderState.OrderHeader.OrderId}.");
+                throw new InvalidOperationException($"ExecutionSimulator({InstrumentDetails.Symbol}) can not Create New OrderState for ClientOrderId {orderTarget.OrderHeader.OrderId}. its order row is occupied by ClientOrderId {orderState.OrderHeader.OrderId}.");
 
             if (orderTarget.OrderHeader.OrderId == Debug.OrderId)
             {
@@ -1257,6 +1247,11 @@ public class ExchangeSimulator
     public bool IsOwnInsideTradeKept { get; set; } = true;
     internal FastArrayPool<byte> ByteArrayPool = new FastArrayPool<byte>();
 
+    // The exchange's own state of every order, by order row (Context.GetOrderRow): one array for all instruments, since a row is one order's at a time
+    private readonly OrderState[] _orderStates;
+    internal ref OrderState GetOrderState(OrderId orderId) => ref _orderStates[ServerSimulator.ServerContext.GetOrderRow(orderId)];
+    internal Span<OrderState> OrderStates => _orderStates.AsSpan(0, OrderIdAllocator.ManualOrderRowsCapacity + ServerSimulator.ServerHeader.AlgoOrderRowsCount);   // the rows handed out
+
     private readonly InstrumentSimulator[] _instrumentSimulators;
     public InstrumentSimulator GetInstrument(int instrumentId)
     {
@@ -1273,7 +1268,8 @@ public class ExchangeSimulator
     {
         ServerSimulator = serverSimulator;
         DataSimulator = new DataSimulator("ExchangeSimulator" + "Data", this);
-        _instrumentSimulators = new InstrumentSimulator[ServerSimulator.ServerHeader.InstrumentIds.Length];
+        _instrumentSimulators = new InstrumentSimulator[ServerSimulator.ServerHeader.InstrumentIdsCapacity];
+        _orderStates = new OrderState[serverSimulator.ServerContext.OrderRowsCapacity];
         Clock.Interject += OnInterject;
         Clock.TickTock += OnTickTock;
     }
@@ -1390,7 +1386,7 @@ public class ExchangeSimulator
             Console.WriteLine();
         }
 
-        InstrumentSimulator instrumentExecutionSimulator = _instrumentSimulators[orderTarget.OrderHeader.OrderId.InstrumentId];
+        InstrumentSimulator instrumentExecutionSimulator = _instrumentSimulators[ServerSimulator.ServerContext.GetInstrumentId(orderTarget.OrderHeader.OrderId)];
         OrderState orderState = instrumentExecutionSimulator.Target(in orderTarget, out Bitset64 orderRejectedReasons);
 
         if (orderTarget.OrderHeader.OrderId == Debug.OrderId)
@@ -1417,16 +1413,31 @@ public class ServerSimulator
     public FileSystemPath ServerName { get; }
     public ref readonly ServerHeader ServerHeader => ref _server.Context.ServerHeader.GetRef();
 
-    // One FIFO per instrument per channel, indexed by instrumentId: market data (MDP) and execution reports (iLink) travel separate paths; see spec.txt.
-    private readonly ByteQueue[] _marketDataByClientTimestamp;
-    private readonly ByteQueue[] _executionByClientTimestamp;
-    private Bitset64 _hasMarketData;   // instruments with an entry in _marketDataByClientTimestamp
-    private Bitset64 _hasExecution;    // instruments with an entry in _executionByClientTimestamp
+    // One FIFO per instrument per channel: market data (MDP) and execution reports (iLink) travel separate paths; see spec.txt.
+    private readonly DelayChannel _marketData;
+    private readonly DelayChannel _execution;
+
+    // One path from the exchange to the client: per instrument, a FIFO of messages each headed by the time it arrives. A queue is made at
+    // the instrument's first message, so an instrument that is only in use costs nothing. Clock thread.
+    private sealed class DelayChannel(int instrumentIdsCapacity)
+    {
+        private readonly ByteQueue?[] _byteQueues = new ByteQueue?[instrumentIdsCapacity];
+        public IdSet BusyInstrumentIds { get; } = new(instrumentIdsCapacity);   // the instruments with a message queued
+
+        public ByteQueue GetByteQueue(int instrumentId) => _byteQueues[instrumentId]!;   // of a busy instrument
+
+        // Queues length bytes for the instrument and marks it for OnInterject/OnTickTock; the caller fills them.
+        public Span<byte> Enqueue(int instrumentId, int length)
+        {
+            BusyInstrumentIds.Set(instrumentId);
+            return (_byteQueues[instrumentId] ??= new ByteQueue(16 * 4096)).Enqueue(length);
+        }
+    }
 
     // Everything the server does — sockets, context, risk, instrument rings, audit — lives in Server
     // and is shared with the realtime C++ build. This class only supplies the timing around it:
     //
-    //   exchange -> _marketDataByClientTimestamp / _executionByClientTimestamp -> ServerSimulator -> Server -> socket -> client
+    //   exchange -> _marketData / _execution -> ServerSimulator -> Server -> socket -> client
     //   client   -> socket -> Server -> ServerSimulator -> _byExchangeTimestamp -> exchange
     //
     // so the client->server leg is instant (Server.ReadExecution/ReadAdmin are called directly) and
@@ -1445,8 +1456,6 @@ public class ServerSimulator
     public Server Server => _server;
     public ServerContext ServerContext => _server.Context;
 
-    private const int s_instrumentsCapacity = 4096;
-    private const int s_ordersPerClient = 64;
     private const int ServerCoreGroupId = 1; // the single trading CoreGroup all sim instruments use
 
     public ExchangeSimulator ExchangeSimulator { get; }
@@ -1458,8 +1467,6 @@ public class ServerSimulator
         ServerHeader serverHeader = new ServerHeader()
         {
             ServerName = new String256(ServerName),
-            InstrumentsCapacity = s_instrumentsCapacity,
-            OrdersPerClient = s_ordersPerClient,
         };
         serverHeader.CoreGroupIds.Set(0); // admin / housekeeping channel
         serverHeader.CoreGroupIds.Set(ServerCoreGroupId); // single trading CoreGroup (all sim instruments)
@@ -1483,13 +1490,8 @@ public class ServerSimulator
 
         ExchangeSimulator = new ExchangeSimulator(this);
 
-        _marketDataByClientTimestamp = new ByteQueue[ServerHeader.InstrumentIds.Length];
-        _executionByClientTimestamp = new ByteQueue[ServerHeader.InstrumentIds.Length];
-        for (int instrumentId = 0; instrumentId < ServerHeader.InstrumentIds.Length; instrumentId++)
-        {
-            _marketDataByClientTimestamp[instrumentId] = new ByteQueue(16 * 4096);
-            _executionByClientTimestamp[instrumentId] = new ByteQueue(16 * 4096);
-        }
+        _marketData = new DelayChannel(ServerHeader.InstrumentIdsCapacity);
+        _execution = new DelayChannel(ServerHeader.InstrumentIdsCapacity);
 
         // Outbound leg: Server validates, and only a target that passes risk reaches the exchange —
         // where ExchangeSimulator applies ExchangeOrderQueueLatency in its own queue.
@@ -1560,13 +1562,6 @@ public class ServerSimulator
     
 
 
-    // Enqueues on the instrument's channel and marks the instrument for OnInterject/OnTickTock.
-    private static Span<byte> Enqueue(ByteQueue[] byClientTimestamp, ref Bitset64 hasClientTimestamp, int instrumentId, int length)
-    {
-        hasClientTimestamp.Set(instrumentId);
-        return byClientTimestamp[instrumentId].Enqueue(length);
-    }
-
     // The fill carries the exchange and NIC times of the market event that reports it, delivered as that event is (see spec.txt).
     public void FromExchangeToNicToClient_Fill(in OrderState orderState, ulong fillId, int ticks, int quantity, FillType fillType, Timestamp eventExchangeTimestamp, Timestamp eventNicTimestamp)
     {
@@ -1575,7 +1570,8 @@ public class ServerSimulator
             Console.WriteLine($"                ExecutionSimulator.FromExchangeToNic_Fill(ClientOrderId: {orderState.OrderHeader.OrderId}, FillId: {fillId}, Ticks: {ticks}, Quantity: {quantity}, FillType: {fillType})");
         }
 
-        int instrumentId = orderState.OrderHeader.OrderId.InstrumentId;
+        ref readonly PositionHeader positionHeader = ref ServerContext.GetPositionHeader(orderState.OrderHeader.OrderId).GetReadonlyRef();
+        int instrumentId = positionHeader.InstrumentId;
         Instrument instrument = ServerContext.GetInstrument(instrumentId);
 
         // The order's own fill plus one per leg for a legged instrument. The order's own fill is the
@@ -1586,7 +1582,7 @@ public class ServerSimulator
         // release site dispatches on it; its OrderStateReason.Fill says trailing fills follow, and
         // the entry length gives their count. Server.OnFill applies the whole set atomically.
         Timestamp exchangeTimestamp = eventExchangeTimestamp;
-        Span<byte> dst = Enqueue(_executionByClientTimestamp, ref _hasExecution, instrumentId, Unsafe.SizeOf<Timestamp>() + Unsafe.SizeOf<OrderState>() + fillCount * Unsafe.SizeOf<Fill>());
+        Span<byte> dst = _execution.Enqueue(instrumentId, Unsafe.SizeOf<Timestamp>() + Unsafe.SizeOf<OrderState>() + fillCount * Unsafe.SizeOf<Fill>());
         Timestamp nicTimestamp = NewClientNicTimestamp(eventExchangeTimestamp, eventNicTimestamp);
         MemoryMarshal.AsRef<Timestamp>(dst) = nicTimestamp;
         dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
@@ -1601,17 +1597,15 @@ public class ServerSimulator
         int orderSeq = orderState.OrderHeader.Seq;
         Timestamp fillNicTimestamp = nicTimestamp;
 
-        void emplaceFill(ref Fill fill, int legInstrumentId, double legPrice, int legQuantity)
+        void emplaceFill(ref Fill fill, OrderId fillOrderId, double legPrice, int legQuantity)
         {
             // In-place over raw ring memory: run the field initializers or the wire type byte
             // (Header) is recycled garbage and every downstream reader misdispatches.
-            OrderId legOrderId = orderId;
-            legOrderId.InstrumentId = legInstrumentId;
             fill = new Fill()
             {
                 OrderHeader = new()
                 {
-                    OrderId = legOrderId,
+                    OrderId = fillOrderId,
                     ExchangeTimestamp = exchangeTimestamp,
                     NicTimestamp = fillNicTimestamp,
                     Seq = orderSeq,
@@ -1624,7 +1618,7 @@ public class ServerSimulator
         }
 
         // fills[0]: the order's own fill (spread price/quantity for a spread — accounting only).
-        emplaceFill(ref fills[0], instrumentId, instrument.TicksToPrice(ticks), quantity);
+        emplaceFill(ref fills[0], orderId, instrument.TicksToPrice(ticks), quantity);
 
         // Leg fills — case by case, because each legged type prices its legs differently. Spread only.
         if (instrument.IsLegged)
@@ -1645,7 +1639,7 @@ public class ServerSimulator
             legPrices[0] = residual / legs[0].Weight;
 
             for (int i = 0; i < legs.Length; i++)
-                emplaceFill(ref fills[1 + i], legs[i].InstrumentId, legPrices[i], quantity * legs[i].Weight);
+                emplaceFill(ref fills[1 + i], orderId.NewLegOrderId(positionHeader.LegPositionIds[i]), legPrices[i], quantity * legs[i].Weight);
         }
     }
 
@@ -1657,9 +1651,9 @@ public class ServerSimulator
         }
 
         ReadOnlySpan<byte> src = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in orderState, 1));
-        Span<byte> dst = Enqueue(_executionByClientTimestamp, ref _hasExecution, orderState.OrderHeader.OrderId.InstrumentId, Unsafe.SizeOf<OrderState>() + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _execution.Enqueue(ServerContext.GetInstrumentId(orderState.OrderHeader.OrderId), Unsafe.SizeOf<OrderState>() + Unsafe.SizeOf<Timestamp>());
         ref Timestamp nicTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
-        nicTimestamp = NewEngineClientNicTimestamp(orderState.OrderHeader.OrderId.InstrumentId);
+        nicTimestamp = NewEngineClientNicTimestamp(ServerContext.GetInstrumentId(orderState.OrderHeader.OrderId));
         dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
         src.CopyTo(dst);
         MemoryMarshal.AsRef<OrderState>(dst).OrderHeader.NicTimestamp = nicTimestamp;
@@ -1673,9 +1667,9 @@ public class ServerSimulator
         }
 
         ReadOnlySpan<byte> src = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in orderRejected, 1));
-        Span<byte> dst = Enqueue(_executionByClientTimestamp, ref _hasExecution, orderRejected.OrderHeader.OrderId.InstrumentId, Unsafe.SizeOf<OrderRejected>() + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _execution.Enqueue(ServerContext.GetInstrumentId(orderRejected.OrderHeader.OrderId), Unsafe.SizeOf<OrderRejected>() + Unsafe.SizeOf<Timestamp>());
         ref Timestamp nicTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
-        nicTimestamp = NewEngineClientNicTimestamp(orderRejected.OrderHeader.OrderId.InstrumentId);
+        nicTimestamp = NewEngineClientNicTimestamp(ServerContext.GetInstrumentId(orderRejected.OrderHeader.OrderId));
         dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
         src.CopyTo(dst);
         MemoryMarshal.AsRef<OrderRejected>(dst).OrderHeader.NicTimestamp = nicTimestamp;
@@ -1687,9 +1681,9 @@ public class ServerSimulator
     {
         ReadOnlySpan<byte> src = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in aheadOfOrder, 1));
         OrderId orderId = aheadOfOrder.ClientOrderId;
-        Span<byte> dst = Enqueue(_executionByClientTimestamp, ref _hasExecution, orderId.InstrumentId, Unsafe.SizeOf<AheadOfOrder>() + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _execution.Enqueue(ServerContext.GetInstrumentId(orderId), Unsafe.SizeOf<AheadOfOrder>() + Unsafe.SizeOf<Timestamp>());
         ref Timestamp nicTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
-        nicTimestamp = NewEngineClientNicTimestamp(orderId.InstrumentId);
+        nicTimestamp = NewEngineClientNicTimestamp(ServerContext.GetInstrumentId(orderId));
         dst = dst.Slice(Unsafe.SizeOf<Timestamp>());
         src.CopyTo(dst);
     }
@@ -1709,7 +1703,7 @@ public class ServerSimulator
         Timestamp nicTimestamp = NewClientNicTimestamp(mbp.TickHeader.ExchangeTimestamp, mbp.TickHeader.NicTimestamp);
         mbp.TickHeader.NicTimestamp = nicTimestamp;
 
-        Span<byte> dst = Enqueue(_marketDataByClientTimestamp, ref _hasMarketData, mbp.TickHeader.InstrumentId, src.Length + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _marketData.Enqueue(mbp.TickHeader.InstrumentId, src.Length + Unsafe.SizeOf<Timestamp>());
         ref Timestamp queueTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
         queueTimestamp = mbp.TickHeader.NicTimestamp;
 
@@ -1721,7 +1715,7 @@ public class ServerSimulator
         Timestamp nicTimestamp = NewClientNicTimestamp(tick.TickHeader.ExchangeTimestamp, tick.TickHeader.NicTimestamp);
         tick.TickHeader.NicTimestamp = nicTimestamp;
 
-        Span<byte> dst = Enqueue(_marketDataByClientTimestamp, ref _hasMarketData, tick.TickHeader.InstrumentId, Unsafe.SizeOf<Tick>() + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _marketData.Enqueue(tick.TickHeader.InstrumentId, Unsafe.SizeOf<Tick>() + Unsafe.SizeOf<Timestamp>());
         ref Timestamp queueTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
         queueTimestamp = tick.TickHeader.NicTimestamp;
 
@@ -1736,7 +1730,7 @@ public class ServerSimulator
     {
         Timestamp nicTimestamp = NewClientNicTimestamp(tickHeader.ExchangeTimestamp, tickHeader.NicTimestamp);
 
-        Span<byte> dst = Enqueue(_marketDataByClientTimestamp, ref _hasMarketData, tickHeader.InstrumentId, Trade.SizeOf(levels.Length) + Unsafe.SizeOf<Timestamp>());
+        Span<byte> dst = _marketData.Enqueue(tickHeader.InstrumentId, Trade.SizeOf(levels.Length) + Unsafe.SizeOf<Timestamp>());
         ref Timestamp queueTimestamp = ref MemoryMarshal.AsRef<Timestamp>(dst);
         queueTimestamp = nicTimestamp;
 
@@ -1885,16 +1879,16 @@ public class ServerSimulator
             _server.ReadAdmin();
         }
 
-        Interject(_marketDataByClientTimestamp, _hasMarketData);
-        Interject(_executionByClientTimestamp, _hasExecution);
+        Interject(_marketData);
+        Interject(_execution);
     }
 
     // Clock keeps the minimum, so offering every head wakes it at the earliest NIC across all channels.
-    private static void Interject(ByteQueue[] byClientTimestamp, Bitset64 hasClientTimestamp)
+    private static void Interject(DelayChannel delayChannel)
     {
-        foreach (int instrumentId in hasClientTimestamp)
+        foreach (int instrumentId in delayChannel.BusyInstrumentIds)
         {
-            if (byClientTimestamp[instrumentId].TryPeek(out Span<byte> src))
+            if (delayChannel.GetByteQueue(instrumentId).TryPeek(out Span<byte> src))
                 Clock.OnInterject(MemoryMarshal.Read<Timestamp>(src));
         }
     }
@@ -1905,18 +1899,19 @@ public class ServerSimulator
     {
         // Release everything the exchange sent whose NIC timestamp has now arrived. This is the only
         // delayed leg: from here on it is plain Server work, identical to what the realtime build does.
-        ReleaseToServer(_marketDataByClientTimestamp, ref _hasMarketData, now);
-        ReleaseToServer(_executionByClientTimestamp, ref _hasExecution, now);
+        ReleaseToServer(_marketData, now);
+        ReleaseToServer(_execution, now);
     }
 
     // Drains each marked instrument's channel up to now, in FIFO order: an entry stamped earlier than one ahead of it waits for it, as on the wire.
-    private void ReleaseToServer(ByteQueue[] byClientTimestamp, ref Bitset64 hasClientTimestamp, Timestamp now)
+    private void ReleaseToServer(DelayChannel delayChannel, Timestamp now)
     {
-        foreach (int instrumentId in hasClientTimestamp)
+        foreach (int instrumentId in delayChannel.BusyInstrumentIds)
         {
-            ReleaseToServer(byClientTimestamp[instrumentId], now);
-            if (byClientTimestamp[instrumentId].IsEmpty)
-                hasClientTimestamp.Clear(instrumentId);
+            ByteQueue byteQueue = delayChannel.GetByteQueue(instrumentId);
+            ReleaseToServer(byteQueue, now);
+            if (byteQueue.IsEmpty)
+                delayChannel.BusyInstrumentIds.Clear(instrumentId);
         }
     }
 

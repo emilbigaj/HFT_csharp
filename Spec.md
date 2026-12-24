@@ -11,44 +11,139 @@ here; the reasoning lives here.
   algo. Its client-id bit is pre-set at server startup so the allocator can never hand id 0 to a
   connecting client, and so the slot stays addressable (`ThrowIfClientIdOutOfRange`, RiskLayer's
   `StrategyIdNotAllocated`).
-- Manual orders always have `ClientId != StrategyId`, which is what `IsAlgoOrder()` keys on: no
-  pause gate, no algo attribution. Algo orders have `ClientId == StrategyId`.
+- A manual order's id says so (`OrderId.IsManual`), which is what `IsAlgoOrder()` keys on: no
+  pause gate, no algo attribution.
 
 ## Strategy 0 — the ServerStrategy
 
-- **Allocation invariant:** strategy 0 is provisioned with the **union of every allocation — algo
-  and GUI alike**. Whenever any client is allocated an instrument, strategy 0 is allocated it too
-  (`Server.OnAllocateInstrument`); whenever any client is allocated a position, strategy 0 is allocated that position too
-  (`Server.OnAllocatePosition`). Since 2026-12-03 these are two requests (see "An instrument is read; a position is asked for").
-- **Why:** a server workspace can always trade whatever anyone holds a position in, and `ValidateOrder` needs
-  no ServerStrategy special-case — a manual create with `StrategyId 0` passes the same
-  `PositionNotAllocated` check as any algo order. The invariant "every order's strategy
-  holds a position in its instrument" holds uniformly. Strategy 0 holds a position wherever some client does; for any
-  other instrument a server workspace asks for one with the Instrument Headers widget's "Allocate Position".
-- Strategy 0 gets no core-group poll bit (it has no socket; order states route on the sender's
-  channel, which registers itself on allocation) and no admin echo (nobody is listening).
-- **Files:** strategy 0 has no socket to take a name from. Its directory is
-  `ClientContext.GetDirectoryPath(ServerName)` — the Strategies tree under the server's leaf name —
-  exposed as `Context.ServerStrategyName`. Its position files therefore live alongside every other
-  strategy's, and cannot collide with the server-wide aggregate rows in `<serverDir>\Positions`.
-- **Its records are filed like a strategy's (2026-10-30).** A strategy's fills and position rows reach its files through
-  Logging's tap of its client channel; strategy 0 has no client, so until 2026-10-30 the server's writes to its channel were
-  dropped, its position was never filed, and it started flat at every server start (a manual exit booked to it on 2026-10-29
-  vanished at the next restart). The server now gives strategy 0 a client socket of its own at startup, named
-  `ServerStrategyName`, with a strategy's channel layout, built Detached as `LoadClients` rebuilds a restarted strategy's
-  (`ServerSocket.CreateDetatchedClient`), and announced to Logging on `.server`. So the server's ordinary writes to strategy
-  0's channel (`OnFill`, position transfers) land in it, and Logging taps it and files it under `ServerStrategyName` as it does
-  every strategy's. Strategy 0 is never asked to allocate, so the first allocation of each instrument sends it the admin reply
-  a strategy gets for its own request, from which the tap names its files. Why it is safe as a client: Detached is writable
-  and never Open, so the dead-client watcher (`PollPids`), the open-client set, `OnClientOpened`/`Closed`, close-out and drain
-  never see it; no process can attach to it (the name is reserved). It is announced to Logging directly, not through
-  `OnClientAllocated`, whose subscribers record real clients: it must never be saved to the clients file and reloaded as one.
-  At shutdown its close goes out without its name (its `ClientSocketHeaders` row is blank), which is harmless: Logging drops
-  every child of the `.server` link when that link closes. Replaced the same day a third Logging link
-  (`<ServerStrategyName>.audit`) and a `WriteToBook` routing helper: the socket needs no special case on the fill path.
-- **Name reservation:** because the ServerStrategy's directory is named after the server, no client may take
-  the server's leaf name — `AllocateClientId` refuses it (`ReservedClientName`). (`<serverName>_GUI<n>`
-  workspaces are unaffected; only an exact leaf match is reserved.)
+- **It has no position rows of its own (since 2026-12-25).** Its book is what the firm holds beyond its strategies: the
+  server's position in an instrument less every strategy's (`Context.GetBookQuantity`). Example: the server is +5, S1 +3
+  and S2 +1, so the ServerStrategy is +1. A server workspace's order books to the server's own position, once
+  (`OrderId.IsServerPosition`).
+- **Why:** it used to be given a position wherever any client held one, a third row to fill, file and load for a book that
+  is already the difference of two others. Its detached client socket, which existed only so that Logging filed that row,
+  is gone too: its fills are in the server's audit and fills, named by `"Strategy":"<server name>"`.
+- **Its price** is not kept: where a price is needed (the transfer dialog's Avg button) the firm's average price stands in.
+- **Name reservation:** `ServerStrategyName` is the Strategies folder under the server's leaf name. No client may take that
+  name (`AllocateClientId` refuses it, `ReservedClientName`), so `"Strategy"` in a record is never ambiguous.
+  (`<serverName>_GUI<n>` workspaces are unaffected; only an exact leaf match is reserved.)
+
+## Positions, orders and their ids (2026-12-25)
+
+Any number of instruments, within fixed tables: until 2026-12-25 one server had 64 instrument ids (a `Bitset64`), and a
+position was found by client id × instrument id. The design's ten points were agreed with the user one at a time between
+2026-12-21 and 2026-12-24.
+
+### Two pools of positions
+
+- **Two kinds, two id ranges.** A *server position* is the firm's in one instrument, at `ServerPositionId`; a *strategy
+  position* is one strategy's in one instrument, at `StrategyPositionId`. Ids are handed out in order, 0 upward, and mean
+  one thing for one server run (kept for the week, below). Tables by `ServerPositionId`: `ServerPositionHeaders`,
+  `ServerRiskLimits`, `ServerRiskLimitRequests`, `ServerWorkingRisks`. By `StrategyPositionId`: `StrategyPositionHeaders`,
+  `StrategyRiskLimits`, `StrategyWorkingRisks`, `PositionOrderTargets`, `PositionOrderStates`, `AlgoStates`.
+  `ServerPositionIdByInstrumentId` finds the server's; a client finds its own by reading the rows once as they appear
+  (`ClientContext.GetPositionId`).
+- **`PositionHeader` is two cache lines, one job each (128 bytes).** The first says which position it is:
+  `StrategyPositionId` @4 (−1 on a server position), `ServerPositionId` @8, `InstrumentId` @12, `StrategyId` @16,
+  `AlgoStatus` @17, `OrderRowStart` @20, `OrderRowCount` @24, `LegPositionIds` @28 (6 × int). It never changes after
+  allocation but for a switch and, once, the order rows, so any process reads it without waiting for the core that books
+  fills. The second is what a fill moves: `OrderId` @64, `ExchangeTimestamp` @72, `NicTimestamp` @80, `Quantity` @88,
+  `QuantityTraded` @92, `AvgPrice` @96, `RealizedProfit` @104, `ExchangeFees` @112, `ClearingFees` @120.
+  A row is allocated when its type byte says so (`IsAllocated`): the row's sequence is on a line fills move.
+- **Who makes one.** `AllocatePosition` on the admin channel: a strategy asks for its own, a GUI for its principal's (and a
+  server workspace for any strategy's whose order it cancels). The server makes a strategy position only for the strategy
+  itself, and the server's own for either; a strategy workspace cannot make one, because that would fix the strategy's
+  number of order rows for it. Every process asks, whether or not the row is there: from then on the server reads that
+  client's channel in the CoreGroup, and Logging learns the ids' names from the reply.
+- **A spread names its legs.** Its row holds its legs' position ids, in its instrument's leg order: strategy positions in a
+  strategy's row, server positions in the server's. The legs are made first.
+- **Capacities** are numbers in `ServerHeader`, fixed while the server runs: 16,384 known instruments (live, the CME
+  server's config: 262,144), 16,384 in use, 8,192 strategy positions over all strategies, 8,192 server positions, 65,536
+  algo order rows, 1,024 product groups, 64 clients: 54 MB in all, 28 of it positions and orders. A full table throws,
+  naming the number to raise.
+- **The week's file.** `<server>/Positions/<Sunday>.allocateposition` has one line per position made, with its ids and order
+  rows, beside the week's client and instrument files. `Server.LoadAllocatedPositions` replays it at startup, ids as
+  written, before `LoadPositions` (which stays: a new week's file is empty). Why: a process that outlives the server still
+  maps order rows, and ids handed out in another order would point an old row at another position. A contract no longer
+  listed leaves its ids unused for the week. In C# nothing calls these; the CME server does.
+- **A strategy that comes back starts as a new one does.** `ServerContext.ResetStrategyPositions`, just before the server
+  admits its name again (`Server.IsClientReady`): on every position it holds, its switch (Stopped in realtime), behaviours,
+  order slots and position order start over; quantity, price and profit stay. Until 2026-12-25 a strategy that crashed
+  while Live came back Live, because its rows outlived it.
+- **Verified** in a live-mode test (scratchpad `idtest`: a Realtime server, two strategies, a server and a strategy
+  workspace, a remote desk over the Mirror, a stand-in exchange): outright, spread and manual fills, transfers, both
+  switches, requests, close-out, a restart with the week's file and a new week without it. A day's ZC backtest, outright,
+  spread and both together, gave the same 144,890, 1,492 and 144,701 client events as before the change, byte for byte.
+
+### Order ids
+
+`localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 | generation 32` (low to high).
+
+- The strategy and the instrument are not in the id: its position's row says them (`Context.GetStrategyId`,
+  `GetInstrumentId`; −1 for an id that names no position, such as another system's order).
+- `IsAlgoOrder()` is "not manual". `ClientId` is always who sent it.
+- **Generation** starts at the milliseconds since Sunday 00:00 UTC × 4 + 1 (`OrderIdAllocator.GetFirstGeneration`; 0 marks a
+  template). A process started later in the week starts above every generation an earlier one used, unless that one created
+  more than 4,000 orders a second on average. Ids can repeat from one week to the next.
+- A **template** id (generation 0) names a sender and a position. Controls carry one (`ControlAlgoStatus`,
+  `ControlRiskLimit`, `RiskLimitRequest`, and two in `ControlTransferPosition`), as `PositionOrderTarget` always did, so the
+  CoreGroup thread never searches for the row.
+- A spread's **leg fill** carries its order's id with the leg's position in it (`OrderId.NewLegOrderId`). `IsSameOrder`
+  compares everything but the position. Its slot is the spread order's: a leg fill never names a leg's order row.
+- CME iLink 3's `OrderRequestID` is the id's low 32 bits and a 31-bit counter; all ones means cancel everything. The
+  reserved instrument id 16383 is gone.
+
+### Order rows
+
+- **A manual order's rows are its client's:** 64 per client id, in `ManualOrderTargets` and `ManualOrderStates`. **An algo
+  order's are its position's:** a block in `AlgoOrderTargets` and `AlgoOrderStates`, from `OrderRowStart`.
+- **How many** is the strategy's to say: `GetPosition(instrument, orderRowCount)`, 1 to 64, 8 unless asked. It is the most
+  orders the position may have working at once, cancels in flight included. It is fixed for the week the first time the
+  strategy asks; asking for more later throws. A spread's legs get as many as the spread, unless a leg has a position
+  already, which keeps its own.
+- **A position the server loads by itself has none** until its strategy first asks (`LoadPositions` asks for 0). Otherwise a
+  position held over the weekend would come up with 8, and its strategy could never have more while it held it.
+- **Too many.** `Algo.Target` and `TryTarget` throw when given more targets than the position has rows, naming the number to
+  ask for. A create with no free slot is refused `CantAllocateClientOrderId`; `TryTarget` sees it first
+  (`Position.HasFreeOrderSlot`).
+- **Close-out** of a gone client is its manual block, then the block of each position it holds. `Server.CancelAlgoOrders`
+  reads only the blocks a switch governs; `Context.EnumerateOrders` the manual rows and then each governed block.
+- **The Mirror** reads the algo rows in use now or at its last pass (`AlgoState.IsOrderActive`), and of the tables above only
+  the rows handed out. A desk's copy can keep a stale Done row; no widget shows one.
+- **Cost** (scratchpad `hotold`/`hotnew`: a create, ack, amend, ack and fill through a real client and server on one thread,
+  six alternating runs on a desktop, before → after): a client's create 182 → 156 ns and amend 158 → 142; the server reading
+  them 259 → 257 and 186 → 190; the client reading the acks 98 → 111 and 77 → 89; a whole outright order 1,478 → 1,497, a
+  whole spread order 2,025 → 2,062, both within the runs' spread. No allocation. An ack is slower because its row and its
+  position are found through the position's first line.
+
+### One ring per product group
+
+- **The rule.** Every instrument of a product group (tag 1151's `SecurityGroup`: CL, HO and RB are one) shares one broadcast
+  ring per exchange channel: `{server}_{ProductGroupRoot}_{MarketDataChannelId}_data`. Until 2026-12-25 each instrument had
+  its own 2 MB ring, so the grains' 3,374 contracts would have needed 6.7 GB.
+- **One writer.** A ring's writer is the thread that reads its channel. `InstrumentDefinition.MarketDataChannelId` (@36,
+  stamped by the live feed's header, 0 in a backtest) is in the name because four CME groups span two channels.
+- **A reader passes over** the messages of instruments its process did not subscribe.
+- **Subscribing on a ring already being read** (`InstrumentFeed.Subscribe`): read it to its end, each message to its own
+  book; copy the new instrument's book; read on, and copy again if one of the messages was the new instrument's. Tested with
+  a writer going flat out: 30 contracts subscribed while 60 were written all ended with the server's books.
+- **Length.** A reader never notices being lapped, so a ring must hold what a stalled reader can miss. Measured through the
+  backtest's server, in ring bytes, the worst one second: ES 1.8 MB (Fed day 2026-10-28) and 1.6 MB (payrolls 2026-12-04),
+  NQ 2.6 MB (payrolls), micros 0.8 MB. The ring is 16 MB: six seconds of NQ's worst.
+- The feed reads at most 256 messages of a ring per pass (64 per instrument before).
+- `ProductGroupId` is a `short`: `MessageEfficiency` has its own 1,024 rows, where CME has 817 groups.
+
+### Records name their symbol and strategy
+
+- Every audit, fill and position line begins `{"Symbol":"…","Strategy":"…",`: the ids in it mean something only in the run
+  that wrote them. A client's position file adds `"ServerName"`. Until 2026-12-25 the symbol was the first member of
+  `OrderHeader`, which a position row no longer has. Older lines are not read for their symbol, so the Audit widget shows
+  the records since the change and the Fills widget "???" for the older ones.
+- Logging's tap learns a position's names from the `AllocatePosition` replies that pass through it; the server posts each
+  position it makes to its own audit. `ControlTransferPosition` also names the `"ToStrategy"`.
+- **A reader takes the symbol from the line, never from an id** (`Widget.InstrumentsBySymbol`). The Fills widget used to look
+  a saved fill's instrument id up in the running server, so after a restart an old fill could show another symbol.
+- An id can come back in a later week, so `OwnOrderAudit` forgets an order when it ends.
 
 ## Workspaces (GUIs)
 
@@ -65,7 +160,7 @@ here; the reasoning lives here.
   ServerStrategy. It sees ALL orders, ALL positions, ALL risk limits across every
   allocated instrument of every strategy, and its position view is the sum over all strategies.
   It can cancel any client's orders and amend any manual (non-algo) order (global order-id
-  addressing); its creates always book to strategy 0. An algo's orders are cancel-only from a GUI
+  addressing); its creates always book to the server's own position (strategy 0, the ServerStrategy). An algo's orders are cancel-only from a GUI
   (see "Manual orders" below).
 - A **strategy workspace** shadows one algo client. Its ManualClient has its own client id — its
   order targets allocate in its own id space — and books manual orders to the principal strategy.
@@ -703,11 +798,9 @@ exists to keep.
 
 ### Risk-limit edits are requests; the CoreGroup thread owns the row
 
-There are two levels of limit, both `RiskLimit` rows the server owns: the firm's, one per instrument
-in `ServerRiskLimits`, and each strategy's, one per strategy and instrument in `LocalRiskLimits`
-(see "Two levels of risk limit"). `StrategyId` was removed from the row and the request on
-2026-09-10, when it only chose where an echo went; it came back on the request on 2026-10-15 to
-choose the row edited.
+There are two levels of limit, both `RiskLimit` rows the server owns: the firm's, one per server position
+in `ServerRiskLimits`, and each strategy's, one per strategy position in `StrategyRiskLimits`
+(see "Two levels of risk limit"). The request names the row by its position (`ControlRiskLimit.OrderId`).
 
 A `RiskLimit` row (28 bytes) is operator config only: `MaxOrderQuantity`, `MaxPositionQuantity`,
 `MaxFillsPerSession` and the edit `Timestamp`. The risk layer's live numbers are on a separate `WorkingRisk` row (see
@@ -747,8 +840,8 @@ workspace allocates the instrument to its manual client before sending a control
 The switch's off position was named `Paused` until 2026-12-07 and is `Stopped` now (value 0 unchanged; `AlgoStatusJsonConverter` still reads "Paused" in older records and from the C++ server until it ports P67), so that "paused" is free for an algo's own gates. Older sections that say an algo "pauses" mean its switch is set to Stopped.
 
 An algo may trade an instrument only while neither of two switches is Stopped: its strategy's own (`AlgoStatus` on the strategy's
-row in `LocalPositionHeaders`) and the server's master for that instrument (`AlgoStatus` on the server row in
-`ServerPositionHeaders`). `Context.CanAlgoTrade(strategyId, instrumentId)` is the one check; the algo (`Position.CanAlgoTrade`
+row in `StrategyPositionHeaders`) and the server's master for that instrument (`AlgoStatus` on the server row in
+`ServerPositionHeaders`). `Context.CanAlgoTrade(strategyPositionId)` is the one check; the algo (`Position.CanAlgoTrade`
 in `Algo.Target`), the client's risk copy and the server's risk copy all use it, so a stopped algo sends nothing, and an
 order that races a stop is refused `AlgoIsStopped` at the server.
 - **Reduce only (2026-12-07).** A switch can also be `ReduceOnly` (2): the algo keeps trading, but an algo order is accepted only
@@ -761,8 +854,8 @@ order that races a stop is refused `AlgoIsStopped` at the server.
     own reduce-only is therefore checked by its client only, as its own risk limit is.
   - `TryTarget` clips an algo's orders to the room, so an algo quotes only the reducing side, down to flat, with no algo code.
     A refusal is `PositionNotReduced` (48), discarded like `AlgoIsStopped`: it never stops the algo.
-    A new order is clipped with its real ids: `Algo.NewOrder` fills ClientId and StrategyId (`Client.Create` stamps the same
-    values again), because the clip finds the strategy's switch from them. Until 2026-12-14 a new order went to the clip with
+    A new order is clipped with its real ids: `Algo.NewOrder` starts from `Position.NewOrderId`, because the clip finds the
+    strategy's switch from the position. Until 2026-12-14 a new order went to the clip with
     0/0, read as the ServerStrategy, so the clip skipped the room; the client then refused the order `PositionNotReduced`,
     discarded, on every pass, and after the switch's cancels a reduce-only algo sent nothing at all.
   - Turning a switch to ReduceOnly cancels the algo orders it governs at once, as a Stop does (`Server.CancelAlgoOrders`):
@@ -773,13 +866,12 @@ order that races a stop is refused `AlgoIsStopped` at the server.
     stay All: a click on a row also selects it, and Stop must stop everything every time. At startup a strategy's switch is
     Stopped in realtime and the master Live, whatever the file says.
 - A strategy workspace's Stop/Resume turns its strategy's switch, as before. A server workspace's turns the master: its
-  control carries strategy 0, and `Server.OnControlAlgoStatus` writes the server row only, never a strategy's (the
-  ServerStrategy has no algo, so strategy 0's own status means nothing). Stop All in a server workspace stops every algo.
-- The master is a kill switch: Live at every start, whatever its file says (`ServerContext.AllocateInstrument`). Its
+  control names the server's position. Stop All in a server workspace stops every algo.
+- The master is a kill switch: Live at every start, whatever its file says (`ServerContext.AllocateServerPosition`). Its
   changes go on record as a fill's server row does, on the audit channel to `<server>/Positions`.
 - A user's Stop (the control, from either workspace) also cancels at once, on the server, the working algo orders it
   stops: every strategy's on the instrument for the master, that strategy's for its own switch (`Server.CancelAlgoOrders`,
-  2026-10-20). Algo orders only (`ClientId == StrategyId`): a manual order, a GUI's booked to a strategy or the
+  2026-10-20). Algo orders only: a manual order, a GUI's booked to a strategy or the
   ServerStrategy's, is never cancelled. The cancel is numbered as a GUI's cancel of an algo order is
   (`OrderTarget.s_foreignCancelSeqJump`, see "Manual orders"), so the algo's own cancel on its next tick, or a racing
   amend, finds the order gone and is discarded (`StateIsDone`); a Create still unread is refused `AlgoIsStopped`. A stop after an algo
@@ -799,8 +891,8 @@ Each `RiskLayer` checks one limit, its context's own, through the same `Context.
 
 | Where | Exposure (`WorkingRisk`) | Limit (`RiskLimit`) |
 |---|---|---|
-| Server | every order on the instrument, firm-wide | the firm's, `ServerRiskLimits[instrumentId]` |
-| Strategy process | its own algo orders | its own, `LocalRiskLimits[strategyId, instrumentId]` |
+| Server | every order on the instrument, firm-wide | the firm's, `ServerRiskLimits[serverPositionId]` |
+| Strategy process | its own algo orders | its own, `StrategyRiskLimits[strategyPositionId]` |
 
 So the firm's limit is the master: a strategy works within its own limit, and the server refuses whatever would take the
 firm past the firm's. Example: firm limit 10, strategy X's 4, strategy Y's 8. X asks for 5 and its clip sends 4; Y then
@@ -888,15 +980,15 @@ holds both rooms.
 `RiskLayer` is built on the base `Context` and runs the same code in two places: on the server over
 the `ServerContext` (source `Server`, every order on the instrument) and in every client over that
 client's own `ClientContext` (source `Client`, only its own orders). Each side keeps its own
-`OrderRisk` rows, one per order slot (`OrderId.GlobalIndex`), in a plain array inside its `RiskLayer`: only that
+`OrderRisk` rows, one per order row (`Context.GetOrderRow`), in a plain array inside its `RiskLayer`: only that
 `RiskLayer` reads or writes them and no other process needs them (shared memory under each context's directory until
 2026-10-16; the Mirror skipped them anyway, since they were never stamped). Its `WorkingRisk` rows are its own too, but under the
-server's name, two arrays named like the position rows: the server's in `ServerWorkingRisks` [instrument],
-each strategy's in `LocalWorkingRisks` [strategy, instrument], which each strategy writes (as it writes its
-`OrderTargets`) and the Mirror copies to a remote desk (2026-10-16; until then a strategy's were under its own
+server's name, two arrays named like the position rows: the server's in `ServerWorkingRisks`,
+each strategy's in `StrategyWorkingRisks`, which each strategy writes (as it writes its
+order targets) and the Mirror copies to a remote desk (2026-10-16; until then a strategy's were under its own
 directory, which the Mirror does not copy, so a remote desk could not see a strategy's exposure).
 `GetWorkingRisk(instrumentId)` picks the context's own, as `GetRiskLimit` does. The limit rows (each side reads
-its own, see "Two levels of risk limit"), `OrderStates`, `OrderTargets` and the position rows stay the one
+its own, see "Two levels of risk limit"), the order rows and the position rows stay the one
 server-wide set.
 
 The client needs the numbers so the algo can clip a target to what the server will accept (see
@@ -1085,12 +1177,14 @@ not from the action byte. An exchange adapter maps Reduce to the venue's quantit
 ### Client restart: the server admits a client once its previous orders are Done; the client skips the backlog
 
 - **The server decides** (`Server.IsClientReady`, asked by `ServerSocket` only for a name no live process holds). While any
-  of the name's 64 orders is still working, the connect is refused `NotReady` and `TryCloseOutOrders` runs again: the cancel
+  of the name's orders is still working, the connect is refused `NotReady` and `TryCloseOutOrders` runs again: the cancel
   on close can fail (iLink down, a no-cancel phase). "Working" is the server's `OrderState` row being Active once that row is
   about the order; before the server has read the order, the client's `OrderTarget` row. The target row cannot decide once
   the state row is the order's: `TryCloseOutOrders` stamps it Active and nothing stamps it back, so a process that died with a
   working order would be refused forever after the exchange cancelled it.
-- **`Server.TryCloseOutOrders` closes out a gone client's 64 slots in one walk** (on close, and as `IsClientReady` on every
+- **Once admitted, its algos start over** (since 2026-12-25; see "Two pools of positions"): stopped in realtime, no
+  behaviours, no position order.
+- **`Server.TryCloseOutOrders` closes out a gone client's order rows in one walk**, its manual block and its positions' blocks (on close, and as `IsClientReady` on every
   reconnect attempt): it cancels what is working, marks a Create the server never read Done, and repairs a target row the
   client left mid-write (odd seq: readers would skip it forever and the next process's seqlock would run inverted), marked
   Done with no cancel when the slot is not working (its torn id may name no instrument). True once nothing waits on the exchange. Its target stays Active (with
@@ -1109,8 +1203,8 @@ not from the action byte. An exchange adapter maps Reduce to the venue's quantit
   and the reader takes an entry only once it is published whole. Writers serialise on its spinlock. Until 2026-12-16 it was
   a `ByteQueue`, a single-threaded class: the writer advanced its count before copying the cancel in, so the CoreGroup
   thread could send a half-written one (a two-thread test: 4,173 of 5,000,000 torn; the ring: 0), and a queue that grew
-  freed its memory under the reader. Found by HFT_cpp's reconciliation (its B20). The ring holds every order slot
-  (`OrdersCapacity` values of 128 B: 512 KB per CoreGroup at 64 clients).
+  freed its memory under the reader. Found by HFT_cpp's reconciliation (its B20). The ring holds 4,096 values of 128 B
+  (512 KB per CoreGroup); a longer close-out waits on it.
   - **Counts.** Each write bumps `WrittenCount` after it publishes; the reader bumps `ReadCount` after each value it reads.
     The reader looks at the ring only when the two differ, because the ring's own empty check costs 2.67 ns on every
     CoreGroup loop: 0.37 ns empty with the counts (the old queue's 0.18 ns, same run).
@@ -1191,8 +1285,8 @@ not from the action byte. An exchange adapter maps Reduce to the venue's quantit
   refuses comes back as a reject, and a reject that is not discarded pauses the algo, so a strategy
   bug fails loudly. Existing strategies call this.
 - **`TryTarget(ref targets) -> bool`** — best effort on the risk limits. It never sends anything it
-  can see the limits would refuse: a Create needs a free client order slot
-  (`Client.HasFreeOrderSlot`); every non-cancel is clipped by `TryClipToRiskLimit` to the biggest
+  can see the limits would refuse: a Create needs a free order slot of its position
+  (`Position.HasFreeOrderSlot`); every non-cancel is clipped by `TryClipToRiskLimit` to the biggest
   size within the limits, or dropped when nothing workable fits.
 
 `TryTarget` returns false when any target was not sent exactly as asked: an order dropped or cut in
@@ -1314,7 +1408,7 @@ to a strategy, or to the ServerStrategy.
   and no longer add any.
 
   What makes the jump legal, and what follows it. The server's seq check compares a target only with
-  the owner's target row (the shared `OrderTargets` row the owning client writes before it sends) and
+  the owner's target row (the shared row the owning client writes before it sends) and
   refuses only a lower seq (`TargetIsStale`); there is no `seq == previous + 1` rule, so gaps are
   legal (`Server.TryCloseOutOrders` relies on this too). The GUI never writes an algo's target row, so
   the server never sees the GUI cancel's seq: the algo's own next amend of that order passes the seq
@@ -1359,14 +1453,17 @@ position to another strategy.
   cost: the result follows the position (the mis-booking case). At the mid From realizes its open profit and To starts at
   the market (the strategy-to-strategy case). Example: the ServerStrategy +2 ES at 6810.25, TRStratA −2 at 6800; transferring 2
   at 6810.25 leaves both flat, the ServerStrategy realizing 0 and TRStratA (6800 − 6810.25) × 2 × 50 = −1,025.
-- **Wire.** `ControlTransferPosition` (`ControlType.TransferPosition` = 202): the requesting GUI's ClientId, InstrumentId,
-  FromStrategyId, ToStrategyId, Quantity signed as From's position, Price. It travels as the other controls do: on the
+- **Wire.** `ControlTransferPosition` (`ControlType.TransferPosition` = 202): `FromOrderId` and `ToOrderId`, each a template id
+  with the requesting GUI's ClientId and one book's position (the server's for the ServerStrategy), Quantity signed as From's
+  position, Price. It travels as the other controls do: on the
   instrument's execution channel, through the Mirror from a remote desk (`LocalMirror` hands it to the stand-in).
 - **Server.** `Server.OnControlTransferPosition`, on the CoreGroup thread that owns both rows: two fills of
   `FillType.Transfer` (= 3), `-Quantity` to From and `+Quantity` to To, at one price and one time and with one FillId (the
   time's nanoseconds), each order id carrying the GUI's ClientId. Both rows are locked before either moves (from then to,
   released in reverse, as `Server.OnFill` does with its two rows), so no reader sees one book moved and the other not; then
   each is written as `Server.OnFill` writes a fill: the fill and the row on the book's execution channel, the fill in the audit.
+  **The ServerStrategy's book has no row**, so a transfer from or to it is one fill, the other book's (since 2026-12-25). With
+  the firm +5 and S2 +1, transferring 2 to S2 makes S2 +3, and the 4 left over become 2 by themselves.
   The firm's row is not touched, nothing goes to the exchange, the server's RiskLayer is not called, and no count moves: the
   strategy client's `RiskLayer.OnFill` neither releases (the GUI's ClientId is not its own) nor counts a session fill (not an
   algo order), and `Client.OnFill` skips message efficiency for a Transfer fill.
@@ -1376,8 +1473,6 @@ position to another strategy.
   shows no preview and its Transfer button does nothing; the server returns early, moving nothing, and only a race between
   two GUIs gets that far. A second click on a whole-position transfer finds nothing left to move and is dropped, so no record
   of past transfers is needed.
-- **ServerStrategy records.** A transfer's ServerStrategy fill and row are filed under `ServerStrategyName` like any ServerStrategy
-  fill's (see "Strategy 0 — the ServerStrategy"), so the ServerStrategy's position survives a server restart.
 - **Verified 2026-10-30** (scratchpad `transferrig`: a Realtime server, two strategies and the ServerStrategy seeded through
   their position files, the real Workspace as a server workspace): ServerStrategy → strategy beside the server, and strategy →
   strategy from a remote desk through a Local and a Remote Mirror; rows, both strategies' own risk copies, the fills each
@@ -1393,8 +1488,8 @@ until someone cancelled it).
 
 - **Two rows per position, one writer each.** `PositionOrderTarget` (`OrderType` 19, 64 bytes) is written only by the server, on
   the instrument's CoreGroup thread. `PositionOrderState` (`OrderType` 20, 64 bytes) is written only by the strategy's algo. One
-  row of each per position, at `GetLocalPositionIndex(strategyId, instrumentId)`, in `<server>/PositionOrderTargets` and
-  `<server>/PositionOrderStates` (created right after `OrderTargets`). One row per position means at most one target at a time:
+  row of each per strategy position, in `<server>/PositionOrderTargets` and
+  `<server>/PositionOrderStates`. One row per position means at most one target at a time:
   a new one replaces the old. The server resets both rows at `AllocatePosition`, so a reused row never hands its last owner's
   target to a new algo.
 - **They reuse `OrderHeader`.** Its `OrderId` is a template id, as on a position row: the sending GUI's manual client, the
@@ -1404,7 +1499,7 @@ until someone cancelled it).
 - **Status reuses `OrderStateStatus`.** On the target, `Active` means the algo works it and `Done` means there is none (a cancel
   is a target with `Done`). On the state, `Active` means the algo is still trading toward the target; `Done` means the position
   has reached the target, or the algo has seen the cancel.
-- **Wire.** The GUI calls `AllocatePositionToManualClient`, then sends the target on the instrument's execution channel
+- **Wire.** The GUI sends the target on the instrument's execution channel
   (`ManualClient.OnPositionOrderTarget`). A remote desk sends it the same way, through the Mirror to the stand-in.
   `Server.OnPositionOrderTarget` drops a target that fails `IsValid`, numbers and stamps it, writes the row, and writes it
   on record on the strategy's channel. The LoggingServer tap puts it in the audit, and the strategy's client ignores it.
@@ -1524,8 +1619,8 @@ for `VolatilitySpike` while the second month's one-second volatility is above 6 
   A working position order is not a reason:
   the widget reads that from the position's `PositionOrderTarget` row.
 - **The row.** `AlgoState` (`OrderType` 21, 128 bytes, two cache lines, one job each):
-  - first line: `Header<OrderType>` @0 (4 bytes), 4 reserved, `IsOrderActive` @8 (`Bitset64`, the client's order slots
-    working for this position), 48 reserved;
+  - first line: `Header<OrderType>` @0 (4 bytes), 4 reserved, `IsOrderActive` @8 (`Bitset64`, the slots of the position's
+    order block in use, see "Order rows"), 48 reserved;
   - second line: `Timestamp` @64 (when a reason last changed), then `ReasonsByBehaviour` @72 (14 × `Bitset32`, indexed by
     behaviour). Why together: the timestamp and the behaviours are written and read together, so one line serves both.
   - Until 2026-12-21 it was 192 bytes: 16 × `Bitset64` of reasons by behaviour, 128 bytes for a table of 13 behaviours × 18
@@ -1537,16 +1632,14 @@ for `VolatilitySpike` while the second month's one-second volatility is above 6 
     `IsBehaviourActive`, and a reversed `BehavioursString`, about 35 lines more for the same speed. The user chose the
     simpler two lines; the cost is 64 bytes more per position (at 64 clients the region reaches the 2 GB limit at about
     174,000 instruments instead of 262,000).
-  - There is one row per position and client in `<server>/AlgoStates`, created right after `PositionOrderStates`, at
-    `GetLocalPositionIndex(clientId, instrumentId)`.
-  - The client's `Position` owns it (`Algo.SetBehaviour` and `IsBehaviourActive` call it): it writes the row when a reason
+  - There is one row per strategy position in `<server>/AlgoStates`.
+  - The strategy's `Position` owns it (`Algo.SetBehaviour` and `IsBehaviourActive` call it): it writes the row when a reason
     changes, and stores `IsOrderActive` in place at every Create and Done (`Client.Create`, `Client.OnOrderState`).
     Why in place: one aligned 8-byte store, which a reader's copy never sees torn, costs about 0.6 ns where a row write
     costs about 5.6, and it touches only the first line. Why in this row: the widget can show an order the algo sent that
-    the server never answered. A position of a GUI's manual client keeps its slots in the GUI's own client-id row, which no
-    widget reads yet.
-  - The server resets it at `AllocatePosition`, so a restarted strategy starts with no behaviours and no order slots, as it
-    starts with no position order.
+    the server never answered, and the Mirror reads only the order rows in use.
+  - The server resets it when the position is made and when its strategy is admitted again, so a restarted strategy starts
+    with no behaviours and no order slots, as it starts with no position order.
 - **Cost on the hot path.** Measured with BenchmarkDotNet in a scratch copy, through a real `SharedArray` row, 8 rules a
   pass, on a desktop (2026-12-21, 192-byte row before, 128-byte row now):
   - a pass when nothing changes: 4.96 ns before, 4.42 ns now (one bit test a rule);
@@ -1576,7 +1669,8 @@ does not check, so every client — a C++ one included — must refuse the shape
 never as two calls (splitting them once let a position pass its risk limit live). `fills[0]` is the order's own
 instrument; for a spread that is the spread's id, units and price, which only count volume and the spread row's position
 view (`RiskLayer.OnFill` releases nothing for it). For a spread, one fill per leg follows: the order's `OrderId` with only
-`InstrumentId` rewritten to the leg, quantity = spread quantity x leg weight, price = the leg's price as received. An
+`PositionId` rewritten to the leg's (from the spread position's `LegPositionIds`), quantity = spread quantity x leg weight,
+price = the leg's price as received. An
 outright's span is `fills[0]` alone. This is the contract for every adapter: the CME router builds it from
 `ExecutionReportTradeSpread` (the spread first, then the legs), and the simulator builds the same span.
 
@@ -1696,10 +1790,10 @@ reference for each:
   `TryRemoveReminder` between the peek and the pop cannot make the next, not-yet-due reminder run
   early.
 - **Server restart replays allocations through the client path.** `LoadInstruments` calls
-  `OnAllocateInstrument(clientId, ref …)` for every recorded line, restoring the client's and the
-  ServerStrategy's allocation bits, the CoreGroup poll bit, the admin reply and the `AllocateInstrument`
+  `OnAllocateInstrument(clientId, ref …)` for every recorded line, restoring the client's
+  allocation bit, the admin reply and the `AllocateInstrument`
   callback an exchange adapter needs to rebuild routers for orders still working after a restart.
-  A host must call `LoadClients` before `LoadInstruments`.
+  A host must call `LoadClients`, `LoadInstruments`, `LoadAllocatedPositions` and `LoadPositions`, in that order.
 
 ## Server read loops throw; the caller reports
 
@@ -1813,14 +1907,6 @@ everything else into `_`. C# replaced per UTF-16 character and C++ per UTF-8 byt
 different regions. Both now refuse a non-ASCII name in `Sanitize`: `"Tools.Sanitize: '<name>' holds non-ASCII '<char>',
 must be ASCII; rename the server, client or strategy"`. ASCII names sanitise identically on both sides, as before.
 Startup only (a region is opened once).
-
-## Instrument id 16383 is reserved (2026-12-16)
-
-An order id carries a 14-bit instrument id. Its all-ones value, 16383 (`OrderIdAllocator.NoInstrumentId`), means "no
-instrument": it is CME iLink 3's mass-cancel `OrderRequestId` sentinel, and the C++ server reserves it. So
-`MaxInstrumentId` is 16382, and `ThrowIfInstrumentIdOutOfRange` refuses 16383 on both sides. No server reaches it today
-(`InstrumentsCapacity` is 4,096); the change makes both sides refuse the same ids. Hot path: the same one compare against
-a different constant, no latency or allocation change.
 
 ## Refused allocation (2026-12-16)
 
@@ -1970,7 +2056,8 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
 
 ## One feed per process (2026-12-03)
 
-- **The rule.** A process reads each instrument's ring once and keeps one book for it, however many of its algo clients
+- **The rule.** A process reads each product group's ring once (see "One ring per product group") and keeps one book per
+  instrument, however many of its algo clients
   subscribe the instrument. `ContextManager.InstrumentFeed` (`Provider/InstrumentFeed.cs`) owns the ring readers, the
   set of books that changed in this pass, and for each instrument the list of clients that subscribed it.
 - **Before.** Each algo client opened its own reader on the instrument's ring and kept its own `Instrument` object and
@@ -1992,7 +2079,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   strategy given no client takes `Clients[0]`. `Scenario.NewClient(name)` builds one more algo client on the scenario's server;
   `CoreGroupScenario.NewStrategyClient(strategyName)` names it `<group>_<strategy>_Production` live and
   `<group>_<strategy>_CoreGroup` in simulation. A `Strategy` built with a client (`new Strategy(scenario, client)`) keeps
-  its positions, fills, statistics, alert file, workspace and 64 order slots apart from the scenario's own client;
+  its positions, fills, statistics, alert file and workspace apart from the scenario's own client;
   `Strategy.GetFuture`, `GetNextMonth`, `GetSpread` and `GetFutureChain` get the instrument on the strategy's own client (until 2026-12-08
   they were the scenario's, with the client as an argument). The scenario's own client is
   `Clients[0]` (there is no `Scenario.Client` since 2026-12-04; a scenario's Build method adds it with
@@ -2046,7 +2133,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
 ## An instrument is read; a position is asked for (2026-12-03)
 
 - **Two requests.** `AllocateInstrument` (admin channel, as before) asks the server for an instrument: its id, its ring
-  and its market data. `AllocatePosition` (new, `AllocateType.Position = 102`, `{ ClientId, InstrumentId }`) asks for the
+  and its market data. `AllocatePosition` (new, `AllocateType.Position = 102`) asks for the
   client's position in an instrument it already reads: its position row from its file, its risk-limit and working-risk
   rows, and the server reading the client's orders on the instrument's CoreGroup channel.
 - **Before.** `AllocateInstrument` did both, so a strategy that only read an instrument (a lead, a signal, a forecast
@@ -2057,37 +2144,26 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   `AllocatePosition`, hands the position to its risk layer (`RiskLayer.OnPosition`: the working-risk row is seeded from
   the position, and an algo client's risk layer subscribes to the instrument's status,
   `Instrument.TradingStatusUpdateEvent`, so the fills count starts again at the close) and starts reading the
-  CoreGroup's execution channel. A GUI's manual client goes through the same call (it holds positions where its
-  principal does) but does not subscribe: manual fills never count, and a workspace hosted in a strategy's process
-  shares that strategy's `Instrument` and must not be called on its thread.
-- **The working-risk row has two writers, never at once.** The server writes a client's row once, when it allocates
-  the position and before it replies (strategy 0 has no client, so this is the only seed it gets). The client writes
+  CoreGroup's execution channel. A GUI's manual client holds no position of its own: it asks for its principal's
+  (`ManualClient.EnsurePositionAllocated`), once per position, so that its orders and controls are read there.
+- **The working-risk row has two writers, never at once.** The server writes a strategy's row once, when it allocates
+  the position and before it replies. The client writes
   it after the reply, which is what clears a restarted strategy's leftover working quantities while the server stays
   up, and from then on only the client's risk layer writes it. The server's own checks use `ServerWorkingRisks`. A spread's legs are asked for first, by both the client and the server.
   Strategy code is unchanged: `Strategy.GetFuture` is the instrument and `Strategy.GetPosition` the position.
 - **Both block on the admin echo.** They are startup (or roll) calls. In a backtest the clock thread answers admin
   requests once the clock runs, so neither can be called from a market-data callback there; this was already true
   of `GetInstrument`.
-- **Two sets per client.** `InstrumentIdsByClientId` (`Context.InstrumentIds`) is every instrument the client reads.
-  `PositionIdsByClientId` (`Context.PositionIds`, a new shared array created right after `InstrumentIdsByClientId`,
-  so every later array's id moves up by one and both Mirror ends, the server and the C++ side are rebuilt together) is
-  the positions it holds. For the server's own context `InstrumentIds` is every instrument it has and `PositionIds` is
-  strategy 0's set, since strategy 0 holds a position wherever any client does.
-- **The server's own position rows belong to the position too (2026-12-04).** The server keeps one row per instrument of
-  its own: the firm's risk limit and the server's position (both from its files) and its working risk. Until 2026-12-04
-  they were made when the instrument was allocated, so an instrument that was only read still had them. Now
-  `ServerContext.AllocatePosition(instrumentId)` makes them when the first client takes a position in the instrument
-  (`Server.OnAllocatePosition` calls it first), and `ServerContext.AllocateInstrument(instrumentHeaderId)` is only the
-  id, the book, the header and the product group.
-- **A position implies its instrument.** `ServerContext.AllocatePosition` allocates the instrument to the client
-  first, so a position can never exist without its instrument: `PositionIds` is a subset of `InstrumentIds` by
-  construction, and "has the position" is the stronger of the two facts.
-- **A position id is its instrument's id.** A client has at most one position per instrument, so a position needs no
-  id of its own: position id 5 of a client is that client's position in instrument 5, and `PositionIds` is always a
-  subset of `InstrumentIds`. The position, risk-limit and working-risk rows are found the same way as before, by
-  client id and instrument id.
-- **Who reads which set.** Positions: the order check, the position transfer, the server's execution polling of a
-  reconnecting client, the Positions and Risk Limits widgets, and `Context.EnumeratePositions`. Instruments: a
+- **Two questions per context.** `Context.InstrumentIds` is the instruments it reads (`ClientIdsByInstrumentId`, a set of
+  clients per instrument; every one in use on the server); `Context.PositionInstrumentIds` those it holds a position in.
+  Both are views over the shared rows, walked in id order or asked about one id (`HasInstrument`, `HasPosition`). Until
+  2026-12-25 they were two `Bitset64` per client, and a position's id was its instrument's (see "Two pools of positions").
+- **The server's own position belongs to the position too (2026-12-04).** The server keeps one position per instrument of
+  its own: the firm's risk limit and the server's position (both from its files) and its working risk. It is made
+  when the first strategy or server workspace takes a position in the instrument (`ServerContext.AllocateServerPosition`);
+  `ServerContext.AllocateInstrument(instrumentHeaderId)` is only the id, the book, the header and the product group.
+- **Who reads which set.** Positions: the Positions and Risk Limits widgets, the position transfer and
+  `Context.EnumeratePositions`. Instruments: a
   workspace's ladder list (so a ladder still lists everything the strategy subscribed), the workspace's market-data
   clock, and a GUI client following its strategy.
 - **An order on an instrument with no position** is refused with `OrderRejectedReason.PositionNotAllocated = 7` (new).
@@ -2095,26 +2171,26 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   well would be redundant. `InstrumentNotAllocated = 6` is no longer set; the value stays in the enum so an older
   record's reason 6 still has its name.
 - **A client's own sets.** `Client._instrumentIds` is the instruments `GetInstrument` has set up in this process (an
-  algo client is subscribed to each on the feed; having the id means being subscribed) and `Client._positionIds` the
-  positions `GetPosition` has set up.
+  algo client is subscribed to each on the feed; having the id means being subscribed) and `Client._positionInstrumentIds`
+  those `GetPosition` has set up a position in. Both are an `IdSet` (Tools): three levels of 64-bit words, walked in id order.
 - **A GUI's manual client** reads every instrument its principal reads and asks for a position wherever the principal
   holds one. It has the two calls apart: `OnAllocateInstrument` (the instrument and its data, which is how a workspace
   lights up a book) and `OnAllocatePosition` (the instrument, then the position, which orders and controls on it need).
   A remote desk sends the same two messages to the Local Mirror, each with the header id alone.
 - **In the GUI.** The Instrument Headers widget has both actions on a row, "Allocate Instrument" and "Allocate
   Position", and an "Allocated" column that says what the workspace's principal holds: nothing, "Instrument" (data
-  only) or "Position". "Open Ladder" needs the instrument; "Create Order" needs the position. The Positions and Risk
+  only) or "Position". "Allocate Position" is for a server workspace only: a strategy's position is the strategy's to make.
+  "Open Ladder" needs the instrument; "Create Order" needs the position. The Positions and Risk
   Limits widgets list positions; a ladder's picker lists instruments; the transfer dialog lists only instruments and
-  books that hold a position. A widget that sends a control first makes sure its GUI client holds the position
-  (`WorkspaceContext.AllocatePositionToManualClient`).
+  books that hold a position. The manual client itself makes sure of the position before it sends an order or a control.
 - **The fills-count reset** moved with the position: the client subscribes when it gets the position, and the feed knows
   nothing about risk.
 - **A position the server holds is always loaded (2026-12-04).** A position is otherwise loaded only when a client asks
   for it, so a position whose strategy is not running would be on disk and nowhere else. `Server.LoadPositions()`, called
   at startup once the instrument headers are published and before `Connect()`, reads the last line of every file in the
   server's own `Positions` folder. For each one that is not flat it finds the instrument by the file's symbol
-  (`ServerContext.GetInstrumentHeaderIdBySymbol`), allocates the instrument (its id, ring and market data), makes the
-  server's own rows, and gives strategy 0 the position, so a server workspace shows it, counts it and can trade it out.
+  (`ServerContext.GetInstrumentHeaderIdBySymbol`), allocates the instrument (its id, ring and market data) and makes the
+  server's position, so a server workspace shows it, counts it and can trade it out.
   A flat or empty file loads nothing. A file whose symbol is not listed cannot be loaded: every other file is loaded
   first, then the call throws naming each such symbol (an expired contract whose file was never flattened, or an
   instrument the feed did not publish). Example: the firm ends the week long 10 in a contract and the strategy that
@@ -2123,9 +2199,9 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   not call it; the live server's startup does.
 - **A stopped strategy's own position is loaded too (2026-12-04).** A strategy's position files sit in the strategy's
   folder, which every server shares, so a file alone does not say whose it is. Logging therefore writes the server's
-  name into every line of a client's position files, as `"ServerName"` right after `"Symbol"` in the `OrderHeader`
-  (`AuditWriter`, built once per client, so a line still allocates nothing). `Server.LoadPositions()` then goes through
-  every strategy folder (not strategy 0's, loaded above, and not a GUI's, which books to its principal) and takes each
+  name into every line of a client's position files, as `"ServerName"` after `"Symbol"` and `"Strategy"` at the front of the
+  line (`AuditWriter`, built once per client, so a line still allocates nothing). `Server.LoadPositions()` then goes through
+  every strategy folder (not strategy 0's old one, and not a GUI's, which books to its principal) and takes each
   position file whose last line is not flat and names this server. The strategy's name is given a client id with no
   process behind it (`Server.AllocateDetachedClient`, a Detached client as `LoadClients` makes), and its instrument and
   position are allocated as for any client, the instrument with its admin reply although no process reads it (Logging's
@@ -2133,12 +2209,13 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   same id by name and carries on from the loaded row. Example: three stopped strategies hold RTY; the one whose last
   line names this server is loaded with its 10 lots, the one another server wrote and the one whose line names no
   server are left alone.
-- **What that leaves.** A line written before 2026-12-04 names no server, so such a position is loaded only after its
-  strategy has run once more. Each stopped strategy that is loaded holds one of the 64 client ids and its socket until
+- **What that leaves.** A line written before 2026-12-25 names its server inside `OrderHeader`, where it is no longer read, so
+  such a position is loaded only after its strategy has run once more, unless its last line is written again in the new form
+  (the cutover does that, before the new server's first start). Each stopped strategy that is loaded holds one of the 64
+  client ids and its socket until
   the server stops. If one strategy name is ever used on two servers they still share one position file, and the
   last server to write it owns it.
-- **Accepted residuals.** A ladder on an instrument the strategy only reads shows a flat position (its row was never
-  written). `Server.LoadInstruments`, which nothing calls in C#, restores instruments and not positions.
+- **Accepted residual.** A ladder on an instrument the strategy only reads shows a flat position (it has none).
 - **Not run:** the GUI widgets (they compile; the manual client's two sets were checked headless), a live server, and
   the Linux AOT build.
 
@@ -2510,10 +2587,11 @@ The trading server's reads are unchanged: `TryRead` is still gated, so nothing a
 records with the wrong symbols, writes fills, positions and risk limits into the wrong symbol's files, and the server
 reads those files back at its next start: wrong positions and wrong risk limits in production.**
 
-Every audit tap (`AuditWriter`) keeps its own table from instrument id to symbol (`_symbols`), filled from the
-`AllocateInstrument` records that pass through it and never overwritten (`TryAdd`). An instrument id means one symbol
-only for one run of the trading server: a restart hands ids out again, in a new order. The table is right only because
-it is thrown away at every restart:
+Every audit tap (`AuditWriter`) keeps two tables of its own: from instrument id to symbol (`_symbols`, from the
+`AllocateInstrument` records that pass through it, never overwritten) and, since 2026-12-25, from position to symbol and
+strategy (`_positionNames`, from the `AllocatePosition` replies), which names nearly every line. An id means one symbol
+only for one run of the trading server: a restart hands ids out again, in a new order. The tables are right only because
+they are thrown away at every restart:
 
 - Logging's own socket has no `Persistance`, so when the trading server's process dies its links close within a
   millisecond and are torn down a second later (`OnDirectUnsubscribed`); the `.server` link takes every client tap with
@@ -4124,18 +4202,18 @@ contract size and what a price move is worth are different facts, and both are k
 
 ## Risk limit requests (2026-12-04)
 
-A workspace can ask for new limits instead of setting them, and a workspace answers the ask. It is a process, not a
-permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets a limit at once in every workspace.
+A server workspace can ask for new firm limits instead of setting them, and a server workspace answers the ask. It is a
+process, not a permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets a limit at once in every
+workspace. Until 2026-12-25 a strategy workspace could ask for its strategy's limits too; now it only edits them.
 
-- `RiskLimitRequest` (`Provider/Allocate.cs`, `ControlType.RiskLimitRequest = 203`) carries `ClientId` (the GUI that
-  sent it), `StrategyId` (the limit asked for: 0 the firm's, otherwise that strategy's), `State` (`None` 0, `Requested`
+- `RiskLimitRequest` (`Provider/Allocate.cs`, `ControlType.RiskLimitRequest = 203`) carries `OrderId` (a template: the GUI that
+  sent it and the server position whose limit it asks for), `State` (`None` 0, `Requested`
   1, `Approved` 2, `Denied` 3) and a `RiskLimit` holding the limits asked for, 0s and `Timestamp` MinValue until the
   server stamps it. It travels on the instrument's execution channel, like `ControlRiskLimit`, so the CoreGroup thread
   that owns the limit row also owns the request row. `State` is written by name in the audit, so renaming a value breaks
   old audit lines.
-- The waiting request lives in `<server>/RiskLimitRequests`: one row per strategy and instrument, indexed like
-  `LocalRiskLimits` and created right after it, strategy 0's row being the firm's. The server's CoreGroup thread is its
-  only writer; every context reads it (`GetRiskLimitRequest(instrumentId)` is the context's own principal's), and the
+- The waiting request lives in `<server>/ServerRiskLimitRequests`: one row per server position. The server's CoreGroup
+  thread is its only writer; every context reads it (`GetRiskLimitRequest(serverPositionId)`), and the
   Mirror copies it like any other array. A blank row is written at position allocation, beside the limit row, so a
   reused row never shows the request its last owner left.
 - `Server.OnRiskLimitRequest`: a `Requested` replaces whatever was waiting and is stamped `Clock.Now`. `Approved` and
@@ -4146,10 +4224,11 @@ permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets
   Example: a strategy asks for MaxPosition 20 at 10:00:00 and the desk sees 20; it asks for 50 at 10:00:01; the desk's ✓
   on the 20 at 10:00:01.1 carries the 10:00:00 stamp and is ignored; the 50 stays waiting and shows on the next refresh.
 - The Risk Limits widget's row menu has "Request RiskLimit" under "Edit RiskLimit": the same dialog, the request built
-  from its result by `ControlRiskLimit.NewRiskLimitRequest()`. `OnControlRiskLimit` and an approval share
-  `SetRiskLimit(strategyId, in RiskLimit)`, fed by `ControlRiskLimit.NewRiskLimit()` and by the waiting row.
-- The Risk Limits widget's Requests tab lists the principal's waiting requests on the rows its Limits tab lists
-  (`Primary.PositionIds`), refreshed every 250 ms: a strategy workspace its strategy's, a server workspace the firm's.
+  from its result by `ControlRiskLimit.NewRiskLimitRequest(instrumentId)`; it and Import Requests are in a server workspace
+  only. `OnControlRiskLimit` and an approval share
+  `SetRiskLimit(orderId, in RiskLimit)`, fed by `ControlRiskLimit.NewRiskLimit(instrumentId)` and by the waiting row.
+- The Risk Limits widget's Requests tab lists the firm's waiting requests on the rows its Limits tab lists, refreshed every
+  250 ms, in a server workspace; in a strategy workspace it is empty.
   Each row shows only the limits asked for, with a white ✓ on green and ✗ on red (the limits now are on the Limits tab: the
   user found the two side by side "too confusing", 2026-12-17); ✓ All and ✗ All above the grid answer every
   row shown. The row buttons sit in a cell template, and their clicks bubble to one handler on the grid. While a request
@@ -4173,8 +4252,8 @@ permission: anyone may request, approve or deny, and "Edit RiskLimit" still sets
   strategy's; ✗ All clears both of the firm's and leaves its limits; both widgets are then empty; Edit still applies at
   once; the server workspace's ✓ sets the firm's limit. The `.risklimit` files gained exactly one line per applied
   change (strategy MZC 3, strategy ES 1, firm ES 1) and none for a denied, stale or repeated answer; the strategy GUI's
-  audit holds all 11 requests and answers. Layout measured: 41 bytes, `ClientId` @4, `StrategyId` @8, `State` @12,
-  `RiskLimit` @13.
+  audit holds all 11 requests and answers. (That was with a strategy's own requests, gone since 2026-12-25.) Layout: 41 bytes,
+  `OrderId` @4, `State` @12, `RiskLimit` @13.
 
 ## Who started a trade: AggressorSide (2026-12-05)
 
@@ -5671,9 +5750,10 @@ What a future or an option trades in: `AssetClass` on `FutureDefinition` @25 and
 
 ## Open items
 
-- ~~**ServerStrategy position persistence, write side**~~ — resolved 2026-10-31: position lines are written by the
-  logging tap following each client's socket, and strategy 0 had none, so nothing wrote its `.position` files and the
-  restore path started a zeroed row. The server now gives it a socket of its own (see "Strategy 0 — the ServerStrategy").
+- **Orders held over a weekend or a server restart** (the user, 2026-12-23: later). It would need no cancel at stop, saved
+  orders, their re-adoption, and position ids carried into the new week.
+- **Queue-position tracker** (CME server): 64 orders per channel; the 65th keeps its create-time `QuantityAhead`. A separate
+  job that needs the number of live orders expected per channel.
 - ~~**Multiple server workspaces collide**~~ — resolved 2026-10-07: each workspace takes the next free
   `<principal>_GUI<n>` name (see "Workspaces (GUIs)").
 - **C++ mirror:** the union rule lives in `Server.OnAllocateInstrument` and must be mirrored in

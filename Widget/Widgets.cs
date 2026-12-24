@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Data;
@@ -67,11 +70,28 @@ public static class Widgets
         _ => null
     };
 
-    /// The instrument a file record names, or false when this context no longer lists it (an expired contract).
-    public static bool TryGetInstrument(Context context, int instrumentId, out Instrument instrument)
+}
+
+/// Finds the instrument a file record names by its symbol, among those the context reads. Why by symbol: an instrument or position id
+/// in a file is the server run's that wrote it, and a restart hands the ids out again (see Spec.md "Records name their symbol and
+/// strategy"). One per widget; any thread; cold path.
+public sealed class InstrumentsBySymbol(Context context)
+{
+    private readonly ConcurrentDictionary<string, Instrument> _instrumentsBySymbol = new(StringComparer.OrdinalIgnoreCase);
+
+    /// False when the context reads no instrument of that symbol (an expired contract, one allocated later).
+    public bool TryGetInstrument(string symbol, [NotNullWhen(true)] out Instrument? instrument)
     {
-        try { instrument = context.GetInstrument(instrumentId); return true; }
-        catch { instrument = null!; return false; }
+        if (_instrumentsBySymbol.TryGetValue(symbol, out instrument))
+            return true;
+        foreach (Instrument candidate in context.EnumerateInstruments())
+        {
+            if (candidate.Symbol != symbol)
+                continue;
+            instrument = _instrumentsBySymbol[symbol] = candidate;
+            return true;
+        }
+        return false;
     }
 }
 

@@ -56,7 +56,6 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
     public Instrument Instrument { get; private set; } = null!;
     private readonly ObservableCollection<Instrument> _pickerInstruments = new();   // the header picker's items: the primary client's instruments
-    public Position Position { get; private set; } = null!;
     private bool _isShowingMyOrders = true;
     private bool _isAutoScrollPending;   // re-center once the rows overflow the view, then clear
 
@@ -134,7 +133,6 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
         // Why the server's instrument: the book is read from the server's authoritative order book; positions and orders stay per-client
         Instrument = ContextManager.ServerContext.GetInstrument(instrumentId);
-        Position = _context.Primary.GetPosition(instrumentId);
         Title = Instrument.ShortSymbol;
         this.FindAncestorOfType<WidgetContainer>()?.ShowTitle();   // a desk's frame; none on the phone
         FillInstrumentPicker();
@@ -173,7 +171,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         contextMenu.Items.Add(new Separator());
         int clickedTicks = e.Tick;
         contextMenu.Items.Add(WidgetMenus.NewMenuItem($"Create Order @ {Instrument.TicksToPriceString(clickedTicks)}", "📝",
-            () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, Instrument, tick: clickedTicks, quantity: 0))));
+            () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, Instrument, tick: clickedTicks, quantity: 0)), isEnabled: _context.Primary.HasPosition(Instrument.InstrumentId)));
 
         // Step 2: cancel and amend for my active order in the clicked My Buy (column 0) or My Sell (column 4) cell
         ulong clickedOrderId = e.ColumnIndex switch
@@ -236,7 +234,8 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         // Step 4: the exchange's status for the instrument, and my position, PnL and floating PnL on it, for the header
         TradingStatus tradingStatus = Instrument.Header.State.TradingStatus;
         IBrush tradingStatusBrush = GetTradingStatusBrush(tradingStatus);
-        Profit profit = Position.Profit;
+        // Why it may have none: a workspace ladders an instrument its principal only reads
+        Profit profit = _context.Primary.HasPosition(Instrument.InstrumentId) ? _context.Primary.GetPosition(Instrument.InstrumentId).Profit : new Profit();
         int positionQuantity = profit.Quantity;
         double profitTotal = profit.Total;
         double profitFloating = profit.Floating;

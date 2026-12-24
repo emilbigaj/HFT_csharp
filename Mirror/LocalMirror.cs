@@ -26,7 +26,8 @@ public sealed class LocalMirror
     private readonly TcpLinkConnector _tcpLinkConnector;
     private readonly Func<string, string, IManualClient> _newStandIn;   // (clientName, principalName): the stand-in for a listed GUI, or throws why not
     private readonly List<MirrorSession> _mirrorSessions = new();
-    private readonly byte[]?[] _publishedRowsByArrayId;          // per array, the row bytes last published
+    private readonly byte[]?[] _publishedRowsByArrayId;          // per array, the row bytes last published, as far as its rows were in use then
+    private readonly Bitset64[] _publishedOrderSlots;            // per strategy position, the order slots in use when its order rows were last published
     private readonly byte[] _rowPacket = new byte[64 * 1024];   // one row packet at a time; the link copies it
     private readonly GuiStandIn?[] _guiStandIns;                 // by client id: the stand-in serving each attached GUI
     private readonly Dictionary<string, (Timestamp Timestamp, ConnectRefusal ConnectRefusal)> _failedStartByClientName = new();   // the last refusal per GUI name
@@ -57,6 +58,7 @@ public sealed class LocalMirror
         _newStandIn = newStandIn;
         _guiStandIns = new GuiStandIn?[serverContext.ServerHeader.GetReadonlyRef().ClientIds.Length];
         _publishedRowsByArrayId = new byte[]?[serverContext.SharedArraysCount];
+        _publishedOrderSlots = new Bitset64[serverContext.ServerHeader.GetReadonlyRef().StrategyPositionsCapacity];
     }
 
     /// Publish every 100 ms while a remote is connected: rows, then the packets that must follow them (AllocatedClientId), then the heartbeat.
@@ -119,8 +121,17 @@ public sealed class LocalMirror
 
         // Step 2: rows
         bool hasUnsyncedSession = _mirrorSessions.Exists(mirrorSession => !mirrorSession.IsSynced);
+        // Why the slots first: a slot freed after they are read is published next pass, when it still reads as in use the pass before
+        int strategyPositionsCount = ReadOrderSlots();
         for (int arrayId = 0; arrayId < _serverContext.SharedArraysCount; arrayId++)
-            PublishRows(arrayId, hasUnsyncedSession);
+        {
+            if (!hasUnsyncedSession && _serverContext.IsAlgoOrderArray(arrayId))
+                PublishAlgoOrderRows(arrayId, strategyPositionsCount);
+            else
+                PublishRows(arrayId, 0, _serverContext.GetRowCount(arrayId), hasUnsyncedSession);
+        }
+        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
+            _publishedOrderSlots[strategyPositionId] = _orderSlots[strategyPositionId];
 
         // Step 3: queued packets after the rows they depend on, then the heartbeat that closes the pass
         MirrorHeartbeat mirrorHeartbeat = new();
@@ -135,16 +146,45 @@ public sealed class LocalMirror
         }
     }
 
-    // One array's rows: each whose bytes differ from the last published goes to every remote, and every row to an unsynced one.
-    private void PublishRows(int arrayId, bool hasUnsyncedSession)
+    private Bitset64[] _orderSlots = [];   // per strategy position, the order slots in use at the start of this pass
+
+    // Notes every strategy position's order slots in use now; returns how many positions there are.
+    private int ReadOrderSlots()
+    {
+        int strategyPositionsCount = _serverContext.ServerHeader.GetReadonlyRef().StrategyPositionsCount;
+        if (_orderSlots.Length < strategyPositionsCount)
+            Array.Resize(ref _orderSlots, Math.Max(strategyPositionsCount, _orderSlots.Length * 2));
+        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
+            _orderSlots[strategyPositionId] = _serverContext.GetAlgoState(strategyPositionId).GetReadonlyRef().IsOrderActive;
+        return strategyPositionsCount;
+    }
+
+    // The algo order rows that can have changed: those in use now or at the last pass, whose end this pass sends. Thousands of rows
+    // stand idle, and reading them would grow with every position (see Spec.md "Order rows").
+    private void PublishAlgoOrderRows(int arrayId, int strategyPositionsCount)
+    {
+        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
+        {
+            Bitset64 orderSlots = new(_orderSlots[strategyPositionId].Raw | _publishedOrderSlots[strategyPositionId].Raw);
+            int orderRowStart = _serverContext.GetStrategyPositionHeader(strategyPositionId).GetReadonlyRef().OrderRowStart;
+            foreach (int localArrayIndex in orderSlots)
+                PublishRows(arrayId, orderRowStart + localArrayIndex, orderRowStart + localArrayIndex + 1, hasUnsyncedSession: false);
+        }
+    }
+
+    // One array's rows from firstRow up to endRow: each whose bytes differ from the last published goes to every remote, and every row to an unsynced one.
+    private void PublishRows(int arrayId, int firstRow, int endRow, bool hasUnsyncedSession)
     {
         SharedArray sharedArray = _serverContext.GetSharedArray(arrayId);
         // Why: each end's Latency row is its own link's (a Remote writes it every pass); a relay's must not overwrite a phone's
         if (sharedArray is SharedArray<Duration>)
             return;
-        byte[] publishedRows = _publishedRowsByArrayId[arrayId] ??= new byte[sharedArray.Capacity * sharedArray.TypeSize];
+        ref byte[]? publishedRowsReference = ref _publishedRowsByArrayId[arrayId];
+        if (publishedRowsReference == null || publishedRowsReference.Length < endRow * sharedArray.TypeSize)
+            Array.Resize(ref publishedRowsReference, Math.Min(sharedArray.Capacity, Math.Max(64, endRow * 2)) * sharedArray.TypeSize);   // Why not the capacity: thousands of ids no one was given
+        byte[] publishedRows = publishedRowsReference;
         int rowHeaderLength = Unsafe.SizeOf<MirrorRowHeader>();
-        for (int index = 0; index < sharedArray.Capacity; index++)
+        for (int index = firstRow; index < endRow; index++)
         {
             // Step 1: the row now, copied straight into the packet; one unwritten or being written right now is skipped (caught next
             // pass). Why not TryRead: it spins while a write is in progress, forever on a row a client that died mid-write left

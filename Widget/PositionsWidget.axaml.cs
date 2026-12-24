@@ -27,7 +27,7 @@ public sealed class WidgetPosition : INotifyPropertyChanged
     public int InstrumentId => _position.Instrument.InstrumentId;
     public string ProfitSeriesName => _position.ProfitSeriesName;   // its equity curve's series
 
-    public int StrategyId => _position.PositionHeader.GetReadonlyRef().OrderHeader.OrderId.StrategyId;
+    public int StrategyId => _position.PositionHeader.GetReadonlyRef().StrategyId;
     public AlgoStatus AlgoStatus => _position.AlgoStatus;
     public string AvgPriceStr => _profit.AvgPrice.ToString(_avgPriceFormat);
     public double AvgPrice => _profit.AvgPrice;   // the AvgPrice column's sort key: its text would sort 10,000 before 9,000
@@ -204,16 +204,10 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
     /// Sends the control that sets the workspace's switch on this position's instrument (the master switch from a server workspace).
     private void PerformChangeAlgoStatus(WidgetPosition widgetPosition, AlgoStatus targetAlgoStatus)
     {
-        // Step 1: the server polls the control's execution channel only once the manual client holds the instrument
-        _context.AllocatePositionToManualClient(widgetPosition.InstrumentId);
-
-        // Step 2: send the control
         ControlAlgoStatus controlAlgoStatus = new ControlAlgoStatus()
         {
+            OrderId = _context.NewOrderId(widgetPosition.InstrumentId),
             AlgoStatus = targetAlgoStatus,
-            InstrumentId = widgetPosition.InstrumentId,
-            StrategyId = _context.Primary.StrategyId,
-            ClientId = _context.Manual.Context.ClientId
         };
         _context.Manual.OnControlAlgoStatus(controlAlgoStatus);
     }
@@ -227,15 +221,13 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
             // Step 1: the dialog, on the books as they are now
             if (TopLevel.GetTopLevel(this) is not Window window)
                 return;
-            TransferPositionDialog transferPositionDialog = new(serverContext, widgetPosition.Instrument);
+            TransferPositionDialog transferPositionDialog = new(serverContext, _context, widgetPosition.Instrument);
             ControlTransferPosition? typedControlTransferPosition = await transferPositionDialog.ShowDialog<ControlTransferPosition?>(window);
             if (typedControlTransferPosition == null)
                 return;
 
             // Step 2: send it on the instrument's execution channel; the server moves both rows, the grid shows them on its next refresh
-            _context.AllocatePositionToManualClient(widgetPosition.InstrumentId);
             ControlTransferPosition controlTransferPosition = typedControlTransferPosition.Value;
-            controlTransferPosition.ClientId = _context.Manual.Context.ClientId;
             _context.Manual.OnControlTransferPosition(in controlTransferPosition);
         }
         catch (Exception exception)
@@ -263,8 +255,7 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
     private void Refresh()
     {
         // Step 1: a row for each newly allocated instrument
-        Bitset64 instrumentIds = _context.Primary.PositionIds;
-        foreach (int instrumentId in instrumentIds)
+        foreach (int instrumentId in _context.Primary.PositionInstrumentIds)
         {
             if (!_widgetPositionsByInstrumentId.ContainsKey(instrumentId))
                 _widgetPositionsByInstrumentId.Add(instrumentId, new WidgetPosition(_context.Primary.GetPosition(instrumentId)));

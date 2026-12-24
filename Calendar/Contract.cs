@@ -44,7 +44,7 @@ public struct ContractEvent() : ICalendarEvent<ContractEvent>
 public struct ContractEventFilter() : ICalendarEventFilter<ContractEvent>
 {
     public Bitset64 ContractEventTypes = new();   // bit n = ContractEventType n
-    public Bitset64 InstrumentIds = new();   // e.g. the strategy's own positions (Context.PositionIds); empty = any
+    public IdSet InstrumentIds = new(ServerHeader.s_defaultInstrumentIdsCapacity);   // e.g. those of the strategy's own positions; empty = any
 
     public readonly bool IsMatch(in ContractEvent contractEvent) =>
         ContractEventTypes.IsEmptyOrContains((int)contractEvent.ContractEventType) && InstrumentIds.IsEmptyOrContains(contractEvent.InstrumentId);
@@ -64,7 +64,7 @@ public sealed class ContractEventSource
     public ContractEventSource(ServerContext serverContext)
     {
         _serverContext = serverContext;
-        _timestampsByInstrumentIdAndType = new Timestamp[serverContext.ServerHeader.GetReadonlyRef().InstrumentIds.Length * s_contractEventTypes.Length];
+        _timestampsByInstrumentIdAndType = new Timestamp[serverContext.ServerHeader.GetReadonlyRef().InstrumentIdsCapacity * s_contractEventTypes.Length];
     }
 
     /// Each allocated future's date that is new or has moved since the last call: a new one always known (0), a moved one first seen

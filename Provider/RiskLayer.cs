@@ -19,9 +19,13 @@ public enum RiskRoom : byte
 // This class is not thread safe. Only one thread should ever use it.
 public class RiskLayer
 {
-    // The server's context on the server, the client's own on a client: the WorkingRisk and RiskLimit rows checked are per context.
+    // The server's context on the server, the client's own on a client: the WorkingRisk and RiskLimit rows checked are its own pool's.
     private readonly Context _context;
-    // Per order slot (OrderId.GlobalIndex): its in-flight quantities and worst case. Only this RiskLayer reads or writes them and
+    private readonly bool _isServer;
+    private readonly SharedArray<PositionHeader> _positionHeaders;
+    private readonly SharedArray<RiskLimit> _riskLimits;
+    private readonly SharedArray<WorkingRisk> _workingRisks;
+    // Per order row (Context.GetOrderRow): its in-flight quantities and worst case. Only this RiskLayer reads or writes them and
     // no other process needs them, so they live here, not in shared memory; allocated at startup, zero = nothing in flight.
     private readonly OrderRisk[] _orderRisks;
     // CLIENT-side only: the high-water mark of this client's own allocations. Valid there because
@@ -35,69 +39,55 @@ public class RiskLayer
     public RiskLayer(Context context, OrderRejectedSource orderRejectedSource)
     {
         _context = context;
+        _isServer = context is ServerContext;
+        _positionHeaders = context._positionHeaders;
+        _riskLimits = context._riskLimits;
+        _workingRisks = context._workingRisks;
         _orderRejectedSource = orderRejectedSource;
-        _orderRisks = new OrderRisk[context.ServerHeader.GetReadonlyRef().OrdersCapacity];
+        _orderRisks = new OrderRisk[context.OrderRowsCapacity];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private ref OrderRisk GetOrderRisk(OrderId orderId) => ref _orderRisks[orderId.GlobalIndex];
+    private ref OrderRisk GetOrderRisk(OrderId orderId) => ref _orderRisks[_context.GetOrderRow(orderId)];
 
+    // The position in this RiskLayer's own pool that an order books to: on the server the server's position in the instrument, on a client the strategy's.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Bitset64 ValidateClient(int clientId, int strategyId)
+    private ref readonly PositionHeader GetRiskPositionHeader(OrderId orderId)
     {
-        Bitset64 orderRejectedReasons = new Bitset64();
-        ref readonly ServerHeader serverHeader = ref _context.ServerHeader.GetReadonlyRef();
-
-        bool isClientIdValid = clientId >= 0 && clientId < serverHeader.ClientIds.Length;
-        if (!isClientIdValid)
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.ClientIdNotValid);
-            return orderRejectedReasons;
-
-        }
-        if (!serverHeader.ClientIds[clientId])
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.ClientIdNotAllocated);
-        }
-
-        bool isStrategyIdValid = strategyId >= 0 && strategyId < serverHeader.ClientIds.Length;
-        if (!isStrategyIdValid)
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdNotValid);
-            return orderRejectedReasons;
-        }
-        if (!serverHeader.ClientIds[strategyId])
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdNotAllocated);
-        }
-        return orderRejectedReasons;
+        int positionId = _isServer && !orderId.IsServerPosition ? _context.GetStrategyPositionHeader(orderId.PositionId).GetReadonlyRef().ServerPositionId : orderId.PositionId;
+        return ref _positionHeaders.GetEntry(positionId).GetReadonlyRef();
     }
 
+    // Its id in that pool.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Bitset64 ValidateInstrument(int strategyId, int instrumentId, Venue venue)
+    private int GetRiskPositionId(in PositionHeader positionHeader) => _isServer ? positionHeader.ServerPositionId : positionHeader.StrategyPositionId;
+
+    // The position one leg of the instrument reserves on, in the same pool: the spread's row names them; an outright is its own single leg.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int GetLegPositionId(in PositionHeader positionHeader, Instrument instrument, int legIndex) =>
+        instrument.IsLegged ? positionHeader.LegPositionIds[legIndex] : GetRiskPositionId(in positionHeader);
+
+    // A Create's sender and position: a client the server knows, a position it handed out (whose instrument and strategy it knows
+    // then too), and an algo only on its own strategy's.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Bitset64 ValidatePosition(OrderId orderId, Venue venue)
     {
         Bitset64 orderRejectedReasons = new Bitset64();
-
-        bool isValidInstrumentId = instrumentId >= 0 && instrumentId < _context.InstrumentIds.Length;
-        if (!isValidInstrumentId)
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.InstrumentIdNotValid);
-            return orderRejectedReasons;
-        }
-
-        // Why the position alone: a position is never allocated before its instrument, so this is the stronger check (see Spec.md)
-        if (!_context.GetPositionIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
+        if (!_context.IsPositionAllocated(orderId))
         {
             orderRejectedReasons.Set((int)OrderRejectedReason.PositionNotAllocated);
+            return orderRejectedReasons;
         }
+        if (!_context.ServerHeader.GetReadonlyRef().ClientIds[orderId.ClientId])
+            orderRejectedReasons.Set((int)OrderRejectedReason.ClientIdNotAllocated);
 
-        Instrument instrument = _context.GetInstrument(instrumentId);
+        ref readonly PositionHeader positionHeader = ref _context.GetPositionHeader(orderId).GetReadonlyRef();
+        if (orderId.IsAlgoOrder() && positionHeader.StrategyId != orderId.ClientId)
+            orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdIsWrong);
 
+        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
         if (!MaySend(instrument.Header.State.TradingStatus, venue, OrderTargetAction.Create))
-        {
             orderRejectedReasons.Set((int)GetNotInSessionReason(in instrument.Header));
-        }
-
         return orderRejectedReasons;
     }
 
@@ -163,15 +153,12 @@ public class RiskLayer
         {
             orderRejectedReasons.Set((int)OrderRejectedReason.ClientIdIsWrong);
         }
-        if (stateOrderHeader.OrderId.StrategyId != targetOrderHeader.OrderId.StrategyId)
-        {
-            orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdIsWrong);
-        }
         if (stateOrderHeader.OrderId != targetOrderHeader.OrderId)
         {
             orderRejectedReasons.Set((int)OrderRejectedReason.ClientOrderIdIsWrong);
         }
-        if (stateOrderHeader.OrderId.InstrumentId != targetOrderHeader.OrderId.InstrumentId)
+        // Why this reason: a manual slot reused for another position, which is another instrument or another strategy's
+        if (!stateOrderHeader.OrderId.IsSamePosition(targetOrderHeader.OrderId))
         {
             orderRejectedReasons.Set((int)OrderRejectedReason.InstrumentIdIsWrong);
         }
@@ -188,12 +175,16 @@ public class RiskLayer
         if (magnitudeDelta == 0)
             return;
 
-        foreach (InstrumentLeg leg in _context.GetInstrument(orderId.InstrumentId).Legs)
+        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
+        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
+        for (int legIndex = 0; legIndex < legs.Length; legIndex++)
         {
+            ref readonly InstrumentLeg leg = ref legs[legIndex];
             int legSide = orderSideSign * Math.Sign(leg.Weight);
             int legMagnitudeDelta = magnitudeDelta * Math.Abs(leg.Weight);
             // Seq-bumped (single writer: two volatile stores) so Read() sees an untorn row and the TCP mirror ships the change.
-            ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _context.GetWorkingRisk(leg.InstrumentId);
+            ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _workingRisks.GetEntry(GetLegPositionId(in positionHeader, instrument, legIndex));
             ref WorkingRisk workingRisk = ref workingRiskEntry.GetRef();
             workingRiskEntry.AcquireLock();
             workingRisk.WorstWorkingLongQuantity += legSide > 0 ? legMagnitudeDelta : 0;
@@ -242,8 +233,8 @@ public class RiskLayer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void OnFill(in Fill fill, bool isReserved = true)
     {
-        int instrumentId = fill.OrderHeader.OrderId.InstrumentId;
-        ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _context.GetWorkingRisk(instrumentId);
+        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(fill.OrderHeader.OrderId);
+        ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _workingRisks.GetEntry(GetRiskPositionId(in positionHeader));
         ref WorkingRisk workingRisk = ref workingRiskEntry.GetRef();
         workingRiskEntry.AcquireLock();
         workingRisk.Position += fill.Quantity;
@@ -252,7 +243,7 @@ public class RiskLayer
 
         // A legged instrument's own fill is accounting only (volume/position view on the spread row); risk lives on the
         // legs, so releasing it here would double-release the legs the leg fills already covered. Risk is an outright concept.
-        if (!isReserved || _context.GetInstrument(instrumentId).IsLegged)
+        if (!isReserved || _context.GetInstrument(positionHeader.InstrumentId).IsLegged)
             return;
 
         ApplyWorstQuantityDelta(fill.OrderHeader.OrderId, fill.Sign, -Math.Abs(fill.Quantity));
@@ -289,12 +280,17 @@ public class RiskLayer
         int sign = orderTarget.OrderProfile.Sign;
         long absAllowedOrderQuantity = int.MaxValue;
 
-        foreach (InstrumentLeg leg in _context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId).Legs)
+        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderTarget.OrderHeader.OrderId);
+        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
+        for (int legIndex = 0; legIndex < legs.Length; legIndex++)
         {
             // legSide = orderSide × sign(weight), as in ApplyWorstQuantityDelta: a buy calendar reserves the back leg SHORT.
+            ref readonly InstrumentLeg leg = ref legs[legIndex];
             int legSide = sign * Math.Sign(leg.Weight);
-            ref readonly RiskLimit riskLimit = ref _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef();
-            ref readonly WorkingRisk workingRisk = ref _context.GetWorkingRisk(leg.InstrumentId).GetReadonlyRef();
+            int legPositionId = GetLegPositionId(in positionHeader, instrument, legIndex);
+            ref readonly RiskLimit riskLimit = ref _riskLimits.GetEntry(legPositionId).GetReadonlyRef();
+            ref readonly WorkingRisk workingRisk = ref _workingRisks.GetEntry(legPositionId).GetReadonlyRef();
             long room = riskRoom == RiskRoom.Fills ? (long)riskLimit.MaxFillsPerSession - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
                 : riskRoom == RiskRoom.Position ? (legSide > 0 ? (long)riskLimit.MaxPositionQuantity - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
                     : (long)riskLimit.MaxPositionQuantity + workingRisk.Position + workingRisk.WorstWorkingShortQuantity)
@@ -322,21 +318,18 @@ public class RiskLayer
     {
         OrderId orderId = orderTarget.OrderHeader.OrderId;
         return orderId.IsAlgoOrder() && (_orderRejectedSource == OrderRejectedSource.Server
-            ? _context.GetPositionHeader(orderId.InstrumentId).GetReadonlyRef().AlgoStatus == AlgoStatus.ReduceOnly
-            : _context.IsAlgoReduceOnly(orderId.StrategyId, orderId.InstrumentId));
+            ? GetRiskPositionHeader(orderId).AlgoStatus == AlgoStatus.ReduceOnly
+            : _context.IsAlgoReduceOnly(orderId.PositionId));
     }
 
-    // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
-    // each close of the instrument. Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process
-    // shares that strategy's Instrument and must not be called on its thread. Startup.
-    public void OnPosition(Position position, bool isAlgoClient)
+    // An algo client took a position: its working risk starts from the position it holds, and its fills count starts again at each
+    // close of the instrument. A GUI's client holds none. Startup.
+    public void OnPosition(Position position)
     {
         // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
         int instrumentId = position.Instrument.InstrumentId;
         _context.GetWorkingRisk(instrumentId).Write(new WorkingRisk { Position = _context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
-
-        if (isAlgoClient)
-            position.Instrument.TradingStatusUpdateEvent += OnTradingStatusUpdate;
+        position.Instrument.TradingStatusUpdateEvent += OnTradingStatusUpdate;
     }
 
     // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
@@ -349,7 +342,10 @@ public class RiskLayer
     // The instrument's session closed: its fills count starts again, as message efficiency's day does. The WorkingRisk row's writer only.
     public void OnSessionClosed(int instrumentId)
     {
-        ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _context.GetWorkingRisk(instrumentId);
+        int positionId = _context.GetPositionId(instrumentId);
+        if (positionId < 0)
+            return;   // an instrument only read: no position, no count
+        ref SharedArrayEntry<WorkingRisk> workingRiskEntry = ref _workingRisks.GetEntry(positionId);
         workingRiskEntry.AcquireLock();
         workingRiskEntry.GetRef().FillsThisSession = 0;
         workingRiskEntry.ReleaseLock();
@@ -370,8 +366,11 @@ public class RiskLayer
         long absAllowedOrderQuantity = Math.Min(Math.Min(GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Position, isWithinLimit: true), GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Fills, isWithinLimit: true)), OrderRisk.MaxOrderQuantity);
         if (IsReduceOnly(in orderTarget))
             absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Reduce, isWithinLimit: true));
-        foreach (InstrumentLeg leg in _context.GetInstrument(orderId.InstrumentId).Legs)
-            absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, absQuantityFilled + (long)_context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity / Math.Abs(leg.Weight));
+        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
+        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
+        for (int legIndex = 0; legIndex < legs.Length; legIndex++)
+            absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, absQuantityFilled + (long)_riskLimits.GetEntry(GetLegPositionId(in positionHeader, instrument, legIndex)).GetReadonlyRef().MaxOrderQuantity / Math.Abs(legs[legIndex].Weight));
 
         // Nothing left to work: an amend down to the filled quantity would be a cancel.
         if (absAllowedOrderQuantity <= absQuantityFilled)
@@ -388,25 +387,16 @@ public class RiskLayer
         try
         {
 
-            // 1. Basic Bounds Check
-            int instrumentId = orderTarget.OrderHeader.OrderId.InstrumentId;
-            Instrument instrument = _context.GetInstrument(instrumentId);
-            int strategyId = orderTarget.OrderHeader.OrderId.StrategyId;
-            int clientId = orderTarget.OrderHeader.OrderId.ClientId;
-
-            ref readonly OrderTarget existingTarget = ref _context.GetOrderTarget(orderTarget.OrderHeader.OrderId).GetReadonlyRef();
-            ref readonly OrderState orderState = ref _context.GetOrderState(orderTarget.OrderHeader.OrderId).GetReadonlyRef();
+            // 1. The order's rows
+            OrderId orderId = orderTarget.OrderHeader.OrderId;
+            ref readonly OrderTarget existingTarget = ref _context.GetOrderTarget(orderId).GetReadonlyRef();
+            ref readonly OrderState orderState = ref _context.GetOrderState(orderId).GetReadonlyRef();
 
 
             // 3. Validate Creation Logic
             if (orderTarget.OrderTargetAction == OrderTargetAction.Create) // check slot is vacant
             {
-                if (!(orderRejectedReasons = ValidateInstrument(strategyId, instrumentId, orderTarget.Venue)).IsEmpty)
-                {
-                    return false;
-                }
-
-                if (!(orderRejectedReasons = ValidateClient(clientId, strategyId)).IsEmpty)
+                if (!(orderRejectedReasons = ValidatePosition(orderId, orderTarget.Venue)).IsEmpty)
                 {
                     return false;
                 }
@@ -477,19 +467,21 @@ public class RiskLayer
 
             // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo stop")
             bool isCancel = orderTarget.OrderTargetAction == OrderTargetAction.Cancel;
-            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderTarget.OrderHeader.OrderId.StrategyId, orderTarget.OrderHeader.OrderId.InstrumentId))
+            if (!isCancel && orderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderId.PositionId))
             {
                 orderRejectedReasons.Set((int)OrderRejectedReason.AlgoIsStopped);
                 return false;
             }
 
             // The client checks only its own algo orders: a manual order's position sits on another strategy's row.
-            if (_orderRejectedSource == OrderRejectedSource.Client && !orderTarget.OrderHeader.OrderId.IsAlgoOrder())
+            if (_orderRejectedSource == OrderRejectedSource.Client && !orderId.IsAlgoOrder())
                 return orderRejectedReasons.IsEmpty;
 
             if (!orderRejectedReasons.IsEmpty)
                 return false;
 
+            ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
+            Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
             if (_orderRejectedSource == OrderRejectedSource.Server)
             {
                 ref RollingRateLimit rollingRateLimit = ref _context.GetRateLimit(instrument.Header.State.CoreGroupId).GetRef();
@@ -523,9 +515,10 @@ public class RiskLayer
                 }
 
                 // Max order quantity per leg, in LEG units — before TryAdd, so rejects need no back-out.
-                foreach (InstrumentLeg leg in instrument.Legs)
+                ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
+                for (int legIndex = 0; legIndex < legs.Length; legIndex++)
                 {
-                    if (Math.Abs(workingQuantity * leg.Weight) > _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity)
+                    if (Math.Abs(workingQuantity * legs[legIndex].Weight) > _riskLimits.GetEntry(GetLegPositionId(in positionHeader, instrument, legIndex)).GetReadonlyRef().MaxOrderQuantity)
                     {
                         orderRejectedReasons.Set((int)OrderRejectedReason.QuantityExceedsRiskLimit);
                         return false;

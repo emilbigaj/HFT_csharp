@@ -588,10 +588,11 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
 
     private void PopulateInstruments()
     {
-        foreach (Instrument instrument in _context.Primary.EnumerateInstruments())
+        // Why those with a position: an order needs one to book to; an instrument that is only read has none
+        foreach (int instrumentId in _context.Primary.PositionInstrumentIds)
         {
             // Subscription set comes from the client, but the book is read from the server's authoritative order book.
-            _viewModel.InstrumentPositions.Add(new InstrumentPositionWrapper(ContextManager.ServerContext.GetInstrument(instrument.InstrumentId), GetPositionQuantity(instrument.InstrumentId)));
+            _viewModel.InstrumentPositions.Add(new InstrumentPositionWrapper(ContextManager.ServerContext.GetInstrument(instrumentId), GetPositionQuantity(instrumentId)));
         }
         _viewModel.SelectedInstrumentPosition = null;
     }
@@ -621,8 +622,10 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         if (!_viewModel.IsPositionMode || instrument == null)
             return;
 
-        // Step 2: the working target's terms, else the position as the target
-        bool isPositionOrderTargetActive = _context.Primary.GetPositionOrderTarget(_context.Primary.StrategyId, instrument.InstrumentId).TryCopy(out PositionOrderTarget positionOrderTarget)
+        // Step 2: the working target's terms, else the position as the target. Why a client's only: the server's positions have no algo to work one
+        PositionOrderTarget positionOrderTarget = default;
+        bool isPositionOrderTargetActive = _context.Primary is ClientContext
+            && _context.Primary.GetPositionOrderTarget(_context.Primary.GetPositionId(instrument.InstrumentId)).TryCopy(out positionOrderTarget)
             && positionOrderTarget.PositionOrderTargetStatus == OrderStateStatus.Active;
         if (isPositionOrderTargetActive)
             _viewModel.LoadPositionOrderTarget(in positionOrderTarget);
@@ -747,7 +750,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         {
             if (orderState.OrderStateStatus != OrderStateStatus.Active)
                 continue;
-            Instrument instrument = _context.Primary.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId);
+            Instrument instrument = _context.Primary.GetInstrument(_context.Primary.GetInstrumentId(orderState.OrderHeader.OrderId));
             ulong clientOrderId = orderState.OrderHeader.OrderId;
             if (amendOrderWrappersByClientOrderId.TryGetValue(clientOrderId, out AmendOrderWrapper? amendOrderWrapper))
                 amendOrderWrapper.Update(orderState, instrument);
@@ -822,12 +825,8 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
         {
             OrderHeader = new()
             {
-                // template: Client.Create stamps ClientId/StrategyId authoritatively before allocation
-                OrderId = new OrderId
-                {
-                    ClientId = _context.Manual.Context.ClientId,
-                    InstrumentId = _viewModel.SelectedInstrumentPosition.Instrument.InstrumentId,
-                },
+                // template: Client.Create stamps ClientId/IsManual authoritatively before allocation
+                OrderId = _context.NewOrderId(_viewModel.SelectedInstrumentPosition.Instrument.InstrumentId),
                 Seq = 1,
             },
             OrderProfile = new(_viewModel.TicksInput.Value, _viewModel.QuantityInput.Value),
@@ -875,15 +874,10 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     /// The server numbers it and writes the row; the status line shows when the algo picks it up.
     private void SendPositionOrderTarget(OrderStateStatus positionOrderTargetStatus)
     {
-        // Step 1: the server polls the target's execution channel only once the manual client holds the instrument
         Instrument? instrument = _viewModel.SelectedInstrumentPosition?.Instrument;
         if (instrument == null)
             return;
-        _context.AllocatePositionToManualClient(instrument.InstrumentId);
-
-        // Step 2: sent under a template id: this desk's manual client, the workspace's strategy, the instrument
-        OrderId orderId = new OrderId { ClientId = _context.Manual.Context.ClientId, StrategyId = _context.Primary.StrategyId, InstrumentId = instrument.InstrumentId };
-        PositionOrderTarget positionOrderTarget = _viewModel.NewPositionOrderTarget(orderId, positionOrderTargetStatus);
+        PositionOrderTarget positionOrderTarget = _viewModel.NewPositionOrderTarget(_context.NewOrderId(instrument.InstrumentId), positionOrderTargetStatus);
         _context.Manual.OnPositionOrderTarget(in positionOrderTarget);
     }
 

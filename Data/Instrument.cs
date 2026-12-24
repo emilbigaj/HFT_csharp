@@ -108,10 +108,9 @@ public struct InstrumentDefinition()
     public String8 Root;                    // @16: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
     public String8 ProductGroupRoot;        // @24: the group CME counts message efficiency under (MDP3 SecurityGroup, tag 1151): ZC, SNVDA
     public int ExchangeInstrumentId;        // @32: the venue's own id; reused across years, never a catalog key. int like AllocateInstrument's (-1 none); Databento's is a uint32
-    private byte _reserved2;                // @36
-    private byte _reserved3;
-    private byte _reserved4;
-    private byte _reserved5;                // @39
+    [JsonIgnore] public short MarketDataChannelId;   // @36: the exchange channel its data comes on (CME MDP3, tag 1180), stamped by the live feed's header; 0 in a backtest
+    private byte _reserved2;                // @38
+    private byte _reserved3;                // @39
     public double PointValue;               // @40: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
     public double Multiplier;               // @48: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
     public double DisplayFactor;            // @56: CME's display factor (tag 9787), which the C++ CME server reads; ends @63
@@ -136,8 +135,7 @@ public struct InstrumentState()
     public int InstrumentId;                     // @4: -1 until a client allocates it
     public byte CoreGroupId;                     // @8
     public TradingStatus TradingStatus;          // @9
-    public sbyte ProductGroupId;                 // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-    public bool IsImpliedMatching;               // @11: the exchange makes implied prices in this book now; false until the feed says. Server only
+    public short ProductGroupId;                 // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
     public int UpperTicksBound = int.MaxValue;   // @12: the exchange's daily price band now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
     public int LowerTicksBound = int.MinValue;   // @16: nothing trades below it; MinValue none. Server only
     public Timestamp TradingStatusTimestamp;     // @20: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
@@ -145,7 +143,8 @@ public struct InstrumentState()
     public double InverseTickSize;               // @36: 1 / TickSize, written with it by SetTickSize only
     public Fee ExchangeMakerFee;                 // @44: the exchange's fee when our order was the passive one. The server's Fees file
     public Fee ExchangeTakerFee;                 // @53: the exchange's fee when our order took liquidity
-    public Fee ClearingFee;                      // @62: the clearing fee; ends @70, @71 reserved
+    public Fee ClearingFee;                      // @62: the clearing fee
+    public bool IsImpliedMatching;               // @71: the exchange makes implied prices in this book now; false until the feed says. Server only; ends the 72 bytes
 
     /// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
     public void SetTickSize(double tickSize)

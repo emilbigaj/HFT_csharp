@@ -3,6 +3,7 @@ using Data;
 using Execution;
 using Socket;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -18,11 +19,14 @@ public sealed class ManualClient : Client, IManualClient
     // Kept solely so Dispose releases what this client opened — ContextManager owns the ServerContext.
     private readonly ClientContext? _algoContext;
 
-    // Manual orders book to the principal. A server workspace books to the reserved ServerStrategy id, which
-    // also keeps ClientId != StrategyId — that is what makes the RiskLayer treat them as human
-    // intervention rather than algo flow (no stop gate, no algo rate limit).
+    // Manual orders book to the principal's position: a strategy's, or, from a server workspace, the server's own (strategy 0, the
+    // ServerStrategy). Their ids say IsManual: that is what makes the RiskLayer treat them as human intervention rather than algo
+    // flow (no stop gate, no algo rate limit).
     private readonly int _strategyId;
     public override int StrategyId() => _strategyId;
+
+    private Bitset64 _isOrderActive = new Bitset64();   // this client's block of 64 manual order rows: the slots in use, over every position
+    private readonly HashSet<(int StrategyId, int InstrumentId)> _allocatedPositions = new();   // the positions this client may send on: the server reads its channel there (owner thread)
 
     // Thread-safe entry queue. Callers enqueue from any thread via OnOrderTarget/OnControlAlgoStatus;
     // the owner thread drains via WriteSocket() before each ReadSocket(), so the socket and
@@ -123,9 +127,9 @@ public sealed class ManualClient : Client, IManualClient
             {
                 GetInstrument(principal.GetInstrument(instrumentId).Header.State.InstrumentHeaderId);
             }
-            // and holds a position wherever the principal does: its manual orders and controls travel on those instruments' channels
-            foreach (int instrumentId in principal.PositionIds)
-                GetPosition(instrumentId);
+            // and may send wherever the principal holds a position: its manual orders and controls travel on those instruments' channels
+            foreach (int instrumentId in principal.PositionInstrumentIds)
+                EnsurePositionAllocated(_strategyId, instrumentId);
         }
         catch
         {
@@ -143,43 +147,48 @@ public sealed class ManualClient : Client, IManualClient
         return true;
     }
 
-    // On the instrument's execution channel so the CoreGroup thread that owns the position row applies it.
-    public void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus)
+    // Each control travels on its position's instrument's execution channel, so the CoreGroup thread that owns the row it changes
+    // applies it; the row shows the result, and the server posts a changed limit or switch back.
+    private void EnqueueControl<T>(OrderId orderId, T control) where T : unmanaged
     {
-        ControlAlgoStatus copy = controlAlgoStatus;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
+        _writeQueue.Enqueue(() =>
+        {
+            EnsurePositionAllocated(orderId);
+            _socket.Write(Context.GetCoreGroupId(orderId), in control);
+        });
     }
 
-    // Request a risk-limit edit: config fields only, on the instrument's execution channel so the
-    // CoreGroup thread that owns the row applies it. The server posts the row back.
-    public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit)
-    {
-        ControlRiskLimit copy = controlRiskLimit;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
-    }
+    public void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus) => EnqueueControl(controlAlgoStatus.OrderId, controlAlgoStatus);
 
-    // Ask for new limits or answer a waiting ask, on the instrument's execution channel so the CoreGroup thread that owns the request
-    // row applies it. The row shows the result.
-    public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest)
-    {
-        RiskLimitRequest copy = riskLimitRequest;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.RiskLimit.InstrumentId).Header.State.CoreGroupId, in copy));
-    }
+    // A risk-limit edit: config fields only.
+    public void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit) => EnqueueControl(controlRiskLimit.OrderId, controlRiskLimit);
 
-    // Request a position transfer between two books, on the instrument's execution channel so the CoreGroup thread that owns both
-    // rows applies it. The rows show the result.
+    // Asks for new limits or answers a waiting ask.
+    public void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest) => EnqueueControl(riskLimitRequest.OrderId, riskLimitRequest);
+
+    // A position transfer between two books. Why the to book's position first: Logging's tap names both from the server's replies.
     public void OnControlTransferPosition(in ControlTransferPosition controlTransferPosition)
     {
-        ControlTransferPosition copy = controlTransferPosition;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.InstrumentId).Header.State.CoreGroupId, in copy));
+        OrderId toOrderId = controlTransferPosition.ToOrderId;
+        _writeQueue.Enqueue(() => EnsurePositionAllocated(toOrderId));
+        EnqueueControl(controlTransferPosition.FromOrderId, controlTransferPosition);
     }
 
-    // Set or cancel a strategy's position order target, on the instrument's execution channel so the CoreGroup thread that owns the
-    // row writes it. The row shows the result.
-    public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget)
+    // Sets or cancels a strategy's position order target.
+    public void OnPositionOrderTarget(in PositionOrderTarget positionOrderTarget) => EnqueueControl(positionOrderTarget.OrderHeader.OrderId, positionOrderTarget);
+
+    // Asks the server for the position the first time this client sends anything on it: the server then reads this client's channel in
+    // the instrument's CoreGroup, and its reply tells Logging which symbol and strategy the position's id stands for. A server
+    // workspace asks for a strategy's position when it first acts on one of its orders. Blocks on the admin echo; owner thread.
+    private void EnsurePositionAllocated(OrderId orderId) => EnsurePositionAllocated(Context.GetStrategyId(orderId), Context.GetInstrumentId(orderId));
+
+    private void EnsurePositionAllocated(int strategyId, int instrumentId)
     {
-        PositionOrderTarget copy = positionOrderTarget;
-        _writeQueue.Enqueue(() => _socket.Write(Context.GetInstrument(copy.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in copy));
+        if (_allocatedPositions.Contains((strategyId, instrumentId)))
+            return;
+        GetInstrument(ContextManager.ServerContext.GetInstrument(instrumentId).Header.State.InstrumentHeaderId);
+        AllocatePosition(strategyId, instrumentId, OrderIdAllocator.DefaultOrdersPerPosition);
+        _allocatedPositions.Add((strategyId, instrumentId));
     }
 
     // Any-thread API: allocate an instrument to this GUI client. The first allocation of an
@@ -193,11 +202,12 @@ public sealed class ManualClient : Client, IManualClient
         _writeQueue.Enqueue(() => GetInstrument(instrumentHeaderId));
     }
 
-    // Any-thread API: this GUI client's position in an instrument, allocating the instrument first if need be. A position
-    // is what lets its manual orders and controls travel on the instrument's channel. Owner thread, as OnAllocateInstrument.
+    // Any-thread API: the principal's position in an instrument, allocating the instrument first if need be, so that this client's
+    // manual orders and controls travel on the instrument's channel. A server workspace's ask makes the server's position; a
+    // strategy's is only ever made by the strategy, so the server refuses one it does not hold. Owner thread, as OnAllocateInstrument.
     public void OnAllocatePosition(int instrumentHeaderId)
     {
-        _writeQueue.Enqueue(() => GetPosition(GetInstrument(instrumentHeaderId).InstrumentId));
+        _writeQueue.Enqueue(() => EnsurePositionAllocated(_strategyId, GetInstrument(instrumentHeaderId).InstrumentId));
     }
 
     // Owner thread drains pending mutations. Call before ReadSocket() each tick.
@@ -235,6 +245,7 @@ public sealed class ManualClient : Client, IManualClient
 
     protected override bool Send(ref OrderTarget orderTarget)
     {
+        EnsurePositionAllocated(orderTarget.OrderHeader.OrderId);
         if (Validate(ref orderTarget, out Bitset64 orderRejectedReasons))
         {
             OrderId orderId = orderTarget.OrderHeader.OrderId;
@@ -243,7 +254,7 @@ public sealed class ManualClient : Client, IManualClient
             {
                 Context.GetOrderTarget(orderId).Write(in orderTarget);
             }
-            _socket.Write(Context.GetInstrument(orderId.InstrumentId).Header.State.CoreGroupId, in orderTarget);
+            _socket.Write(Context.GetCoreGroupId(orderId), in orderTarget);
             return true;
         }
         else
@@ -252,6 +263,14 @@ public sealed class ManualClient : Client, IManualClient
             return false;
         }
     }
+
+    protected override bool TryAllocateOrderId(ref OrderId orderId) => OrderIdAllocator.TryAllocate(ref _isOrderActive, OrderIdAllocator.MaxOrdersPerPosition, ref orderId);
+
+    protected override void OnCreateSent(OrderId orderId) { }   // no row of slots to publish: the widgets list this GUI's own orders by their target rows
+
+    protected override void OnOrderDone(OrderId orderId) => _isOrderActive.Clear(orderId.LocalArrayIndex);
+
+    protected override bool IsRiskEvent(in OrderState orderState) => false;   // a manual order's risk is the server's to track (see RiskLayer.ValidateOrder)
 
     public override void Dispose()
     {
@@ -288,6 +307,22 @@ public sealed class AlgoClient : Client
         return Send(ref orderTarget);
 
     }
+
+    // An algo's order slots are its position's: each position has its own block (see Spec.md "Order rows").
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Position GetPosition(OrderId orderId) => Context.GetPosition(Context.GetInstrumentId(orderId));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected override bool TryAllocateOrderId(ref OrderId orderId) => GetPosition(orderId).TryAllocateOrderId(ref orderId);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected override void OnCreateSent(OrderId orderId) => GetPosition(orderId).OnOrderActive();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected override void OnOrderDone(OrderId orderId) => GetPosition(orderId).OnOrderDone(orderId.LocalArrayIndex);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected override bool IsRiskEvent(in OrderState orderState) => GetPosition(orderState.OrderHeader.OrderId).IsRiskEvent(in orderState);
 }
 
 public delegate void OrderRejectedHandler(in OrderRejected orderRejected);
@@ -329,12 +364,12 @@ public abstract class Client
     // The process's market data once this client has got an instrument (strategy live-delta path); null for a GUI, which
     // reads the server's book directly.
     private InstrumentFeed? _instrumentFeed;
-    private Bitset64 _instrumentIds = new Bitset64();   // the instruments GetInstrument has set up in this process; an algo client is subscribed to each on the feed
-    private Bitset64 _positionIds = new Bitset64();   // the positions GetPosition has set up in this process; a position id is its instrument's id
+    private readonly IdSet _instrumentIds = null!;           // the instruments GetInstrument has set up in this process; an algo client is subscribed to each on the feed
+    private readonly IdSet _positionInstrumentIds = null!;   // the instruments GetPosition has set up a position in, in this process
 
     // One ReadSocket pass = phase 1 (fold every queued message into the images) then phase 2 (one
     // callback per changed book/position, on the final state) — see Spec.md.
-    private Bitset64 _dirtyPositions = new Bitset64();
+    private readonly IdSet _dirtyPositionInstrumentIds = null!;
 
     protected int _clientId = -1;
 
@@ -370,6 +405,10 @@ public abstract class Client
             _serverProcessId = Context.ServerHeader.GetReadonlyRef().ServerProcessId;
 
             RiskLayer = new RiskLayer(Context, OrderRejectedSource.Client);
+            int instrumentIdsCapacity = Context.ServerHeader.GetReadonlyRef().InstrumentIdsCapacity;
+            _instrumentIds = new IdSet(instrumentIdsCapacity);
+            _positionInstrumentIds = new IdSet(instrumentIdsCapacity);
+            _dirtyPositionInstrumentIds = new IdSet(instrumentIdsCapacity);
 
             // The server admitted this process only once every previous order was Done (Server.IsClientReady): skip what is queued for them.
             _socket.Recover();
@@ -445,39 +484,61 @@ public abstract class Client
         return instrument;
     }
 
-    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
-    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
-    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
-    public Position GetPosition(int instrumentId)
+    /// This strategy's position in an instrument it got with GetInstrument, with orderRowCount working orders at once (1 to 64). The
+    /// first time, the server allocates it (its position, risk-limit and working-risk rows, its block of order rows, and the instrument's
+    /// execution channel); until then the instrument is data only and an order on it is refused. A spread's legs first, each with as many;
+    /// a leg that has a position already keeps what it has. Throws when the position was allocated with fewer: the number is fixed for
+    /// the week (see Spec.md "Order rows"). Blocks on the admin echo: startup or a roll, never the hot path.
+    public Position GetPosition(int instrumentId, int orderRowCount = OrderIdAllocator.DefaultOrdersPerPosition)
     {
-        if (_positionIds[instrumentId])
+        if ((uint)(orderRowCount - 1) >= OrderIdAllocator.MaxOrdersPerPosition)
+            throw new ArgumentOutOfRangeException(nameof(orderRowCount), $"Client.GetPosition: {orderRowCount} order rows, must be 1 to {OrderIdAllocator.MaxOrdersPerPosition}; ask for the most orders the position may have working at once");
+        Position position = GetPositionWithAnyOrderRowCount(instrumentId, orderRowCount);
+        if (position.OrderRowCount < orderRowCount)
+            throw new InvalidOperationException($"Client.GetPosition: {position.Instrument.Symbol} has {position.OrderRowCount} order rows, must have the {orderRowCount} asked for; ask for it before a spread of it, or wait for the server's weekly reset");
+        return position;
+    }
+
+    // Whatever block of order rows the position was first given: what a spread's leg takes.
+    private Position GetPositionWithAnyOrderRowCount(int instrumentId, int orderRowCount)
+    {
+        // Step 1: set up already in this process
+        if (_positionInstrumentIds[instrumentId])
             return Context.GetPosition(instrumentId);
 
+        // Step 2: a spread's legs first
         Instrument instrument = Context.GetInstrument(instrumentId);
         if (instrument.Header.Definition.InstrumentType == InstrumentType.Spread)
         {
             foreach (ref readonly LegHeader legHeader in Context.GetInstrumentHeader(instrument.Header.State.InstrumentHeaderId).GetReadonlyRef().AsLegged().Legs)
-                GetPosition(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
+                GetPositionWithAnyOrderRowCount(Context.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId, orderRowCount);
         }
 
-        if (!Context.PositionIds[instrumentId])
-        {
-            AllocatePosition allocatePosition = new AllocatePosition() { ClientId = _clientId, InstrumentHeaderId = instrument.Header.State.InstrumentHeaderId, InstrumentId = instrumentId };
-            _socket.Write(SocketChannel.Admin, in allocatePosition);
-            if (MemoryMarshal.AsRef<AllocatePosition>(ReadAdmin()).InstrumentId < 0)
-                throw new InvalidOperationException($"Client.GetPosition: {instrument.Symbol} refused by server {ServerName}; see the server's log for why");
-        }
-        return OnPositionAllocated(instrument);
+        // Step 3: the server's, then this process's
+        AllocatePosition(StrategyId(), instrumentId, orderRowCount);
+        Position position = Context.GetPosition(instrumentId);
+        RiskLayer.OnPosition(position);
+        _positionInstrumentIds.Set(instrumentId);
+        return position;
     }
 
-    private Position OnPositionAllocated(Instrument instrument)
+    // Asks the server for a strategy's position in an instrument and waits for its reply. Why every process asks, the position there
+    // or not: the server reads this client's channel in the CoreGroup from then on, and Logging's tap learns the position's names from the reply.
+    protected void AllocatePosition(int strategyId, int instrumentId, int orderRowCount)
     {
-        int instrumentId = instrument.InstrumentId;
-        Position position = Context.GetPosition(instrumentId);
-        RiskLayer.OnPosition(position, isAlgoClient: this is AlgoClient);
+        Instrument instrument = Context.GetInstrument(instrumentId);
+        AllocatePosition allocatePosition = new AllocatePosition()
+        {
+            ClientId = _clientId,
+            StrategyId = strategyId,
+            InstrumentHeaderId = instrument.Header.State.InstrumentHeaderId,
+            InstrumentId = instrumentId,
+            OrderRowCount = orderRowCount,
+        };
+        _socket.Write(SocketChannel.Admin, in allocatePosition);
+        if (MemoryMarshal.AsRef<AllocatePosition>(ReadAdmin()).InstrumentId < 0)
+            throw new InvalidOperationException($"Client.AllocatePosition: {instrument.Symbol} refused by server {ServerName}; see the server's log for why");
         _coreGroupIds.Set(instrument.Header.State.CoreGroupId);
-        _positionIds.Set(instrumentId);
-        return position;
     }
 
     // Strategy: subscribe the instrument on the process's feed, which opens its ring and seeds its book for the first client that asks.
@@ -534,9 +595,9 @@ public abstract class Client
     /// Phase 2, this client's part: one callback per position that changed, on its final state.
     public void RaisePositionsChanged()
     {
-        foreach (int instrumentId in _dirtyPositions)
+        foreach (int instrumentId in _dirtyPositionInstrumentIds)
             Context.GetPosition(instrumentId).RaiseChanged();
-        _dirtyPositions.ClearAll();
+        _dirtyPositionInstrumentIds.ClearAll();
     }
 
     public ulong States { get; private set; }
@@ -585,7 +646,7 @@ public abstract class Client
         ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
         // Every fill on this channel is this strategy's and moves its position; only this client's own orders were reserved here.
         RiskLayer.OnFill(in fill, fill.OrderHeader.OrderId.ClientId == _clientId);
-        Position position = Context.GetPosition(fill.OrderHeader.OrderId.InstrumentId);
+        Position position = Context.GetPosition(Context.GetInstrumentId(fill.OrderHeader.OrderId));
         int productGroupId = position.Instrument.ProductGroupId;
         // Why not a transfer's: the server moved a position between books, the exchange traded nothing (see Spec.md "Position transfer")
         if (fill.FillType != FillType.Transfer)
@@ -598,11 +659,11 @@ public abstract class Client
     private void OnPositionHeader(ReadOnlySpan<byte> rsrcObj)
     {
         ref readonly PositionHeader positionHeader = ref MemoryMarshal.AsRef<PositionHeader>(rsrcObj);
-        NicTimestamp = positionHeader.OrderHeader.NicTimestamp;
-        ExchangeTimestamp = positionHeader.OrderHeader.ExchangeTimestamp;
-        int instrumentId = positionHeader.OrderHeader.OrderId.InstrumentId;
+        NicTimestamp = positionHeader.NicTimestamp;
+        ExchangeTimestamp = positionHeader.ExchangeTimestamp;
+        int instrumentId = positionHeader.InstrumentId;
         Context.GetPosition(instrumentId).ApplyPositionHeader(in positionHeader);
-        _dirtyPositions.Set(instrumentId);
+        _dirtyPositionInstrumentIds.Set(instrumentId);
         PositionHeader?.Invoke(in positionHeader);
     }
 
@@ -612,26 +673,18 @@ public abstract class Client
         ref readonly OrderState orderState = ref MemoryMarshal.AsRef<OrderState>(rsrcObj);
         NicTimestamp = orderState.OrderHeader.NicTimestamp;
         ExchangeTimestamp = orderState.OrderHeader.ExchangeTimestamp;
-        int localOrderIndex = orderState.OrderHeader.OrderId.LocalIndex;
-        ref OrderTarget existingOrderTarget = ref Context.GetOrderTarget(orderState.OrderHeader.OrderId).GetRef();
-        if (orderState.OrderHeader.OrderId == existingOrderTarget.OrderHeader.OrderId)
+        OrderId orderId = orderState.OrderHeader.OrderId;
+        ref OrderTarget existingOrderTarget = ref Context.GetOrderTarget(orderId).GetRef();
+        if (orderId == existingOrderTarget.OrderHeader.OrderId)
         {
             // RiskLayer applies only what the server applied: an echo repeats a Done or an ack this client already saw.
-            bool isRiskEvent = orderState.OrderHeader.OrderId.IsAlgoOrder() && _isOrderActive[localOrderIndex]
-                && (orderState.OrderStateStatus == OrderStateStatus.Done
-                    || (orderState.OrderStateReason == OrderStateReason.Acked && orderState.OrderHeader.Seq > _ackedSeqs[localOrderIndex]));
-            if (isRiskEvent)
-            {
+            if (IsRiskEvent(in orderState))
                 RiskLayer.OnOrderState(in orderState);
-                if (orderState.OrderStateReason == OrderStateReason.Acked)
-                    _ackedSeqs[localOrderIndex] = orderState.OrderHeader.Seq;
-            }
 
             if (orderState.OrderStateStatus == OrderStateStatus.Done)
             {
                 existingOrderTarget.OrderTargetStatus = OrderStateStatus.Done;
-                Context.GetPosition(orderState.OrderHeader.OrderId.InstrumentId).OnOrderDone(localOrderIndex);
-                OrderIdAllocator.Free(ref _isOrderActive, orderState.OrderHeader.OrderId);
+                OnOrderDone(orderId);
             }
             else if (orderState.OrderHeader.Seq >= existingOrderTarget.OrderHeader.Seq)
             {
@@ -641,11 +694,11 @@ public abstract class Client
         OrderState?.Invoke(in orderState);
     }
 
-    private Bitset64 _isOrderActive = new Bitset64();
-    // A Create needs one of this client's 64 order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
-    public bool HasFreeOrderSlot => !_isOrderActive.IsFull;
-    // Per local slot: the last seq whose ack RiskLayer applied, so an echoed state is not applied twice.
-    private readonly int[] _ackedSeqs = new int[64];
+    // Where a Create's slot comes from: an algo's from its position's block, a manual one's from its client's (see Spec.md "Order rows").
+    protected abstract bool TryAllocateOrderId(ref OrderId orderId);   // stamps the slot and a new generation; false when every slot is in use
+    protected abstract void OnCreateSent(OrderId orderId);             // the Create went out
+    protected abstract void OnOrderDone(OrderId orderId);              // the order ended, or its Create was refused here: the slot is free
+    protected abstract bool IsRiskEvent(in OrderState orderState);     // whether the RiskLayer has yet to apply this state; never a manual order's
     CMEGetWeightedMessage CMEGetWeightedMessage = new CMEGetWeightedMessage();
 
     public virtual bool OnOrderTarget(ref OrderTarget orderTarget)
@@ -666,7 +719,7 @@ public abstract class Client
         if (sent)
         {
             Targets += 1UL;
-            Instrument instrument = Context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId);
+            Instrument instrument = Context.GetInstrument(Context.GetInstrumentId(orderTarget.OrderHeader.OrderId));
             Context.GetMessageEfficiency(instrument.ProductGroupId).GetRef().Send(orderTarget.OrderTargetAction, instrument.IsFrontMonthOutright, CMEGetWeightedMessage);
             OrderTarget?.Invoke(in orderTarget);
         }
@@ -686,26 +739,24 @@ public abstract class Client
 
         ref OrderId orderId = ref orderTarget.OrderHeader.OrderId;
         orderId.ClientId = _clientId;
-        orderId.StrategyId = StrategyId();
+        orderId.IsManual = StrategyId() != _clientId;
 
-        if (!OrderIdAllocator.TryAllocate(ref _isOrderActive, ref orderId))
+        if (!TryAllocateOrderId(ref orderId))
         {
             Bitset64 orderRejectedReasons = new Bitset64();
             orderRejectedReasons.Set((int)OrderRejectedReason.CantAllocateClientOrderId);
             Reject(in orderTarget, orderRejectedReasons, OrderRejectedSource.Client);
             return false;
         }
-        int localOrderIndex = orderTarget.OrderHeader.OrderId.LocalIndex;
-        _ackedSeqs[localOrderIndex] = 0;
 
         if (Send(ref orderTarget))
         {
-            Context.GetPosition(orderTarget.OrderHeader.OrderId.InstrumentId).OnOrderActive(localOrderIndex);
+            OnCreateSent(orderTarget.OrderHeader.OrderId);
             return true;
         }
         else
         {
-            OrderIdAllocator.Free(ref _isOrderActive, orderTarget.OrderHeader.OrderId);
+            OnOrderDone(orderTarget.OrderHeader.OrderId);
             return false;
         }
     }
@@ -729,7 +780,7 @@ public abstract class Client
         {
             //using Latency latency1 = new Latency((int)CallId.ClientWrite);
             Context.GetOrderTarget(orderTarget.OrderHeader.OrderId).Write(in orderTarget);
-            _socket.Write(Context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in orderTarget);
+            _socket.Write(Context.GetCoreGroupId(orderTarget.OrderHeader.OrderId), in orderTarget);
             return true;
         }
         else
@@ -771,7 +822,7 @@ public abstract class Client
         if (orderRejected.IsDiscarded)
             return;
 
-        _socket.Write(Context.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId).Header.State.CoreGroupId, in orderRejected);
+        _socket.Write(Context.GetCoreGroupId(orderRejected.OrderHeader.OrderId), in orderRejected);
         OrderRejected?.Invoke(in orderRejected);
     }
 
@@ -784,8 +835,11 @@ public abstract class Client
 
         _isDisposed = true;
         // Why: the process's book outlives this client, so it must stop calling this client's RiskLayer
-        foreach (int instrumentId in _positionIds)
-            Context.GetInstrument(instrumentId).TradingStatusUpdateEvent -= RiskLayer.OnTradingStatusUpdate;
+        if (_positionInstrumentIds != null)   // null when the constructor threw before it was made
+        {
+            foreach (int instrumentId in _positionInstrumentIds)
+                Context.GetInstrument(instrumentId).TradingStatusUpdateEvent -= RiskLayer.OnTradingStatusUpdate;
+        }
         _instrumentFeed?.Unsubscribe(this);
         _socket.Close();
         _socket.Dispose();

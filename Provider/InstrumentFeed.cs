@@ -7,87 +7,114 @@ using Tools;
 
 namespace Provider;
 
-/// The market data of one process: one ring reader and one book per subscribed instrument, shared by every algo client of the
-/// process, so an update is read, applied and raised once however many clients subscribe (see Spec.md "One feed per process").
-/// The book is the Instrument of ContextManager.ServerContext, which each algo client's context hands out as its own. Runs on
-/// the strategy thread. Hot path: ReadInstrumentData and RaiseChanged, no allocation; Subscribe and Unsubscribe are startup and
-/// shutdown.
+/// The market data of one process: one ring reader per product group it reads and one book per subscribed instrument, shared by every
+/// algo client of the process, so an update is read, applied and raised once however many clients subscribe (see Spec.md "One feed per
+/// process"). A ring carries its whole group: messages of instruments nobody here subscribed are passed over (see Spec.md "One ring
+/// per product group"). The book is the Instrument of ContextManager.ServerContext, which each algo client's context hands out as its
+/// own. Runs on the strategy thread. Hot path: ReadInstrumentData and RaiseChanged, no allocation; Subscribe and Unsubscribe are
+/// startup and shutdown.
 public sealed class InstrumentFeed
 {
     // A saturated ring must not starve phase 2: what is left waits for the next pass, still coalesced.
-    private const int s_maximumReadsPerInstrumentPerPass = 64;
+    private const int s_maximumReadsPerRingPerPass = 256;
 
-    private readonly ReadOnlySocket?[] _instrumentData;    // per instrument: its broadcast ring's reader; null while no client reads it
-    private readonly Instrument?[] _instruments;           // per instrument: the process's book, set with its reader
-    private readonly Client[][] _clientsByInstrumentId;    // per instrument: the clients that subscribed it
-    private Bitset64 _instrumentIds;                       // the instruments with a reader
-    private Bitset64 _dirtyBooks;                          // set in phase 1, raised and cleared in phase 2 (see Spec.md)
-
-    public InstrumentFeed(int instrumentCapacity)
+    // One product group's ring and how many of its instruments are subscribed here.
+    private sealed class MarketDataRing(string name)
     {
-        _instrumentData = new ReadOnlySocket?[instrumentCapacity];
-        _instruments = new Instrument?[instrumentCapacity];
-        _clientsByInstrumentId = new Client[instrumentCapacity][];
-        Array.Fill(_clientsByInstrumentId, []);
+        public string Name { get; } = name;
+        public ReadOnlySocket ReadOnlySocket { get; } = new(name, SharedMemory.CreateOrOpen(name, SocketChannel.MarketDataRingLength));
+        public int SubscribedInstrumentsCount { get; set; }
     }
 
-    /// Adds client to the instrument's subscribers; the first one opens its ring and seeds the book from the server's. Startup.
+    private MarketDataRing[] _marketDataRings = [];        // the rings read here, one per product group (and exchange channel)
+    private readonly Instrument?[] _instruments;           // per instrument: the process's book; null while no client here reads it
+    private readonly Client[][] _clientsByInstrumentId;    // per instrument: the clients that subscribed it
+    private readonly IdSet _dirtyInstrumentIds;            // the books changed in phase 1, raised and cleared in phase 2 (see Spec.md)
+
+    public InstrumentFeed(int instrumentIdsCapacity)
+    {
+        _instruments = new Instrument?[instrumentIdsCapacity];
+        _clientsByInstrumentId = new Client[instrumentIdsCapacity][];
+        Array.Fill(_clientsByInstrumentId, []);
+        _dirtyInstrumentIds = new IdSet(instrumentIdsCapacity);
+    }
+
+    /// Adds client to the instrument's subscribers; the first one opens its group's ring, unless another instrument of the group has,
+    /// and seeds the book from the server's. Startup.
     public void Subscribe(Client client, Instrument instrument)
     {
+        // Step 1: read here already
         int instrumentId = instrument.InstrumentId;
         _clientsByInstrumentId[instrumentId] = [.. _clientsByInstrumentId[instrumentId], client];
-        if (_instrumentData[instrumentId] != null)
+        if (_instruments[instrumentId] != null)
             return;
 
-        string name = SocketChannel.GetInstrumentDataName(client.ServerName, instrument.Symbol.ToString());
-        ReadOnlySocket reader = new ReadOnlySocket(name, SharedMemory.CreateOrOpen(name, SocketChannel.InstrumentDataChannelLength));
+        // Step 2: its group's ring
+        string name = GetMarketDataRingName(client.ServerName, instrument);
+        MarketDataRing? marketDataRing = Array.Find(_marketDataRings, candidate => candidate.Name == name);
+        if (marketDataRing == null)
+            _marketDataRings = [.. _marketDataRings, marketDataRing = new MarketDataRing(name)];
+        marketDataRing.SubscribedInstrumentsCount++;
 
-        //Drain to protect against Lapping
-        // Why the loop: a message that arrived during the copy may already be in it, so drain and copy again until none did (see Spec.md)
+        // Step 3: the server's book, once every message it holds has been read past. Why the loop: a message of this instrument that arrived
+        // during the copy may already be in it, so read on and copy again until none did; the group's other messages go to their books (see Spec.md)
+        ReadToEnd(marketDataRing.ReadOnlySocket, instrumentId);
         do
         {
-            while (reader.TryRead(out _) == ReadStatus.New) { }
             instrument.MarketByPrice = ContextManager.ServerContext.GetMarketByPrice64(instrumentId).Read();
-        } while (reader.TryRead(out _) == ReadStatus.New);
-        _instrumentData[instrumentId] = reader;
+        } while (ReadToEnd(marketDataRing.ReadOnlySocket, instrumentId));
         _instruments[instrumentId] = instrument;
-        _instrumentIds.Set(instrumentId);
     }
 
-    /// Takes client off every instrument; an instrument no client reads any more closes its ring. Shutdown.
+    private static string GetMarketDataRingName(string serverName, Instrument instrument) =>
+        SocketChannel.GetMarketDataRingName(serverName, instrument.Header.Definition.ProductGroupRoot.ToString(), instrument.Header.Definition.MarketDataChannelId);
+
+    // Reads a ring until nothing is queued, each message applied to its book if it is subscribed; true if one was for this instrument.
+    private bool ReadToEnd(ReadOnlySocket readOnlySocket, int instrumentId)
+    {
+        bool _isInstrumentRead = false;
+        while (readOnlySocket.TryRead(out ReadOnlySpan<byte> bytes) == ReadStatus.New)
+        {
+            _isInstrumentRead |= MemoryMarshal.AsRef<TickHeader>(bytes).InstrumentId == instrumentId;
+            OnInstrumentData(bytes);
+        }
+        return _isInstrumentRead;
+    }
+
+    /// Takes client off every instrument; a ring none of whose instruments is read any more is closed. Shutdown.
     public void Unsubscribe(Client client)
     {
         for (int instrumentId = 0; instrumentId < _clientsByInstrumentId.Length; instrumentId++)
         {
-            Client[] remainingClients = Array.FindAll(_clientsByInstrumentId[instrumentId], subscriber => !ReferenceEquals(subscriber, client));
-            bool isLastSubscriber = remainingClients.Length == 0 && _clientsByInstrumentId[instrumentId].Length > 0;
-            _clientsByInstrumentId[instrumentId] = remainingClients;
-            if (!isLastSubscriber)
+            Client[] clients = _clientsByInstrumentId[instrumentId];
+            if (Array.IndexOf(clients, client) < 0)
                 continue;
-            _instrumentData[instrumentId]!.Dispose();
-            _instrumentData[instrumentId] = null;
-            _instrumentIds.Clear(instrumentId);
+            _clientsByInstrumentId[instrumentId] = Array.FindAll(clients, subscriber => !ReferenceEquals(subscriber, client));
+            if (_clientsByInstrumentId[instrumentId].Length > 0)
+                continue;
+            string name = GetMarketDataRingName(client.ServerName, _instruments[instrumentId]!);
+            _instruments[instrumentId] = null;
+            MarketDataRing marketDataRing = Array.Find(_marketDataRings, candidate => candidate.Name == name)!;
+            if (--marketDataRing.SubscribedInstrumentsCount > 0)
+                continue;
+            _marketDataRings = Array.FindAll(_marketDataRings, candidate => candidate != marketDataRing);
+            marketDataRing.ReadOnlySocket.Dispose();
         }
     }
 
     /// Phase 1 of a pass: folds every queued message of every subscribed instrument into its book and marks the books that changed.
     public void ReadInstrumentData()
     {
-        Bitset64 instrumentIds = _instrumentIds;
-        while (!instrumentIds.IsEmpty)
-        {
-            int instrumentId = instrumentIds.LowestSet;
-            instrumentIds.Clear(instrumentId);
-            ReadInstrumentData(instrumentId);
-        }
+        foreach (MarketDataRing marketDataRing in _marketDataRings)
+            ReadRing(marketDataRing.ReadOnlySocket);
     }
 
     /// Phase 2 of a pass: one callback per book that changed, on its final state.
     public void RaiseChanged()
     {
-        foreach (int instrumentId in _dirtyBooks)
-            _instruments[instrumentId]!.RaiseChanged();
-        _dirtyBooks.ClearAll();
+        foreach (int instrumentId in _dirtyInstrumentIds)
+            _instruments[instrumentId]?.RaiseChanged();   // null when a callback just closed the last client that read it
+        _dirtyInstrumentIds.ClearAll();
     }
 
     // The message a client's next order is stamped as triggered by: each subscriber of the instrument takes this tick's times.
@@ -101,12 +128,10 @@ public sealed class InstrumentFeed
         }
     }
 
-    private void ReadInstrumentData(int instrumentId)
+    private void ReadRing(ReadOnlySocket readOnlySocket)
     {
-        ReadOnlySocket readOnlySocket = _instrumentData[instrumentId]!;
-
         ReadOnlySpan<byte> bytes;
-        for (int reads = 0; reads < s_maximumReadsPerInstrumentPerPass; reads++)
+        for (int reads = 0; reads < s_maximumReadsPerRingPerPass; reads++)
         {
             using (Latency latency = new Latency(CallId.ClientReadData))
             {
@@ -116,13 +141,18 @@ public sealed class InstrumentFeed
                     break;
                 }
             }
-            OnInstrumentData(instrumentId, bytes);
+            OnInstrumentData(bytes);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void OnInstrumentData(int instrumentId, ReadOnlySpan<byte> bytes)
+    private void OnInstrumentData(ReadOnlySpan<byte> bytes)
     {
+        // Why first: most of a group's messages can be for contracts nobody here reads
+        int instrumentId = MemoryMarshal.AsRef<TickHeader>(bytes).InstrumentId;
+        if (_instruments[instrumentId] == null)
+            return;
+
         byte type = bytes[0];
         switch (type)
         {
@@ -166,7 +196,7 @@ public sealed class InstrumentFeed
 
         ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
         instrument.ApplyMarketByPriceDelta(in delta, deltaSpan.Slice(0, delta.SizeOf()));
-        _dirtyBooks.Set(instrumentId);
+        _dirtyInstrumentIds.Set(instrumentId);
     }
 
     private void OnMarketByPrice(int instrumentId, ReadOnlySpan<byte> rsrc)
@@ -186,7 +216,7 @@ public sealed class InstrumentFeed
                 return;
 
             instrument.ApplyMarketByPriceDelta(in mbp, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
         else if (mbp.TickHeader.TickType == TickType.MarketByPriceUpdate)
         {
@@ -200,7 +230,7 @@ public sealed class InstrumentFeed
 
             ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
             instrument.ApplyMarketByPriceDelta(in delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
         else if (mbp.TickHeader.TickType == TickType.MarketByPriceSnapshot)
         {
@@ -221,7 +251,7 @@ public sealed class InstrumentFeed
 
             ref readonly MarketByPrice delta = ref MemoryMarshal.AsRef<MarketByPrice>(deltaSpan);
             instrument.ApplyMarketByPriceDelta(in delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
     }
 }

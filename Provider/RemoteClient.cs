@@ -12,7 +12,7 @@ public interface IManualClient : IDisposable
     int ClientId();
     bool OnOrderTarget(ref OrderTarget orderTarget);
     void OnAllocateInstrument(int instrumentHeaderId);   // the instrument and its data only
-    void OnAllocatePosition(int instrumentHeaderId);     // the instrument, then this client's position in it
+    void OnAllocatePosition(int instrumentHeaderId);     // the instrument, then the principal's position in it for this client to send on
     void OnControlAlgoStatus(in ControlAlgoStatus controlAlgoStatus);
     void OnControlRiskLimit(in ControlRiskLimit controlRiskLimit);
     void OnRiskLimitRequest(in RiskLimitRequest riskLimitRequest);

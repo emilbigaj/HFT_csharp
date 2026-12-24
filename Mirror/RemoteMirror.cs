@@ -73,7 +73,11 @@ public sealed class RemoteMirror : IDisposable
             {
                 SharedArray sharedArray = serverContext.GetSharedArray(arrayId);
                 for (int index = 0; index < sharedArray.Capacity; index++)
-                    sharedArray.Clear(index);
+                {
+                    // Why the check: a table is thousands of rows of which a few were ever written, and clearing one touches its memory
+                    if (!sharedArray.IsEmpty(index))
+                        sharedArray.Clear(index);
+                }
             }
             _pendingServerHeader = newServerHeader;
         }

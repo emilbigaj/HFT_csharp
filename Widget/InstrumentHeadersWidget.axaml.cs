@@ -159,9 +159,8 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
 {
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
-    private Bitset64 _previousInstrumentIds;   // the server's allocated instruments at the last pass; refresh timer thread only
-    private Bitset64 _previousPrincipalInstrumentIds = new Bitset64();   // the principal's instruments at the last pass; refresh timer thread only
-    private Bitset64 _previousPrincipalPositionIds = new Bitset64();     // the principal's positions at the last pass; refresh timer thread only
+    private int _previousInstrumentIdsCount;   // how many instruments the server had in use at the last pass; refresh timer thread only
+    private readonly Dictionary<int, string> _allocatedByInstrumentId = new();   // each one's Allocated text at the last pass, once it was not empty; refresh timer thread only
 
     public string Title { get; private set; } = "Instrument Headers";
     public double DefaultWidth => 900;
@@ -248,7 +247,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
     /// Builds one row per instrument header in the principal, and records the server's allocated instruments as already read.
     private void LoadAllHeaders()
     {
-        _previousInstrumentIds = ContextManager.ServerContext.InstrumentIds;
+        _previousInstrumentIdsCount = ContextManager.ServerContext.ServerHeader.GetReadonlyRef().InstrumentIdsCount;
         foreach (InstrumentHeader instrumentHeader in _context.Primary.EnumerateInstrumentHeaders())
         {
             int instrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
@@ -262,12 +261,11 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
     private void Refresh()
     {
         // Step 1: the newly allocated instruments. Why the server's: every instrument it allocated, not just the principal's, so a GUI's own allocation (on a remote desk too) shows here
-        Bitset64 instrumentIds = ContextManager.ServerContext.InstrumentIds;
-        Bitset64 newInstrumentIds = new Bitset64(instrumentIds.Raw & ~_previousInstrumentIds.Raw);
+        int instrumentIdsCount = ContextManager.ServerContext.ServerHeader.GetReadonlyRef().InstrumentIdsCount;
 
         // Step 2: read each one's header here, apply it on the UI thread
         List<Action> rowUpdates = new();
-        foreach (int instrumentId in newInstrumentIds)
+        for (int instrumentId = _previousInstrumentIdsCount; instrumentId < instrumentIdsCount; instrumentId++)
         {
             // Why the catch: an instrument this principal cannot resolve must not stop the others updating
             try
@@ -283,26 +281,24 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         }
 
         // Step 3: the rows whose instrument or position the principal took or lost since the last pass
-        Bitset64 principalInstrumentIds = _context.Primary.InstrumentIds;
-        Bitset64 principalPositionIds = _context.Primary.PositionIds;
-        Bitset64 changedIds = new Bitset64((principalInstrumentIds.Raw ^ _previousPrincipalInstrumentIds.Raw) | (principalPositionIds.Raw ^ _previousPrincipalPositionIds.Raw));
-        foreach (int instrumentId in changedIds)
+        bool _isAllocatedChanged = false;
+        for (int instrumentId = 0; instrumentId < instrumentIdsCount; instrumentId++)
         {
+            string allocated = _context.Primary.HasPosition(instrumentId) ? "Position" : _context.Primary.HasInstrument(instrumentId) ? "Instrument" : "";
+            if (allocated == _allocatedByInstrumentId.GetValueOrDefault(instrumentId, ""))
+                continue;
+            _allocatedByInstrumentId[instrumentId] = allocated;
+            _isAllocatedChanged = true;
             // Why the catch: as Step 2
             try
             {
                 int instrumentHeaderId = ContextManager.ServerContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
                 if (_headersById.TryGetValue(instrumentHeaderId, out WidgetInstrumentHeader? widgetInstrumentHeader))
-                {
-                    string allocated = principalPositionIds[instrumentId] ? "Position" : principalInstrumentIds[instrumentId] ? "Instrument" : "";
                     rowUpdates.Add(() => widgetInstrumentHeader.UpdateAllocated(allocated));
-                }
             }
             catch { }
         }
-        _previousPrincipalInstrumentIds = principalInstrumentIds;
-        _previousPrincipalPositionIds = principalPositionIds;
-        bool isAllocatedChanged = !changedIds.IsEmpty;
+        bool isAllocatedChanged = _isAllocatedChanged;
 
         if (rowUpdates.Count > 0)
         {
@@ -318,7 +314,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
             });
         }
 
-        _previousInstrumentIds = instrumentIds;
+        _previousInstrumentIdsCount = instrumentIdsCount;
     }
 
     /// Fills the grid's right-click menu: filters and column toggles on a header; allocate, order entry and ladder on a row.
@@ -337,17 +333,19 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
             return;
         }
 
-        // Step 2: allocate, to the GUI client. Why two actions: the instrument alone makes the server open its data feed, so any header can be lit up and laddered from here; a position is what orders and controls on it need. Both idempotent
+        // Step 2: allocate, to the GUI client. Why two actions: the instrument alone makes the server open its data feed, so any header can be lit up and laddered from here; a position is what orders and controls on it need. Both idempotent.
+        // Why the position from a server workspace only: a strategy's is made by the strategy itself, with the order rows it asks for (see Spec.md "Two pools of positions")
+        bool isServerWorkspace = _context.Primary is ServerContext;
         WidgetInstrumentHeader? widgetInstrumentHeader = dataGridHit.RowItem as WidgetInstrumentHeader ?? HeadersGrid.SelectedItem as WidgetInstrumentHeader;
         contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Instrument {widgetInstrumentHeader.Symbol}" : "Allocate Instrument", icon: "",
             () => _context.Manual.OnAllocateInstrument(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
         contextMenu.Items.Add(WidgetMenus.NewMenuItem(widgetInstrumentHeader != null ? $"Allocate Position {widgetInstrumentHeader.Symbol}" : "Allocate Position", icon: "",
-            () => _context.Manual.OnAllocatePosition(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null));
+            () => _context.Manual.OnAllocatePosition(widgetInstrumentHeader!.InstrumentHeaderId), isEnabled: widgetInstrumentHeader != null && isServerWorkspace));
 
         // Step 3: order entry and the ladder. Why only when allocated: the ladder needs the instrument's id in this workspace's principal, an order its position
         int instrumentId = -1;
-        bool isAllocated = widgetInstrumentHeader != null && _context.Primary.TryGetInstrumentId(widgetInstrumentHeader.InstrumentHeaderId, out instrumentId) && _context.Primary.InstrumentIds[instrumentId];
-        bool isPositionAllocated = isAllocated && _context.Primary.PositionIds[instrumentId];
+        bool isAllocated = widgetInstrumentHeader != null && _context.Primary.TryGetInstrumentId(widgetInstrumentHeader.InstrumentHeaderId, out instrumentId);
+        bool isPositionAllocated = isAllocated && _context.Primary.HasPosition(instrumentId);
         contextMenu.Items.Add(new Separator());
         contextMenu.Items.Add(WidgetMenus.NewMenuItem("Create Order", "📝", () => this.AddToHost(SendOrderWidget.NewCreateOrder(_context, _context.Primary.GetInstrument(instrumentId))), isPositionAllocated));
         contextMenu.Items.Add(WidgetMenus.NewOpenLadderMenuItem(this, _context, instrumentId, isAllocated));
