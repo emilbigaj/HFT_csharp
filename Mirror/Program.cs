@@ -9,13 +9,15 @@ using Provider;
 using Socket;
 using Tools;
 
-// Mirror [absolute config path]: runs one end of the remote mirror, configured by that file, or MirrorConfig.json in the working directory (see Spec.md "Remote workspaces")
+// Mirror [--update] [absolute config path]: runs one end of the remote mirror, configured by that file, or MirrorConfig.json in the working directory (see Spec.md "Remote workspaces");
+// --update: a desk's self-update only, which Start.bat runs first (see Spec.md "Self-update")
 Clock.Mode = ClockMode.Realtime;   // Why: a remote desk only ever mirrors a live server (see Spec.md "Remote workspaces"); first, since every console line carries the clock's time
-string mirrorConfigPath = args.Length > 0 ? args[0] : MirrorConfig.s_fileName;
+bool isUpdateRun = args.Length > 0 && args[0] == MirrorUpdater.s_updateArgument;
+string mirrorConfigPath = args.Length > (isUpdateRun ? 1 : 0) ? args[^1] : MirrorConfig.s_fileName;
 MirrorConfig mirrorConfig = MirrorConfig.LoadOrCreate(mirrorConfigPath);
 mirrorConfig.ThrowIfInvalid(mirrorConfigPath);
-// Why first, once valid: the console opens with which end this is and the config this run uses, defaults included
-MirrorConsole.WriteLine($"################### {mirrorConfig.MirrorRole.ToString().ToUpperInvariant()} MIRROR ###################");
+// Why first, once valid: the console opens with which end this is, its build and the config this run uses, defaults included
+MirrorConsole.WriteLine($"################### {mirrorConfig.MirrorRole.ToString().ToUpperInvariant()} MIRROR, build {AppBuild.Number}{(isUpdateRun ? ", update" : "")} ###################");
 MirrorConsole.WriteLine($"{Path.GetFullPath(mirrorConfigPath)}{Environment.NewLine}{Json.Serialize(mirrorConfig)}");
 // Why after the checks: a config that cannot work still shows its error in the console it was started from
 if (!mirrorConfig.IsConsoleVisible)
@@ -30,7 +32,9 @@ LowLatency.PinCurrentThreadToCoreRange(LowLatency.HouseKeepingCores);
 LowLatency.RaiseTimerResolution();
 TcpLinkConnector tcpLinkConnector = new(mirrorConfig.ListenPort, mirrorConfig.IPWhitelist, mirrorConfig.ConnectAddresses);
 
-if (mirrorConfig.MirrorRole == MirrorRole.Local)
+if (isUpdateRun)
+    MirrorUpdater.Update(tcpLinkConnector);
+else if (mirrorConfig.MirrorRole == MirrorRole.Local)
     RunLocal(serverName, tcpLinkConnector);
 else
     MirrorRunner.RunRemote(serverName, tcpLinkConnector, mirrorConfig);

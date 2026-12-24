@@ -74,9 +74,9 @@ public partial class PhoneView : UserControl, IWidgetHost
             _principalName = _serverName;
             _connectAddress = string.Join(", ", mirrorConfig.ConnectAddresses);
 
-            // Step 3: the Mirror's loop, as Mirror.exe runs it on a desk
+            // Step 3: the Mirror's loop, as Mirror.exe runs it on a desk; an app older than the relay takes the relay's build (see Spec.md "Self-update")
             TcpLinkConnector tcpLinkConnector = new(mirrorConfig.ListenPort, mirrorConfig.IPWhitelist, mirrorConfig.ConnectAddresses);
-            LowLatency.StartBackgroundThread("Mirror", () => MirrorRunner.RunRemote(_serverName, tcpLinkConnector, mirrorConfig, s_passIntervalMilliseconds));
+            LowLatency.StartBackgroundThread("Mirror", () => MirrorRunner.RunRemote(_serverName, tcpLinkConnector, mirrorConfig, s_passIntervalMilliseconds, onOlderBuild: PhoneUpdater.StartUpdate));
 
             // Step 4: the GUI's client, once the copy is up; the bar ticks from here, so the first snapshot shows its link's latency
             StatusText.Text = $"connecting to {_connectAddress}…";

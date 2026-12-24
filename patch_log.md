@@ -4,6 +4,44 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-22 — Desks and phones take the build of the end they connect to, from GitHub releases; every box deploy is a release
+
+- Why: the user, to stop copying `HFT.apk` and the desk exes by hand. A desk or phone that is the same build as the end it
+  connects to (the box for a desk and the relay, the relay for a phone), or newer, runs as it is, so test builds still
+  connect. One that is older takes exactly that end's build. The phone's config stays inside the APK ("phone users should
+  never have to put in a config"); a desk's configs stay hand-copied, and its release carries only `Mirror.exe` and
+  `Workspace.exe`. The CME box's own Mirror stays manual. A first version the same day took the newest release at start, read
+  `BuildNumber.txt` through `Update.ps1`, and had the phone import its config through an Import button; all dropped.
+- Build number: `HftBuildNumber` (default 0, `Directory.Build.props`), Unix minutes, as assembly metadata in `Tools`
+  (`AppBuild.Number`) and the phone's version code. `AppBuild` (new, Tools): `Number`, `ReleasesUrl`,
+  `GetRequiredNumber(otherBuildNumber)`, `DownloadReleaseFileAsync`.
+- Wire: `MirrorServerHeader.BuildNumber` (long, appended after `LayoutHash`; the header grows from 313 to 321 bytes), sent
+  by `LocalMirror.Publish`. Both Remote read sites use the new `MirrorServerHeader.FromPacket`, which reads an old Local
+  end's shorter header as build 0, so there is no lockstep. C# only: the Mirror has no C++ port.
+- `MirrorRunner`: `ReadMirrorServerHeader(connector, timeout, out header)` split out of `ReadServerHeader`; `RunRemote` gains
+  `onOlderBuild` and logs an older build before the layout check; one mismatch advice string, `s_layoutMismatchAdvice`, for
+  its message and `RemoteMirror`'s. `MirrorUpdater` (new): `Mirror.exe --update` reads the other end's number (10 s limit)
+  and, when older, downloads that build's `Workspace.exe` then `Mirror.exe` and swaps them in by renaming the running ones
+  to `.old`. `Program`: the `--update` argument; the console's first line shows the build.
+- `Start.bat`: runs `Mirror.exe --update` before starting the Mirror, unless this folder's Mirror runs.
+- Phone: `PhoneUpdater.StartUpdate(build)` (new) downloads that build's `HFT.apk` to the cache and opens Android's install
+  prompt (`REQUEST_INSTALL_PACKAGES`; a `FileProvider` over the cache folder, `Resources/xml/update_paths.xml`);
+  `PhoneView` passes it to `RunRemote`. `Phone.csproj`: version code from the build number.
+- `Publish/RiskDesk/Publish.ps1`: `-BuildNumber` (default: its own Unix minutes) stamped on both exes and the APK;
+  `-Release` runs `gh release create build-<number>` with the APK and the two exes, tagged at GitHub's `main`, the notes
+  naming the local commit. `Publish/CME/PublishAndDeploy.ps1`: the same number for the box's build; once the box has it,
+  runs `Publish.ps1 -BuildNumber <number> -Release` (step 4/4). A failed release leaves the deploy and prints the command to
+  publish it again. A strategy solution has no `Publish\RiskDesk`, so its deploy releases nothing.
+- Tested: a scratch harness (a fake Local end, a local HTTP server as GitHub) for older, newer, equal, an old box's short
+  header, build 0, a missing release (404) and no answer (10 s); the NativeAOT `Mirror.exe` shows the stamped number; the
+  trimmed Android Release keeps it in `Tools.dll` and has version code 29934567, the permission and the config. Desktop and
+  phone build with 0 errors and no new warnings. Not run on a phone, a desk or the box; no release published yet (the
+  GitHub CLI is not installed).
+- Breaks: nothing at once. Rollout: the first build with this needs the new zip on each desk and the new APK on each phone
+  by hand once (the old ones have no updater); after that they follow. The box needs this build's Local Mirror before it
+  sends a number.
+- Docs: Spec.md "Self-update" (new), "The phone" (Config built in, Build) and "Risk desk package" (Start.bat).
+
 ## 2026-12-21 — AlgoState in two cache lines: the order slots in the first, the behaviours and their timestamp in the second
 
 - Why: the user, on 18 reasons in 64-bit sets: not 192 bytes for behaviours that may never happen; "use Bitset32"; put the

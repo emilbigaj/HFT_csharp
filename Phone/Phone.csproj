@@ -11,8 +11,10 @@
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<LangVersion>preview</LangVersion>
 		<ApplicationId>com.bigaj.hft</ApplicationId>
+		<!-- Why the build number: Android installs an update only over a lower version code; 1 for a build Publish.ps1 did not make (see Spec.md "Self-update") -->
 		<ApplicationVersion>1</ApplicationVersion>
-		<ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+		<ApplicationVersion Condition="'$(HftBuildNumber)' != '0'">$(HftBuildNumber)</ApplicationVersion>
+		<ApplicationDisplayVersion>$(ApplicationVersion)</ApplicationDisplayVersion>
 		<AndroidPackageFormat>apk</AndroidPackageFormat>
 		<AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
 		<AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>

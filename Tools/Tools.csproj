@@ -4,6 +4,8 @@
 
 	<ItemGroup>
 		<None Include="Bitset.props" CopyToOutputDirectory="PreserveNewest" />
+		<!-- Read by AppBuild.Number -->
+		<AssemblyMetadata Include="HftBuildNumber" Value="$(HftBuildNumber)" />
 	</ItemGroup>
 
 </Project>

@@ -8,5 +8,9 @@
 		<!-- The Avalonia core and every platform package built in lockstep with it (Desktop, Fluent, Inter in GUI.targets; Android in Phone.csproj):
 		     one number, raised here. The DataGrid and Diagnostics are released apart and keep their own. Phone.csproj fails the build on a mismatch -->
 		<AvaloniaVersion>12.1.5</AvaloniaVersion>
+
+		<!-- This build's number (Tools.AppBuild.Number): the box deploy and Publish.ps1 pass one Unix-minutes number to every build of a
+		     release; any other build is 0, which never updates itself (see Spec.md "Self-update") -->
+		<HftBuildNumber Condition="'$(HftBuildNumber)' == ''">0</HftBuildNumber>
 	</PropertyGroup>
 </Project>

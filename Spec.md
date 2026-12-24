@@ -3015,7 +3015,8 @@ A desk gets the zip it is set up for. It unzips to a
 the box's `x86-64-v4` build stops with an illegal instruction on most desk PCs), Avalonia's three native libraries,
 `Start.bat`, the short guide, and everything in `Publish\RiskDesk\Templates\<template>\`: its `MirrorConfig.json` and
 `WorkspaceConfig.json` and its `Data` folder (the server's folder, and any strategy's, with default layouts).
-- **`Start.bat`**, the double-click: starts this folder's `Mirror.exe` unless one runs from this folder (matched by full
+- **`Start.bat`**, the double-click: unless this folder's `Mirror.exe` runs, first runs `Mirror.exe --update`, which takes
+  the box's build when this desk's is older (see "Self-update"), then starts this folder's `Mirror.exe` unless one runs from this folder (matched by full
   path, so a Mirror run from elsewhere on the same PC does not count), with the folder as its working directory, so it
   reads `MirrorConfig.json` there; then starts `Workspace.exe`. Both can start at once: the Workspace waits for the
   Mirror's copy (`Context.EnsureConnected` retries every second). Closing the Workspace leaves the Mirror running; a
@@ -3136,8 +3137,11 @@ relay: it dials a relay desk (see "Relay") exactly as a desk dials, and to the b
 - **Config built in** (2026-10-27): `Phone/MirrorConfig.json` is an Android asset of the APK, read at start, because every
   phone dials the one relay (the Threadripper, which is always on: `100.86.63.127:27794`) and Android gives a phone's owner
   no way into the app's folder without USB debugging. A phone is admitted by its Tailscale address in the THREADRIPPER
-  template's `RelayIPWhitelist`, so a new phone needs no new APK, and a new relay address needs one for every phone. `Data`
-  (`DirectoriesRoot`) is under the app's external files folder.
+  template's `RelayIPWhitelist`, so a new phone needs no new APK, and a new relay address needs one for every phone, which
+  the self-update delivers (see "Self-update"). `Data` (`DirectoriesRoot`) is under the app's external files folder.
+  Why built in and not imported by hand (2026-12-22, the user): a phone's owner should never have to put in a config; the
+  relay's Tailscale address in the public release is reachable only from inside the tailnet. A hand-imported config (an
+  Import button over Android's file picker) was built that day and dropped.
 - **Names.** `Platform.Name` is the device model (Android reports "localhost" as the machine name), so the phone's GUIs
   are `<principal>_GUI<n>@<model>` (`Client.GetGuiName`), unique beside the relay desk's own.
 - **Pace.** The Mirror and client loops pass every 20 ms (a desk's 1 ms would drain the battery); rows still arrive every
@@ -3147,16 +3151,75 @@ relay: it dials a relay desk (see "Relay") exactly as a desk dials, and to the b
 - **Backgrounding.** Android freezes a backgrounded app: its link falls silent, the relay closes the phone GUI's stand-in
   after 10 s (cancelling its orders, as any GUI's), and on resume the app redials and takes a fresh snapshot. No foreground
   service in this version.
-- **Build.** `Publish\RiskDesk\Publish.ps1` publishes the Release `Staging\HFT.apk` (trimmed, 48 MB) that every phone
-  installs by tapping the file (once allowing "install unknown apps"); a newer one installs over it because every build signs
+- **Build.** `Publish\RiskDesk\Publish.ps1` publishes the Release `Staging\HFT.apk` (trimmed, 48 MB), its version code the
+  build number; a phone installs the first by tapping the file and every later one from the GitHub release (see
+  "Self-update"), once allowing "install unknown apps". A newer one installs over it because every build signs
   with this PC's Android debug key (lose it and phones must uninstall first). `dotnet build Phone\Phone.csproj -f
   net10.0-android` builds a Debug one for adb. Both need the Android workload and SDK; the project is not in
   `HFT.slnx`, so the desktop builds need neither. It references every library explicitly without the Android runtime
   identifiers (`HFT.targets` makes each an executable, which a self-contained app would otherwise rebuild per identifier).
   The APK runs on Mono, not NativeAOT; `Widget` is rooted for the grids' sorting as on a desk. A box deploy that changes
-  any shared array needs a new APK (the layout hash refuses a mismatch, as a desk's does).
+  any shared array needs a new APK (the layout hash refuses a mismatch, as a desk's does), which an app older than the
+  relay takes itself.
 - Not built: a settings page, folder sync, a foreground service, several widgets at once,
   an emulator path (a device over USB).
+
+### Self-update (2026-12-22)
+
+A desk or phone updates itself to the build of the end it connects to, from that build's GitHub release of HFT_csharp
+(`https://github.com/emilbigaj/HFT_csharp/releases/download/build-<number>/<file>`, `AppBuild.ReleasesUrl`), so nobody
+copies a new `HFT.apk` or exes by hand. **The rule:** a Remote compares its own build number with the number in the other
+end's first packet (the box's Local Mirror for a desk and the relay; the relay for a phone). As new or newer: it runs as it
+is, so a test build connects to an older box. Older: it takes exactly the other end's build. A build of 0 on either end (not
+made by `Publish.ps1` or the box deploy) never updates and never makes another end update (`AppBuild.GetRequiredNumber`).
+The layout check still decides whether two builds can share a copy: a newer build that changed a shared array cannot
+connect to a box on the old one (`MirrorRunner.RunRemote` refuses), so testing a layout change needs the box, or a test
+server, on that build. Why the other end's build and not the newest release: a release made before the box runs it would
+otherwise strand every desk and phone that starts (user, 2026-12-22, after a first version that took the newest).
+- **The build number** (`AppBuild.Number`): Unix time in minutes (about 29.9 million in 2026-12), so it rises with every
+  build and fits an Android version code (at most 2.1 billion). One MSBuild property, `HftBuildNumber` (default 0 in
+  `Directory.Build.props`), written into `Tools` as assembly metadata (kept by NativeAOT and by the Android trimmer,
+  checked 2026-12-22), and the phone's `ApplicationVersion` and `ApplicationDisplayVersion` (1 when 0). Every Mirror
+  console opens with it (`REMOTE MIRROR, build <number>`).
+- **The wire:** `MirrorServerHeader.BuildNumber`, the Local end's `AppBuild.Number`, appended after `LayoutHash`. A Remote
+  reads the header with `MirrorServerHeader.FromPacket`, which reads a shorter header from a Local end built before the
+  field as build 0, so neither end needs a lockstep deploy for it. A relay's Local end sends the relay's own build, which
+  already matches or exceeds the box's.
+- **Publishing: every box deploy is a release.** `Publish\CME\PublishAndDeploy.ps1` picks the number, builds the box with
+  it (`/p:HftBuildNumber`), and only once the box has the build (rsync and snapshot done) runs
+  `Publish\RiskDesk\Publish.ps1 -BuildNumber <number> -Release` on this PC. That builds the desk exes and the APK with the
+  same number and runs `gh release create build-<number>` with `HFT.apk`, `Mirror.exe` and `Workspace.exe`, tagged at
+  GitHub's `main`; the notes name the local commit and whether the tree had uncommitted changes, since a deploy may come
+  before its commit is pushed. The box never talks to GitHub. A strategy solution deployed with the same script has no
+  `Publish\RiskDesk` and releases nothing. A failed release does not undo the deploy: the script says so
+  and prints the command to publish it again. It needs the GitHub CLI, signed in (`winget install GitHub.cli`,
+  `gh auth login`). `Publish.ps1` alone picks its own number and, without `-Release`, sends nothing.
+- **What the box reports** is the build of its running Local Mirror, which stays manual (swapping it drops every desk's
+  link and cancels the orders placed from those screens). After a deploy it reports the old number until that Mirror is
+  restarted, so desks and phones move only then.
+- **A desk** (`MirrorUpdater`, run by `Start.bat` as `Mirror.exe --update` when this folder's Mirror is not running): dials
+  the end `MirrorConfig.json` names, reads its first packet and, when this build is older, downloads that build's
+  `Workspace.exe` then `Mirror.exe` beside the running ones (`.download`), then swaps them in by renaming each old exe to
+  `.old` (Windows lets a running exe be renamed, not overwritten). `Mirror.exe` goes last because its number decides, so a
+  swap that fails halfway is tried again at the next start. To the box this is a desk session that opens and closes within
+  seconds, with no GUI and no order. It changes nothing, and the desk starts as it is, when no end answers within 10 s,
+  when the build has no release (404), or when a download or swap fails. A running desk never updates mid-session: it moves
+  at its next `Start.bat`, and the layout check stops it meanwhile if the layout changed. The `.old` files stay until the
+  next update replaces them. Tested 2026-12-22 in a scratch harness (a fake Local end, a local HTTP server as GitHub):
+  older takes the build, newer, equal, an old box's short header and build 0 run as they are, a missing release changes
+  nothing, no answer starts after 10 s; and on the NativeAOT exe (the console line shows the stamped number).
+- **What a desk update does not carry:** `Start.bat`, the configs, `Data`, the guide and Avalonia's three native libraries
+  ship only in the package zip. An Avalonia upgrade that changes those libraries needs the new zip on every desk by hand.
+- **The phone** (`PhoneUpdater.StartUpdate`, which `MirrorRunner.RunRemote` calls through `onOlderBuild` when the app is
+  older than the relay): downloads that build's `HFT.apk` into the cache folder as `HFT-<number>.apk` (once per build, so
+  an install put off is offered again at the next start without a second download; other builds' APKs are deleted then)
+  and opens Android's install prompt through a `FileProvider` (`com.bigaj.hft.updates`, the cache folder only;
+  `REQUEST_INSTALL_PACKAGES` in the manifest). The first time, Android asks the owner to allow installs from the app. The
+  APK carries its config, so the tap is all the owner does. Installing ends the app, and with it the phone GUI's session, so
+  its working orders are cancelled as on any close. A failure is written to the console and the app runs on. Accepted
+  residual: the APK of the build now installed stays in the cache until the next update or until Android clears the cache.
+- **A private repo** would need a read-only token in both updaters (GitHub serves a private release's files only to an
+  authenticated request); not built, since the repo is public.
 
 ### Setting up a remote desk
 

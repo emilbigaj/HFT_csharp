@@ -31,6 +31,15 @@ public struct MirrorServerHeader()
     public Header<MirrorPacketType> Header = new(MirrorPacketType.ServerHeader);
     public ServerHeader ServerHeader;   // ServerName relative to the root, as names travel
     public uint LayoutHash;             // the Local end's Context.GetLayoutHash(): a Remote whose own differs refuses to start
+    public long BuildNumber;            // the Local end's AppBuild.Number (0: not a published build): an older Remote takes this build (see Spec.md "Self-update")
+
+    /// The header this packet carries. A Local end built before BuildNumber sends a shorter one, read with BuildNumber 0 (no update).
+    public static MirrorServerHeader FromPacket(ReadOnlySpan<byte> packet)
+    {
+        MirrorServerHeader mirrorServerHeader = new();
+        packet[..Math.Min(packet.Length, Unsafe.SizeOf<MirrorServerHeader>())].CopyTo(MemoryMarshal.AsBytes(new Span<MirrorServerHeader>(ref mirrorServerHeader)));
+        return mirrorServerHeader;
+    }
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]

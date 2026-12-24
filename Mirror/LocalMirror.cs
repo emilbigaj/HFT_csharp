@@ -112,7 +112,7 @@ public sealed class LocalMirror
         _publishTimestamp = Timestamp.StopwatchNow;
         _serverContext.ServerHeader.TryRead(out ServerHeader serverHeader);
         serverHeader.ServerName = MirrorPacket.RewriteName(serverHeader.ServerName, isTravelling: true);
-        MirrorServerHeader mirrorServerHeader = new() { ServerHeader = serverHeader, LayoutHash = _serverContext.GetLayoutHash() };
+        MirrorServerHeader mirrorServerHeader = new() { ServerHeader = serverHeader, LayoutHash = _serverContext.GetLayoutHash(), BuildNumber = AppBuild.Number };
         ReadOnlySpan<byte> serverHeaderPacket = MemoryMarshal.AsBytes(new ReadOnlySpan<MirrorServerHeader>(in mirrorServerHeader));
         foreach (MirrorSession mirrorSession in _mirrorSessions)
             mirrorSession.TcpLink.Write(serverHeaderPacket);

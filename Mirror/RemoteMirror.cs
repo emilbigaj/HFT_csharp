@@ -152,13 +152,13 @@ public sealed class RemoteMirror : IDisposable
             {
                 case MirrorPacketType.ServerHeader:
                 {
-                    MirrorServerHeader mirrorServerHeader = MemoryMarshal.Read<MirrorServerHeader>(packet);
+                    MirrorServerHeader mirrorServerHeader = MirrorServerHeader.FromPacket(packet);
                     ServerHeader serverHeader = mirrorServerHeader.ServerHeader;
                     serverHeader.ServerName = MirrorPacket.RewriteName(serverHeader.ServerName, isTravelling: false);
 
                     // Why every header: rows are tagged by array number, so a Local end of another build would put them in the wrong arrays
                     if (mirrorServerHeader.LayoutHash != _layoutHash)
-                        StopDesk($"the CME box's array layout is {mirrorServerHeader.LayoutHash:X8}, this desk's is {_layoutHash:X8}; deploy the same build to both ends");
+                        StopDesk($"the CME box's array layout is {mirrorServerHeader.LayoutHash:X8}, this desk's is {_layoutHash:X8}; {MirrorRunner.s_layoutMismatchAdvice}");
 
                     // Why only the server's process: a Local end restarted over the same server is a link drop; the rest of the link is the new server's (see Spec.md "Remote workspaces")
                     if (serverHeader.ServerProcessId != _serverProcessId)

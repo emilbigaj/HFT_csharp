@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -13,13 +14,24 @@ namespace Mirror;
 /// GUI, over in-process memory). Cold path.
 public static class MirrorRunner
 {
+    public const string s_layoutMismatchAdvice = "deploy the same build to both ends (a desk older than the box takes the box's build when Start.bat next starts it, a phone older than the relay when the app next connects)";
+
     // Where people sit: keeps a copy of the server that local Workspaces attach to, and, as a relay, serves it to further Remotes.
-    public static void RunRemote(FileSystemPath serverName, TcpLinkConnector tcpLinkConnector, MirrorConfig mirrorConfig, int passIntervalMilliseconds = 1)
+    // onOlderBuild: called with the other end's build number when this build is older (the phone's update); a desk updates at its next Start.bat.
+    public static void RunRemote(FileSystemPath serverName, TcpLinkConnector tcpLinkConnector, MirrorConfig mirrorConfig, int passIntervalMilliseconds = 1, Action<long>? onOlderBuild = null)
     {
         // Step 1: the first link's first packet is the trading server's header; posted here, it sizes the copy
         tcpLinkConnector.Start();
         LetterBox<ServerHeader> serverHeaderBox = new(serverName / "ServerHeader", Access.Write);
-        TcpLink tcpLink = ReadServerHeader(serverName, tcpLinkConnector, out ServerHeader serverHeader, out uint localLayoutHash);
+        TcpLink tcpLink = ReadServerHeader(serverName, tcpLinkConnector, out ServerHeader serverHeader, out MirrorServerHeader mirrorServerHeader);
+        uint localLayoutHash = mirrorServerHeader.LayoutHash;
+        // Why before the layout check: an older build is what a changed layout most often means, and the update is its cure (see Spec.md "Self-update")
+        long requiredBuildNumber = AppBuild.GetRequiredNumber(mirrorServerHeader.BuildNumber);
+        if (requiredBuildNumber != 0)
+        {
+            MirrorConsole.WriteLine($"Mirror.RunRemote: this build is {AppBuild.Number}, older than the other end's {requiredBuildNumber}, which it takes at its next start");
+            onOlderBuild?.Invoke(requiredBuildNumber);
+        }
         // Why reuse: Workspaces still open from the last Remote keep its copy, header posted; it is rebuilt as on a server restart, and they rebuild on this Remote (see Spec.md "Remote workspaces")
         bool isCopyReused = !serverHeaderBox.TryStore(in serverHeader);
         ServerContext serverContext = new(serverName, Access.Write);
@@ -32,7 +44,7 @@ public static class MirrorRunner
         if (localLayoutHash != serverContext.GetLayoutHash())
             throw new InvalidDataException(isCopyReused
                 ? $"Mirror.RunRemote: the CME box's array layout is {localLayoutHash:X8}, the copy this desk's open Workspaces still map is {serverContext.GetLayoutHash():X8}, must match; the server's sizes or the build changed: close the Workspaces, then start the Mirror again"
-                : $"Mirror.RunRemote: the CME box's array layout is {localLayoutHash:X8}, this desk's is {serverContext.GetLayoutHash():X8}, must match; deploy the same build to both ends");
+                : $"Mirror.RunRemote: the CME box's array layout is {localLayoutHash:X8}, this desk's is {serverContext.GetLayoutHash():X8}, must match; {s_layoutMismatchAdvice}");
         if (isCopyReused)
             MirrorConsole.WriteLine("Mirror.RunRemote: Workspaces from the last run are still open; the copy is rebuilt and they rebuild themselves");
 
@@ -107,17 +119,31 @@ public static class MirrorRunner
     }
 
     // Waits for a link and its first packet, the server header, and checks it is the configured server; returns the link, the
-    // header with this desk's names, and the Local end's layout hash.
-    private static TcpLink ReadServerHeader(FileSystemPath serverName, TcpLinkConnector tcpLinkConnector, out ServerHeader serverHeader, out uint localLayoutHash)
+    // header with this desk's names, and the header as it travelled (the Local end's layout hash and build number).
+    private static TcpLink ReadServerHeader(FileSystemPath serverName, TcpLinkConnector tcpLinkConnector, out ServerHeader serverHeader, out MirrorServerHeader mirrorServerHeader)
     {
-        while (true)
+        TcpLink tcpLink = ReadMirrorServerHeader(tcpLinkConnector, TimeSpan.MaxValue, out mirrorServerHeader)!;
+        serverHeader = mirrorServerHeader.ServerHeader;
+        serverHeader.ServerName = MirrorPacket.RewriteName(serverHeader.ServerName, isTravelling: false);
+        FileSystemPath mirroredServerName = serverHeader.ServerName.ToString();
+        if (mirroredServerName != serverName)
+            throw new InvalidDataException($"Mirror.ReadServerHeader: the Local end serves {mirroredServerName}; this Remote is configured for {serverName} (ServerName must match)");
+        return tcpLink;
+    }
+
+    /// Waits up to timeout for a link and its first packet, the server header. Returns the link and the header as it travelled, or
+    /// null when no link brought one in time.
+    public static TcpLink? ReadMirrorServerHeader(TcpLinkConnector tcpLinkConnector, TimeSpan timeout, out MirrorServerHeader mirrorServerHeader)
+    {
+        long startTimestamp = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(startTimestamp) < timeout)
         {
             if (!tcpLinkConnector.TryTakeNewLink(out TcpLink? tcpLink))
             {
                 Thread.Sleep(10);
                 continue;
             }
-            while (tcpLink.IsConnected)
+            while (tcpLink.IsConnected && Stopwatch.GetElapsedTime(startTimestamp) < timeout)
             {
                 if (!tcpLink.TryRead(out Span<byte> packet))
                 {
@@ -125,16 +151,13 @@ public static class MirrorRunner
                     continue;
                 }
                 if ((MirrorPacketType)packet[0] != MirrorPacketType.ServerHeader)
-                    throw new InvalidDataException("Mirror.ReadServerHeader: a mirror link must start with the server header");
-                serverHeader = MemoryMarshal.Read<MirrorServerHeader>(packet).ServerHeader;
-                localLayoutHash = MemoryMarshal.Read<MirrorServerHeader>(packet).LayoutHash;
-                serverHeader.ServerName = MirrorPacket.RewriteName(serverHeader.ServerName, isTravelling: false);
-                FileSystemPath mirroredServerName = serverHeader.ServerName.ToString();
-                if (mirroredServerName != serverName)
-                    throw new InvalidDataException($"Mirror.ReadServerHeader: the Local end serves {mirroredServerName}; this Remote is configured for {serverName} (ServerName must match)");
+                    throw new InvalidDataException("Mirror.ReadMirrorServerHeader: a mirror link must start with the server header");
+                mirrorServerHeader = MirrorServerHeader.FromPacket(packet);
                 return tcpLink;
             }
             tcpLink.Dispose();
         }
+        mirrorServerHeader = new();
+        return null;
     }
 }
