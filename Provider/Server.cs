@@ -663,7 +663,10 @@ public class Server : IDisposable
 
         bool isValid = _riskLayer.ValidateOrder(in orderTarget, out Bitset64 orderRejectedReasons);
 
-        if (orderTarget.OrderTargetAction == OrderTargetAction.Create)
+        bool isCreate = orderTarget.OrderTargetAction == OrderTargetAction.Create;
+        // Why: a create refused over its row (another order is live there, or it is another position's) must write nothing in it (see Spec.md "Order rows")
+        bool isRowFree = orderState.OrderStateStatus != OrderStateStatus.Active && !orderRejectedReasons.Overlaps(Execution.OrderRejected.OrderRowNotOwned);
+        if (isCreate && isRowFree)
         {
             ref readonly MarketByPrice64 mbp64 = ref _serverContext.GetMarketByPrice64(_serverContext.GetInstrumentId(orderTarget.OrderHeader.OrderId)).GetReadonlyRef();
             int quantityAhead = orderTarget.OrderProfile.Side == Side.Buy ? mbp64.Bids.GetQuantity(orderTarget.OrderProfile.Ticks) : mbp64.Asks.GetQuantity(orderTarget.OrderProfile.Ticks);
@@ -683,7 +686,10 @@ public class Server : IDisposable
         {
             orderTarget.NewOrderRejected(orderRejectedReasons, OrderRejectedSource.Server, out OrderRejected orderRejected);
             orderRejected.OrderHeader.NicTimestamp = Clock.Now;   // Why: the server's own refusal is made now; the header it copied carries the client's send time
-            OnOrderRejected(ref orderRejected, "Rejected by Server Risk Layer");
+            if (isCreate && !isRowFree)
+                Reject(in orderRejected, "Rejected by Server Risk Layer");   // Why: OnOrderRejected answers for the order in the row, and this one has none
+            else
+                OnOrderRejected(ref orderRejected, "Rejected by Server Risk Layer");
         }
     }
 

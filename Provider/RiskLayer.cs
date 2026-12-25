@@ -84,6 +84,8 @@ public class RiskLayer
         ref readonly PositionHeader positionHeader = ref _context.GetPositionHeader(orderId).GetReadonlyRef();
         if (orderId.IsAlgoOrder() && positionHeader.StrategyId != orderId.ClientId)
             orderRejectedReasons.Set((int)OrderRejectedReason.StrategyIdIsWrong);
+        if (orderId.IsAlgoOrder() && orderId.LocalArrayIndex >= positionHeader.OrderRowCount)   // Why: past its block is another position's row
+            orderRejectedReasons.Set((int)OrderRejectedReason.ClientOrderIdIsWrong);
 
         Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
         if (!MaySend(instrument.Header.State.TradingStatus, venue, OrderTargetAction.Create))

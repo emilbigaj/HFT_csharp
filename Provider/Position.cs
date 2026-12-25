@@ -106,11 +106,12 @@ public sealed class Position
     // A Create needs one of the position's order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
     public bool HasFreeOrderSlot => (uint)_algoState.IsOrderActive.LowestClear < (uint)OrderRowCount;
 
-    // Takes the lowest free slot of the position's block and stamps it with a new generation into the order's id; false when all are
-    // in use. Hot path, strategy thread: no allocation.
+    // Makes the order's id one of this position's: its lowest free slot, with a new generation; false when all are in use. Hot path,
+    // strategy thread: no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryAllocateOrderId(ref OrderId orderId)
     {
+        orderId = _positionOrderId;   // Why: an id copied from another strategy's order would stop that strategy when refused (see Spec.md "Order ids")
         if (!OrderIdAllocator.TryAllocate(ref _algoState.IsOrderActive, OrderRowCount, ref orderId))
             return false;
         _ackedSeqs[orderId.LocalArrayIndex] = 0;

@@ -2651,6 +2651,19 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
   `GetOrderId(slot)`; order slots and acked seqs live on the position, a manual client's on the client. `Algo.Target` throws past the
   position's rows.
 
+- **Added 2026-12-25, after the first port (MUST PORT; behaviour only, no layout change):**
+  - `Position::TryAllocateOrderId` first sets the order's id to the position's own template (position, sender, not manual), then
+    takes the slot and generation. The caller's id is not used.
+  - `RiskLayer::ValidatePosition`, for an algo order, after the `StrategyIdIsWrong` check: `localArrayIndex >= OrderRowCount` sets
+    `ClientOrderIdIsWrong`. Client and server both.
+  - `OrderRejected::OrderRowNotOwned` = `StrategyIdIsWrong | ClientOrderIdIsWrong` (bits 11 and 13).
+  - `Server::OnOrderTarget`: `isCreate` = action is Create; `isRowFree` = the state row is not Active and the reasons do not overlap
+    `OrderRowNotOwned`, both read after `ValidateOrder` and before any write. Write and publish InFlight only when `isCreate && isRowFree`. On
+    a refusal, `isCreate && !isRowFree` calls `Reject` (the reject alone, and the algo's stop); everything else calls `OnOrderRejected`
+    as before.
+  - Skipping the write only when the row is Active is not enough: an out-of-block create into an idle row left it Active for good
+    whenever the target row was not that order's, and the slot's owner could never use it.
+
 ### P97. MUST PORT, LOCKSTEP: one market-data ring per product group and channel (C# `Provider/Server.cs`, `Provider/InstrumentFeed.cs`, `Socket/Socket.cs`)
 
 - Ring name `{serverName}_{ProductGroupRoot}_{MarketDataChannelId}_data`, 16 MB (`SocketChannel.MarketDataRingLength`). Every
@@ -2662,6 +2675,10 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - Readers skip messages of instruments they did not subscribe, and subscribe on a ring already being read as Spec.md "One ring per
   product group" says: apply what is drained to its own books, copy, read on, and copy again if the new instrument was in it.
 - Measured worst second, in ring bytes: NQ 2.6 MB (payrolls 2026-12-04), ES 1.8 MB (Fed day 2026-10-28).
+- **Added 2026-12-25 (MUST PORT):** `InstrumentFeed::Subscribe` throws while `ReadInstrumentData` or `RaiseChanged` runs (`_isInPass`, set at the
+  start of each and cleared at its end), before it changes anything: it would read the ring on, over the message the callback was
+  called for. Message: `InstrumentFeed.Subscribe: {symbol} asked for inside a market-data callback, must be asked for at startup or
+  from a timer; move the GetInstrument out of the callback`.
 
 ### P98. MUST PORT, LOCKSTEP: records begin with their symbol and strategy (C# `Logging/LoggingServer.cs`, readers in `Widget`)
 

@@ -4,6 +4,26 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-25 — Three ways an order id or a subscribe could hurt another strategy, closed
+
+- Why: found by the C++ port of P96 and P97; reproduced here before fixing. All three came with, or got worse through, position
+  ids and shared rings; no strategy is known to do any of them.
+- **An algo's new order always goes out on its own position** (`Position.TryAllocateOrderId`). Before: S2 sending from an id of
+  S1's position was refused, and the refusal stopped S1.
+- **`InstrumentFeed.Subscribe` throws inside a market-data callback.** Before: it read the shared ring on, over the message the
+  callback was called for; in the test the strategy crashed. A roll belongs in a timer.
+- **A create writes only in its own position's order rows, and never over a live order** (`Server.OnOrderTarget`,
+  `RiskLayer.ValidatePosition`, `OrderRejected.OrderRowNotOwned`). Before: a refused create took over another strategy's live row, whose
+  fill then threw and was not booked. Refused this way, the sender gets the reject alone. This reverses the earlier decision to
+  rely on clients behaving: with rows in one shared table, one client's wrong slot is another strategy's order.
+- Tested: a scratch harness (`fixtest`) sends each wrong id and subscribe on purpose: the bugs show on the old code, every check
+  passes on the new. The live-mode harness (three phases) passes; a day's ZC backtest, outright and spread, is byte-identical
+  (144,890 and 1,492 events).
+- Hot path: an 8-byte copy per create on the client, a few compares per create on the server, two flag writes per pass of the feed.
+  Six alternating runs: no step slower, 0 B.
+- Not changed: an id that names no position at all still throws in the server (`ThrowIfInstrumentIdOutOfRange`), as before.
+- C++: P96 and P97 have the additions; no layout changes.
+
 ## 2026-12-25 — Positions have ids of their own; any number of instruments; one market-data ring per product group
 
 - Why: the user, 2026-12-17: a server could use 64 instruments (a `Bitset64`); grain spreads alone are 3,374, stocks and options

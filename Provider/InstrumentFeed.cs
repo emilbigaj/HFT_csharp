@@ -30,6 +30,7 @@ public sealed class InstrumentFeed
     private readonly Instrument?[] _instruments;           // per instrument: the process's book; null while no client here reads it
     private readonly Client[][] _clientsByInstrumentId;    // per instrument: the clients that subscribed it
     private readonly IdSet _dirtyInstrumentIds;            // the books changed in phase 1, raised and cleared in phase 2 (see Spec.md)
+    private bool _isInPass;                                // true while phase 1 or 2 runs, which is when strategies are called back
 
     public InstrumentFeed(int instrumentIdsCapacity)
     {
@@ -40,9 +41,13 @@ public sealed class InstrumentFeed
     }
 
     /// Adds client to the instrument's subscribers; the first one opens its group's ring, unless another instrument of the group has,
-    /// and seeds the book from the server's. Startup.
+    /// and seeds the book from the server's. Startup, or between passes (a timer); throws inside a market-data callback.
     public void Subscribe(Client client, Instrument instrument)
     {
+        // Why: it reads the ring on, over the message the callback was called for (see Spec.md "One ring per product group")
+        if (_isInPass)
+            throw new InvalidOperationException($"InstrumentFeed.Subscribe: {instrument.Symbol} asked for inside a market-data callback, must be asked for at startup or from a timer; move the GetInstrument out of the callback");
+
         // Step 1: read here already
         int instrumentId = instrument.InstrumentId;
         _clientsByInstrumentId[instrumentId] = [.. _clientsByInstrumentId[instrumentId], client];
@@ -105,16 +110,20 @@ public sealed class InstrumentFeed
     /// Phase 1 of a pass: folds every queued message of every subscribed instrument into its book and marks the books that changed.
     public void ReadInstrumentData()
     {
+        _isInPass = true;
         foreach (MarketDataRing marketDataRing in _marketDataRings)
             ReadRing(marketDataRing.ReadOnlySocket);
+        _isInPass = false;
     }
 
     /// Phase 2 of a pass: one callback per book that changed, on its final state.
     public void RaiseChanged()
     {
+        _isInPass = true;
         foreach (int instrumentId in _dirtyInstrumentIds)
             _instruments[instrumentId]?.RaiseChanged();   // null when a callback just closed the last client that read it
         _dirtyInstrumentIds.ClearAll();
+        _isInPass = false;
     }
 
     // The message a client's next order is stamped as triggered by: each subscriber of the instrument takes this tick's times.

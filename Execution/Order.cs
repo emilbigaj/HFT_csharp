@@ -232,6 +232,10 @@ public struct OrderRejected()
         | 1UL << (int)OrderRejectedReason.AlgoIsStopped | 1UL << (int)OrderRejectedReason.TooManyOrdersPerSecond | 1UL << (int)OrderRejectedReason.TooManyActiveTargets
         | 1UL << (int)OrderRejectedReason.NotInSessionInFlight | 1UL << (int)OrderRejectedReason.PositionNotReduced;
     public static Bitset64 OrderDiscarded => new Bitset64(s_orderDiscardedMask);
+
+    // The refusals of a create whose id names an order row that is not its sender's position's (see Spec.md "Order rows").
+    private const ulong s_orderRowNotOwnedMask = 1UL << (int)OrderRejectedReason.StrategyIdIsWrong | 1UL << (int)OrderRejectedReason.ClientOrderIdIsWrong;
+    public static Bitset64 OrderRowNotOwned => new Bitset64(s_orderRowNotOwnedMask);
 }
 
 

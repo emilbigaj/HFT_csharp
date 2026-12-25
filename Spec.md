@@ -88,6 +88,9 @@ position was found by client id × instrument id. The design's ten points were a
 - A **template** id (generation 0) names a sender and a position. Controls carry one (`ControlAlgoStatus`,
   `ControlRiskLimit`, `RiskLimitRequest`, and two in `ControlTransferPosition`), as `PositionOrderTarget` always did, so the
   CoreGroup thread never searches for the row.
+- **An algo's new order always goes out on its sender's own position** (`Position.TryAllocateOrderId`), whatever id it was built
+  from: only the slot and generation are new, the rest is the position's template. Without that, an id copied from another
+  strategy's order is refused `StrategyIdIsWrong`, and the refusal stops the strategy whose position the id names: the wrong one.
 - A spread's **leg fill** carries its order's id with the leg's position in it (`OrderId.NewLegOrderId`). `IsSameOrder`
   compares everything but the position. Its slot is the spread order's: a leg fill never names a leg's order row.
 - CME iLink 3's `OrderRequestID` is the id's low 32 bits and a 31-bit counter; all ones means cancel everything. The
@@ -106,6 +109,12 @@ position was found by client id × instrument id. The design's ten points were a
 - **Too many.** `Algo.Target` and `TryTarget` throw when given more targets than the position has rows, naming the number to
   ask for. A create with no free slot is refused `CantAllocateClientOrderId`; `TryTarget` sees it first
   (`Position.HasFreeOrderSlot`).
+- **A create writes only in its own position's block, and never over a live order** (`Server.OnOrderTarget`). A slot past the
+  block is refused `ClientOrderIdIsWrong` (`RiskLayer.ValidatePosition`). A create refused for its row, because another order is live
+  there or the row is not its sender's (`OrderRejected.OrderRowNotOwned`), writes nothing in it: the sender gets the reject alone,
+  with no InFlight and no Done. Example: S1 has rows 0 to 7, S2 8 to 15 with a live order in 8; an id of S1's with slot 8 is
+  row 8. Until this guard, S2's row became the refused order's: its fill threw `unknown clientOrderId` and was not booked, its
+  cancel was refused, and its reservation stayed for good. The C# client cannot send such an id; one that builds ids by hand can.
 - **Close-out** of a gone client is its manual block, then the block of each position it holds. `Server.CancelAlgoOrders`
   reads only the blocks a switch governs; `Context.EnumerateOrders` the manual rows and then each governed block.
 - **The Mirror** reads the algo rows in use now or at its last pass (`AlgoState.IsOrderActive`), and of the tables above only
@@ -127,6 +136,10 @@ position was found by client id × instrument id. The design's ten points were a
 - **Subscribing on a ring already being read** (`InstrumentFeed.Subscribe`): read it to its end, each message to its own
   book; copy the new instrument's book; read on, and copy again if one of the messages was the new instrument's. Tested with
   a writer going flat out: 30 contracts subscribed while 60 were written all ended with the server's books.
+- **Not inside a market-data callback.** `Subscribe` throws while a pass runs (`ReadInstrumentData`, `RaiseChanged`). A callback is
+  called for a message in the reader's one buffer; subscribing reads the ring on, over that message, and the feed then finishes
+  the trade with another message's bytes (in the test, that crashed the strategy). In a book callback it can lose another
+  contract's change. Ask for instruments at startup or from a timer; a roll belongs in a timer.
 - **Length.** A reader never notices being lapped, so a ring must hold what a stalled reader can miss. Measured through the
   backtest's server, in ring bytes, the worst one second: ES 1.8 MB (Fed day 2026-10-28) and 1.6 MB (payrolls 2026-12-04),
   NQ 2.6 MB (payrolls), micros 0.8 MB. The ring is 16 MB: six seconds of NQ's worst.
@@ -1706,10 +1719,9 @@ So the server owns it. `Server.OnOrderRejected` is the entry point for every ref
 exchange's (the adapter calls it) and the server's own (`OnOrderTarget` calls it when `ValidateOrder`
 refuses, after writing and publishing the Create's InFlight row, so a server- and an
 exchange-refused Create send the client the same sequence: InFlight, Done/Rejected, reject).
-`OnOrderTarget` does not check the slot is free: a Create for a slot whose order is still live
-(`OrderIndexIsBusy`) is refused by the client's own `ValidateCreate` against the same row, and the
-platform relies on clients behaving. If one ever reached the server it would overwrite the live
-order's row and release its reservation. For a refused Create it
+A Create refused for its row (another order is live there, or the row is not its sender's) is the
+one exception: it has no row, so `OnOrderTarget` sends the reject alone (see "Order rows"; until
+2026-12-25 the server relied on clients never sending one). For any other refused Create it
 publishes a `Done`/`Rejected` state through
 `OnOrderState` before the reject: `WriteOrderState` merges it into the InFlight row (keeping
 `TimeInForce` and the queue fields), `RiskLayer.OnOrderState` releases everything the order holds,
