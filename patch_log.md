@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — Strategy source on private GitHub repos, pushed by every deploy
+
+- Why: no PRODUCTION folder was in git; their history was backup folders and the box's build copies.
+- Eight private repos, one per folder: Dairy, Equity, Forex, Grains, Livestock, Metals, Mock, Template. Source only.
+- `PublishAndDeploy.ps1`: for a strategy solution with a `.git`, commits the folder before the build and, once the box has it, tags
+  `build-<number>` and pushes, after asking GitHub that the repo is private. HFT's own deploy is unchanged.
+- Tested with the build and the box faked (Spec.md "Strategy source on GitHub"); no real deploy has run with it yet.
+- Not covered: Grains and Livestock reference `PRODUCTION_SpreadLadder`, which has no repo.
+
 ## 2026-12-28 — A spread's row is charged its legs' fees
 
 - Why: the header of a spread took its root's fees file as if a spread were one contract, so its row showed half a calendar's fees

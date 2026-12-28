@@ -3284,7 +3284,7 @@ otherwise strand every desk and phone that starts (user, 2026-12-22, after a fir
   same number and runs `gh release create build-<number>` with `HFT.apk`, `Mirror.exe` and `Workspace.exe`, tagged at
   GitHub's `main`; the notes name the local commit and whether the tree had uncommitted changes, since a deploy may come
   before its commit is pushed. The box never talks to GitHub. A strategy solution deployed with the same script has no
-  `Publish\RiskDesk` and releases nothing. A failed release does not undo the deploy: the script says so
+  `Publish\RiskDesk` and releases nothing (its source goes to its private repo, see "Strategy source on GitHub"). A failed release does not undo the deploy: the script says so
   and prints the command to publish it again. It needs the GitHub CLI, signed in (`winget install GitHub.cli`,
   `gh auth login`). `Publish.ps1` alone picks its own number and, without `-Release`, sends nothing.
 - **What the box reports** is the build of its running Local Mirror, which stays manual (swapping it drops every desk's
@@ -3313,6 +3313,22 @@ otherwise strand every desk and phone that starts (user, 2026-12-22, after a fir
   residual: the APK of the build now installed stays in the cache until the next update or until Android clears the cache.
 - **A private repo** would need a read-only token in both updaters (GitHub serves a private release's files only to an
   authenticated request); not built, since the repo is public.
+
+### Strategy source on GitHub (2026-12-28)
+
+Eight strategy folders each have their own private repo, `github.com/emilbigaj/PRODUCTION_<name>`: Dairy, Equity, Forex, Grains, Livestock,
+Metals, Mock and Template (the user's choice; GROUPS, Ladder, Second and SpreadLadder have none). Source only: `.gitignore` leaves out build
+output, `.vs` and the `.backup` copies. One repo per folder because different sessions work on and deploy them separately.
+- **Every deploy records its source.** For a solution with a `.git` and no `Publish\RiskDesk`, `PublishAndDeploy.ps1` commits everything in
+  the folder before the build, under the deploy's comment, so the commit is what was built; once the box has the build it tags the
+  commit `build-<number>` and pushes both. HFT itself is never committed by the script.
+- **Only ever to a private repo:** the script asks GitHub before each push (`gh repo view --json visibility`) and refuses anything but
+  `PRIVATE`. A refused or failed push does not undo the deploy; it prints the command to push later. A failed build leaves a commit
+  with no tag. `gh` must be on the PATH and signed in (`gh auth login`).
+- **What a tag does not hold:** the HFT build it was linked against (`Staging`), and for Grains and Livestock the `PRODUCTION_SpreadLadder` project
+  they reference.
+- Verified 2026-12-28 on a clone with a local remote, the build, rsync and ssh faked: changed source, unchanged source (a tag only), a public
+  repo (GitHub's own answer) and a signed-out `gh` (both refused, nothing pushed), a failed build (box not touched).
 
 ### Setting up a remote desk
 

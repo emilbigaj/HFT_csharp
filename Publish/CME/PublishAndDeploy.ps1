@@ -46,7 +46,23 @@ if ([string]::IsNullOrWhiteSpace($comment))
 # Navigate to the project directory
 Set-Location -Path $SolutionDir
 
-# 3. Build Release Payload (Native AOT via WSL)
+# 3. A strategy solution's source, committed before the build, so the commit is what was built; step 7 pushes it to its private GitHub
+# repo (see Spec.md "Strategy source on GitHub"). HFT itself, the one solution with a desk package, is never committed here
+[string]$deskPublishScript = Join-Path $SolutionDir 'Publish\RiskDesk\Publish.ps1'
+[bool]$isStrategySourceKept = (Test-Path (Join-Path $SolutionDir '.git')) -and -not (Test-Path $deskPublishScript)
+if ($isStrategySourceKept)
+{
+	git add -A
+	if (git status --porcelain) { git commit -q -m $safeComment }
+	if ($LASTEXITCODE -ne 0)
+	{
+		Write-Host "`n[ERROR] The source could not be committed (see above). Deployment aborted." -ForegroundColor Red
+		Read-Host "Press Enter to close this window"
+		exit
+	}
+}
+
+# 4. Build Release Payload (Native AOT via WSL)
 # The box, the desks and the phones carry this one number: an older desk or phone that connects takes the release of it (see Spec.md "Self-update")
 [long]$buildNumber = [Math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() / 60)
 Write-Host "`n[1/4] Building $SolutionName build $buildNumber (Release - Native AOT via WSL)..." -ForegroundColor Yellow
@@ -61,7 +77,7 @@ if ($LASTEXITCODE -ne 0)
 	exit
 }
 
-# 4. Sync to CME Server via WSL rsync
+# 5. Sync to CME Server via WSL rsync
 [string]$wslKeyPath = "~/.ssh/bigaj"
 [string]$remoteHost = "bigaj@cme"   # the CME box over Tailscale (MagicDNS); its 10.172.13.228 address is not reachable from here
 [string]$remoteTarget = "${remoteHost}:$remoteActive/"
@@ -82,7 +98,7 @@ if ($LASTEXITCODE -ne 0)
 	exit
 }
 
-# 5. Create the History Snapshot
+# 6. Create the History Snapshot
 Write-Host "`n[3/4] Creating history snapshot on CME server..." -ForegroundColor Yellow
 ssh -i C:\Home\ssh\bigaj $remoteHost "cp -a $remoteActive $remoteArchive"
 
@@ -93,8 +109,8 @@ if ($LASTEXITCODE -ne 0)
 	exit
 }
 
-# 6. The same build for desks and phones as GitHub release build-<number>, only once the box has it; the box never talks to GitHub (a strategy solution has no desk package: nothing to release)
-[string]$deskPublishScript = Join-Path $SolutionDir 'Publish\RiskDesk\Publish.ps1'
+# 7. On GitHub, only once the box has the build: HFT's exes and app as the public release build-<number>, for desks and phones (the box never
+# talks to GitHub); a strategy's source to its own private repo, tagged build-<number>
 if (Test-Path $deskPublishScript)
 {
 	Write-Host "`n[4/4] Publishing build $buildNumber for desks and phones..." -ForegroundColor Yellow
@@ -107,6 +123,20 @@ if (Test-Path $deskPublishScript)
 		# Why not abort: the box is deployed; only the release is missing, and it can be published again on its own
 		Write-Host "`n[ERROR] The box is deployed, but release build-$buildNumber was not published: $($_.Exception.Message)" -ForegroundColor Red
 		Write-Host "Publish it with: .\Publish\RiskDesk\Publish.ps1 -BuildNumber $buildNumber -Release" -ForegroundColor Red
+	}
+}
+
+if ($isStrategySourceKept)
+{
+	Write-Host "`n[4/4] Pushing the source of build $buildNumber to its private GitHub repo..." -ForegroundColor Yellow
+	git tag "build-$buildNumber"
+	# Why ask every time: a repo made public by mistake must never receive strategy code
+	[string]$repoVisibility = gh repo view (git remote get-url origin) --json visibility --jq .visibility
+	if ($repoVisibility -eq 'PRIVATE') { git push -q origin main "build-$buildNumber" }
+	if ($repoVisibility -ne 'PRIVATE' -or $LASTEXITCODE -ne 0)
+	{
+		Write-Host "`n[ERROR] The box is deployed, but its source was not pushed: the repo is '$repoVisibility', must be PRIVATE, and gh must be signed in (gh auth login)." -ForegroundColor Red
+		Write-Host "Once that is right, push it from $SolutionDir with: git push origin main build-$buildNumber" -ForegroundColor Red
 	}
 }
 

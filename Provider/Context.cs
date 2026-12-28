@@ -204,7 +204,7 @@ public abstract class Context
         return Path.Combine(directoryPath, "ExchangeRates", currency.ToString() + ".exchangerate");
     }
 
-    // One file per product: every expiry and spread of an exchange's root pays the same fees.
+    // One file per product: every expiry of an exchange's root pays the same fees (a spread pays its legs').
     public static FileSystemPath GetFeesFilePath(FileSystemPath directoryPath, string exchange, string root)
     {
         return Path.Combine(directoryPath, "Fees", exchange + " " + root + ".fees");
