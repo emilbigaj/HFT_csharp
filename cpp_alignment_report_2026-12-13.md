@@ -41,6 +41,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P97 | One 16 MB ring per product group and MDP3 channel; `MarketDataChannelId`  in the definition; `ProductGroupId` int16; `IsImpliedMatching` ; 1,024 message-efficiency rows; added 2026-12-25: `Subscribe` throws inside a market-data callback | MUST PORT | L22 |
 | P98 | Records begin with `Symbol` and `Strategy`; the server fills them into `AllocatePosition` replies and posts each to its audit; position lines rewritten at the cutover | MUST PORT | L22 |
 | P99 | The CME server publishes every leg before its spreads; then a spread's header carries its legs' fees added up, each times the leg's contracts, at publishing (was: its root's file, as one contract) | MUST PORT | with the CME server's publishing order |
+| P100 | A fill of an order made before the server started, sent again by CME, is booked to the positions its ids name, once per book, by the fill files; the CME server keeps its sequence number after `OnFill` | MUST PORT | with the CME server's sequence change |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

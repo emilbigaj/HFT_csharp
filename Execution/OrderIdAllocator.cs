@@ -35,6 +35,14 @@ namespace Execution
         /// The generation a process started at this UTC time counts from.
         public static ulong GetFirstGeneration(DateTime utcNow) => (ulong)(utcNow - utcNow.Date.AddDays(-(int)utcNow.DayOfWeek)).TotalMilliseconds * 4UL + 1UL;
 
+        /// Lifts this process's generations to a process's started now, so every id made from here on is above the first of a server already
+        /// running (see Spec.md "A fill the last server missed"); returns the first of them. Called as a client connects, before it sends.
+        public static uint RaiseGeneration()
+        {
+            s_generation = Math.Max(s_generation, GetFirstGeneration(DateTime.UtcNow));
+            return (uint)s_generation;
+        }
+
         // Pure slot/generation allocation: the position, the client and IsManual are already inside orderId (stamped by
         // Client.Create / packed by the caller). This method only assigns LocalArrayIndex + Generation, from the first
         // orderRowCount slots; identity validation is the caller's job.

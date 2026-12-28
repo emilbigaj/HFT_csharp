@@ -2720,6 +2720,29 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
   1.20, 4.14, 0.45. Buy 2 ZC calendars (maker) and sell them a point higher (taker): the spread's row and its two legs together both read
   91.68 realized, 7.12 exchange, 1.20 clearing.
 
+### P100. MUST PORT, WITH THE CME SERVER: a fill the last server missed is booked when CME sends it again (C# `Provider/Server.cs`, `Provider/Client.cs`, `Execution/OrderIdAllocator.cs`; Spec.md "A fill the last server missed"; 2026-12-28)
+
+- **`Server::OnFill`:** where the order's row does not hold the id it threw; it now calls `OnMissedFill(fills)` and returns. The rest is unchanged.
+- **`OnMissedFill`,** CoreGroup thread, may allocate. First, for every fill: same order as `fills[0]`, `Generation < _firstGeneration`, `IsPositionAllocated(id)`; else throw
+  `Server.OnFill: unknown order {id}, fill {fillId} of {quantity} at {price}, must be an order this server holds, or one made before it started
+  on a position it restored; the fill is not booked, correct the position by hand`. Then, fill by fill:
+  - strategy position, and its key not in `_bookedStrategyFills`: add it; lock, `PositionHeader::OnFill`, unlock; send the fill and the row on the strategy's channel;
+  - key not in `_bookedServerFills`: add it; the server's row the same way; `RiskLayer::OnFill(fill, isReserved = false)`; audit the fill and the row; the `Fill` event;
+  - print the fill, the order and which books took it. No order state is written or sent.
+- **Key:** the fill's own `ClientOrderId` (a leg's holds the leg's position) and `FillId`.
+- **`_firstGeneration`:** `(uint32) OrderIdAllocator::GetFirstGeneration(utcNow)` when the server is constructed.
+- **`LoadAllocatedPositions`, step 4,** after each line's rows are made: `LoadBookedFills(server directory, symbol, _bookedServerFills)`, and for a strategy position
+  `LoadBookedFills(strategy directory, symbol, _bookedStrategyFills)`: every line of `Fills/<symbol>.fill` whose `NicTimestamp` is at or before the last position
+  line's `NicTimestamp`; a later one is left out and printed. No position line: nothing is loaded.
+- **`OrderIdAllocator::RaiseGeneration()`:** `s_generation = max(s_generation, GetFirstGeneration(utcNow))`, returns it. A C++ `Client` calls it right after its socket
+  connects, keeps the result as `_firstGeneration`, and passes `isReserved = ClientId == own && Generation >= _firstGeneration` to `RiskLayer::OnFill`.
+- **CME server:** keep the sequence number a restart asks from only after `OnFill` has returned. Today it moves before the fill is handed over, so a crash in between loses
+  the fill for good; a repeat is now harmless. A resent fill whose position is not restored must raise an alert, not only print "unrouted".
+- **Not lockstep, no layout or wire change; `position-ids` only:** `main` has the old id, which names no position. Ids of before the L22 cutover have the old layout: nothing may be owed across it.
+- **Check.** Four runs, killed after their last fill, Logging live. Run 1: buy 5 Mar, 2 filled (fill 11); buy 4 spreads, 1 filled (21, legs 22 and 23). Run 2: resend both: nothing
+  changes; the missed 3 (fill 12) and 2 spreads (24, 25, 26) give Mar 8, May -3, spread 3 in both books, and a live order keeps its 7 reserved; resend all: nothing changes.
+  Run 3: the same resends: nothing changes. Then drop the strategy's last May line: run 4 books the resend to the strategy's May only. Then drop fill 26 and its position lines from both books: run 5 books that leg alone, in both.
+
 ---
 
 ## 8. Do not port (C#-only)

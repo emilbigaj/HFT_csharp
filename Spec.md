@@ -1706,7 +1706,35 @@ A corollary of the first: `WriteOrderState` keeps the larger filled quantity fro
 non-fill state (a terminal cancel, say) whose `CumQty` already includes a fill not yet delivered
 would make that fill look like a resend. In-order delivery rules that out. If CME says either
 assumption does not hold, the fallback is a recent-set keyed by `FillId` (ExecID), on both the C#
-and the C++ server. Drops are not counted or logged.
+and the C++ server. Drops are not counted or logged. A fill resent to a restarted server is the next section's.
+
+## A fill the last server missed (2026-12-28)
+
+A server that dies can leave fills undelivered. iLink sees the gap in sequence numbers after the next logon and CME sends them again, but
+the new server's order rows are empty, so `Server.OnFill` threw `unknown clientOrderId` and the position stayed wrong until corrected by
+hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFill`, which books it from its ids alone.
+- **Which orders.** Only one made before this server started, on positions it restored (`LoadAllocatedPositions`): its generation is
+  below `_firstGeneration`, the generation of a process started when the server was. `Client` calls `OrderIdAllocator.RaiseGeneration()` as it
+  connects, so a process older than the server (a Workspace, a strategy that was waiting) still makes ids above it. Any other
+  unknown order throws as before: in one run a fill always finds its row, so this is a repeat of a replaced order's or a bug.
+- **What is booked.** The strategy's row and the server's, the risk layer's position and session fills, the records and `Fill`. No order state: there
+  is no row. No release of reserved risk, on the server or the client (`isReserved` false): nothing was reserved in this run.
+- **Never twice.** `LoadAllocatedPositions` reads the fills each restored book's file holds, the server's and the strategy's apart, and
+  each missed fill booked is added. A resent fill goes only to the book that lacks it, so a crash between the strategy's record and the
+  server's is made good too. The key is the order id (with the leg's position in it) and the fill id: CME repeats a fill id on other
+  orders (164 of 6,398 in Production, 2026-12-16 to 12-24), and order id with fill id never (HFT_cpp's count).
+- **The files are complete by then.** Logging drains a dead server's rings and drops its links before it accepts the next server's, and
+  the constructor waits for that. A fill line newer (by NIC time: a resent fill keeps its first exchange time) than its book's last
+  position line is not counted as booked: the crash fell between the two lines, and the restored position lacks it. It is printed.
+- **The adapter's part.** It must keep the sequence number it asks from only after `OnFill` returned, or a crash in between loses the fill for good;
+  a repeat is harmless.
+- **Residuals.** Two fills of one book with one NIC stamp, split by the crash: the second counts as booked. A server started before Sunday 00:00 UTC
+  sees ids made after it as older than itself (generations restart then): only an unknown order's fill is affected. An order of last week, resent after Sunday 00:00 UTC, throws: orders are Day and the session starts again each week. Logging and the server dying together (power)
+  can lose lines of either file.
+- **Cost.** None on the fill path: the branch that threw. One compare per fill on the client. Startup reads the week's positions' fill files.
+- Verified in a scratch program over five server runs with Logging live, each run killed at once after its last fill, 17 checks: booked fills resent change nothing; a missed
+  partial fill and a missed spread fill book the order's instrument and both legs in both books; a live order in this run keeps its
+  reservation; all of it again after a second crash; the strategy's last position line removed: only its book takes the resend; one leg of a spread trade in no file at all: that leg alone is booked, in both books; an unknown order of this run and a position not restored throw. Not run: against CME.
 
 ## A refused Create: Done first, then the reject
 

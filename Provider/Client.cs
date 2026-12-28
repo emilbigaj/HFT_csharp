@@ -372,6 +372,7 @@ public abstract class Client
     private readonly IdSet _dirtyPositionInstrumentIds = null!;
 
     protected int _clientId = -1;
+    private readonly uint _firstGeneration;   // of the orders this process sends: one below it is an earlier process's, never reserved here
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public abstract int StrategyId();
@@ -396,6 +397,7 @@ public abstract class Client
         // Channel 0 is admin; channels 1..7 are per-CoreGroupId execution channels, the same eight on every ring (see SocketChannel).
         _socket = new ClientSocket(ClientName, ServerName, SocketChannel.ChannelLengths, SocketChannel.ChannelLengths);
         _clientId = _socket.Connect();
+        _firstGeneration = OrderIdAllocator.RaiseGeneration();
 
         // Why: once connected, the server holds this name's socket open and answers no second connect under the name
         // until it closes; a throw below must close it, or a retry in the same process is refused AlreadyConnected (see Spec.md "Remote workspaces")
@@ -645,7 +647,8 @@ public abstract class Client
         NicTimestamp = fill.OrderHeader.NicTimestamp;
         ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
         // Every fill on this channel is this strategy's and moves its position; only this client's own orders were reserved here.
-        RiskLayer.OnFill(in fill, fill.OrderHeader.OrderId.ClientId == _clientId);
+        bool isReserved = fill.OrderHeader.OrderId.ClientId == _clientId && fill.OrderHeader.OrderId.Generation >= _firstGeneration;
+        RiskLayer.OnFill(in fill, isReserved);
         Position position = Context.GetPosition(Context.GetInstrumentId(fill.OrderHeader.OrderId));
         int productGroupId = position.Instrument.ProductGroupId;
         // Why not a transfer's: the server moved a position between books, the exchange traded nothing (see Spec.md "Position transfer")

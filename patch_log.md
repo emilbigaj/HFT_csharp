@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A fill the last server missed is booked when CME sends it again
+
+- Why: after a server crash the order rows are empty, so a resent fill threw `unknown clientOrderId` and the position stayed wrong (found by
+  HFT_cpp; outrights and spreads alike).
+- `Server.OnMissedFill`: a fill of an order made before this server started is booked to the positions its ids name, in each book whose files lack it.
+  `LoadAllocatedPositions` reads what the files hold, so nothing is booked twice. Other unknown orders still throw, with a message that names the fill.
+- `OrderIdAllocator.RaiseGeneration`, called as a client connects, and the client's `isReserved`: an earlier process's order releases nothing here.
+- Tested over five crashed runs (Spec.md "A fill the last server missed"). No layout or wire change; nothing on the normal fill path.
+- C++: P100. The live server is C++, so production has this only once it is ported and deployed, and CME keeps its sequence number after `OnFill`.
+
 ## 2026-12-28 — Strategy source on private GitHub repos, pushed by every deploy
 
 - Why: no PRODUCTION folder was in git; their history was backup folders and the box's build copies.

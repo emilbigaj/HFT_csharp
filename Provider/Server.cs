@@ -80,6 +80,13 @@ public class Server : IDisposable
     private readonly PaddedLong[] _drainAcknowledgedByCoreGroupId;
     private readonly long[] _drainRequestAtCloseByClientId;   // per client: the request issued at its close (listen thread only)
 
+    private readonly uint _firstGeneration = (uint)OrderIdAllocator.GetFirstGeneration(DateTime.UtcNow);   // an order id below it was made before this server started
+
+    // The fills each book's files held at startup, and the missed ones booked since: the server's own, and every strategy's. Read by OnMissedFill only.
+    private readonly HashSet<BookedFill> _bookedServerFills = new();
+    private readonly HashSet<BookedFill> _bookedStrategyFills = new();
+    private readonly record struct BookedFill(ulong ClientOrderId, ulong FillId);   // Why both: the exchange repeats a fill id on other orders (see Spec.md "A fill the last server missed")
+
     private bool _isDisposed;
 
     public ServerContext Context => _serverContext;
@@ -847,7 +854,10 @@ public class Server : IDisposable
         ref readonly OrderState existingOrderState = ref _serverContext.GetOrderState(orderId).GetReadonlyRef();
 
         if (existingOrderState.OrderHeader.OrderId != orderId)
-            throw new ArgumentOutOfRangeException(nameof(orderState), "Server.OnFill: unknown clientOrderId");
+        {
+            OnMissedFill(fills);
+            return;
+        }
 
         // A resent fill (iLink PossRetransFlag) repeats a cumulative filled quantity the row already holds: drop it whole (see Spec.md).
         if (Math.Abs(orderState.QuantityFilled) <= Math.Abs(existingOrderState.QuantityFilled))
@@ -919,6 +929,59 @@ public class Server : IDisposable
         OrderState?.Invoke(in existingOrderState);
         foreach (ref readonly Fill fill in fills)
             Fill?.Invoke(in fill);
+    }
+
+    // A fill for an order this server does not know. An order made before it started is one whose fill the last server missed and the
+    // exchange sends again: it is booked to the positions its ids name, in each book whose files lack it, with no order state and no
+    // release, as nothing is reserved for it. Any other order throws, as does a position not restored. CoreGroup thread; recovery, so it may allocate.
+    private void OnMissedFill(ReadOnlySpan<Fill> fills)
+    {
+        // Step 1: an order from before this server started, on positions it restored
+        OrderId orderId = fills[0].OrderHeader.OrderId;
+        foreach (ref readonly Fill fill in fills)
+        {
+            OrderId fillOrderId = fill.OrderHeader.OrderId;
+            if (!fillOrderId.IsSameOrder(orderId) || fillOrderId.Generation >= _firstGeneration || !_serverContext.IsPositionAllocated(fillOrderId))
+                throw new ArgumentOutOfRangeException(nameof(fills), $"Server.OnFill: unknown order {fillOrderId.ClientOrderId}, fill {fill.FillId} of {fill.Quantity} at {fill.Price}, must be an order this server holds, or one made before it started on a position it restored; the fill is not booked, correct the position by hand");
+        }
+
+        // Step 2: each fill in each book that lacks it, then on record as OnFill's are
+        foreach (ref readonly Fill fill in fills)
+        {
+            OrderId fillOrderId = fill.OrderHeader.OrderId;
+            ref SharedArrayEntry<PositionHeader> positionEntry = ref _serverContext.GetPositionHeader(fillOrderId);
+            ref readonly PositionHeader positionHeader = ref positionEntry.GetReadonlyRef();
+            Instrument instrument = _serverContext.GetInstrument(positionHeader.InstrumentId);
+            int coreGroupId = instrument.Header.State.CoreGroupId;
+            BookedFill bookedFill = new(fillOrderId.ClientOrderId, fill.FillId);
+
+            bool isMissedByStrategy = !fillOrderId.IsServerPosition && _bookedStrategyFills.Add(bookedFill);
+            if (isMissedByStrategy)
+            {
+                BookFill(ref positionEntry, in fill, instrument);
+                WriteToExecution(positionHeader.StrategyId, coreGroupId, in fill);
+                WriteToExecution(positionHeader.StrategyId, coreGroupId, in positionHeader);
+            }
+
+            bool isMissedByServer = _bookedServerFills.Add(bookedFill);
+            if (isMissedByServer)
+            {
+                ref SharedArrayEntry<PositionHeader> serverPositionEntry = ref _serverContext.GetServerPositionHeader(positionHeader.ServerPositionId);
+                BookFill(ref serverPositionEntry, in fill, instrument);
+                _riskLayer.OnFill(in fill, isReserved: false);
+                WriteToAudit(coreGroupId, in fill);
+                WriteToAudit(coreGroupId, in serverPositionEntry.GetReadonlyRef());
+                Fill?.Invoke(in fill);
+            }
+            Console.WriteLine($"Server.OnMissedFill: {instrument.Symbol} fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fillOrderId.ClientOrderId}: booked to the strategy {isMissedByStrategy}, to the server {isMissedByServer}");
+        }
+    }
+
+    private static void BookFill(ref SharedArrayEntry<PositionHeader> positionEntry, in Fill fill, Instrument instrument)
+    {
+        positionEntry.AcquireLock();
+        positionEntry.GetRef().OnFill(in fill, instrument);
+        positionEntry.ReleaseLock();
     }
 
     // The exchange sends a trade ahead of the book message that tells the same change: the book takes the trade's lots at once.
@@ -1242,8 +1305,35 @@ public class Server : IDisposable
             allocatePosition.ClientId = strategyId;
             allocatePosition.InstrumentId = allocateInstrument.InstrumentId;
             AllocatePositionRows(ref allocatePosition);
+
+            // Step 4: the fills its files hold, so one the exchange sends again is not booked twice
+            LoadBookedFills(_serverContext.DirectoryPath, allocatePosition.Symbol.ToString(), _bookedServerFills);
+            if (!isServerPosition)
+                LoadBookedFills(ClientContext.GetDirectoryPath(allocatePosition.StrategyName.ToString()), allocatePosition.Symbol.ToString(), _bookedStrategyFills);
             if (!isServerPosition)
                 WriteToAdmin(strategyId, in allocatePosition);
+        }
+    }
+
+    // Adds the fills this book's file of the symbol holds. A fill later than the book's last position line is left out: the crash came
+    // between the two lines, so the restored position lacks it (see Spec.md "A fill the last server missed"). Startup.
+    private static void LoadBookedFills(string directoryPath, string symbol, HashSet<BookedFill> bookedFills)
+    {
+        string fillsFilePath = ServerContext.GetFillsFilePath(directoryPath, symbol).ToString();
+        string? positionLine = Tools.Tools.ReadLastLine(ServerContext.GetPositionFilePath(directoryPath, symbol).ToString());
+        if (!File.Exists(fillsFilePath) || positionLine == null)
+            return;
+
+        Timestamp positionTimestamp = Json.Deserialize<PositionHeader>(positionLine).NicTimestamp;   // Why not the exchange time: a fill sent again keeps its first
+        foreach (string line in File.ReadLines(fillsFilePath))
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+            Fill fill = Json.Deserialize<Fill>(line);
+            if (fill.OrderHeader.NicTimestamp <= positionTimestamp)
+                bookedFills.Add(new BookedFill(fill.OrderHeader.OrderId.ClientOrderId, fill.FillId));
+            else
+                Console.WriteLine($"Server.LoadBookedFills: {fillsFilePath} ends with fill {fill.FillId} of {fill.Quantity} at {fill.OrderHeader.NicTimestamp}, after the last position line at {positionTimestamp}: the restored position lacks it until the exchange sends it again");
         }
     }
 
