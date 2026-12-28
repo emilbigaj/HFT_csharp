@@ -28,7 +28,7 @@ public struct Fee
 }
 
 // What a product costs to trade: the whole of <server>/Fees/<exchange> <root>.fees, static JSON. The server reads it once, as
-// the product's first header is published, and stamps it on every header of that exchange and root (see Spec.md "Fees").
+// the product's first header is published, and stamps it on every header of that exchange and root but a spread's (see Spec.md "Fees").
 [RegisterJson]
 public struct Fees()
 {

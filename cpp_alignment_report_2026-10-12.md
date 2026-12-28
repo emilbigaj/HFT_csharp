@@ -2689,6 +2689,37 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - **Cutover:** before the new server's first start, back up the open strategy positions' `.position` files and append each one's last
   line in the new form, or `LoadPositions` skips the position until its strategy starts.
 
+### P99. MUST PORT, WITH THE CME SERVER: a spread's header carries its legs' fees; legs are published first (C# `Provider/Context.cs`; Spec.md "Fees"; 2026-12-28)
+
+- **Why.** The spread's header took its root's fees file as if one spread were one contract. Its position row then showed half a
+  calendar's fees, and none where the spread's root has no file (NOB). Its legs' rows were always right.
+- **CME server, first: publish every leg before any spread that names it**, as the C# simulator does (the user's decision, 2026-12-28).
+  Today `CmeServer.WriteInstrumentHeaders` publishes in `SecDefFile` order, a spread by its nearer leg's expiry, and 101,165 of Production's
+  102,183 spreads (week of 2026-12-20) come before one of their legs. **The order (the user's): hold back the spreads of all products, publish
+  every other instrument of all products, then the spreads**, each group in today's order. Not product by product: 4,112 Production spreads have a
+  leg of another root. HFT_cpp tried it on the real files: 101,165 to 0, and 96,744 to 0 on NewRelease (week of 2026-12-13). Every
+  `LegHeader.InstrumentHeaderId` must then name a lower id
+  than the spread's own. Header ids change; nothing keeps them across runs: `LoadInstruments` and `LoadAllocatedPositions` look an instrument up by
+  `ExchangeInstrumentId`, `LoadPositions` by symbol. Restart the clients with the server, as on every deploy.
+- **`ServerContext::OnInstrumentHeader`:** for `InstrumentType` Spread, call `NewSpreadFees(legged header)` in place of
+  `GetFees(exchange, root)`. Every other type is unchanged. The root's file is not read for a spread.
+- **`NewSpreadFees`.** For each leg: `ExchangeMakerFee.Rate`, `ExchangeTakerFee.Rate` and `ClearingFee.Rate` each += |weight| × the
+  same rate on the leg's published header. `FeeType` stays `PerContract`.
+- **Throws**, before any row is written or `InstrumentsCount` moves:
+  - a leg's `InstrumentHeaderId` is not below `InstrumentsCount` (one unsigned compare): `ServerContext.NewSpreadFees: a {exchange} {root}
+    spread names leg header {id}, must be below {count}; publish a spread's legs before the spread.`
+  - any of a leg's three fees is `BasisPoints`: `ServerContext.NewSpreadFees: a {exchange} {root} spread's leg {exchange} {root} is charged
+    in basis points, must be PerContract; a basis-point fee depends on the leg's price, which a spread's header cannot hold.`
+- **Deploy order.** The CME change goes in before this port or in the same build. This port on today's CME order throws at startup.
+- **`PositionHeader::OnFill` is unchanged:** a spread's row banks its own profit and fees, now equal to its legs' rows together. It is a
+  second view of the same money, so nothing may add it to them: the Positions widget's totals skip legged rows (C#, 2026-12-28), as
+  `ProfitSeries` does.
+- **No layout, wire or fill-path change.** Live spread rows stay at one contract's fees until this is deployed. Saved rows are not restated.
+- **Check.** On Production's and NewRelease's real definition files: no spread is published before a leg, and the server starts. Fees: ZC
+  maker 0.40, taker 1.38, clearing 0.15; ZQ 0.16, 0.17, 0.10. ZC calendar: 0.80, 2.76, 0.30. ZC minus ZQ: 0.56, 1.55, 0.25. ZC 1 by 2:
+  1.20, 4.14, 0.45. Buy 2 ZC calendars (maker) and sell them a point higher (taker): the spread's row and its two legs together both read
+  91.68 realized, 7.12 exchange, 1.20 clearing.
+
 ---
 
 ## 8. Do not port (C#-only)

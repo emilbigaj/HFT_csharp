@@ -240,6 +240,8 @@ position was found by client id × instrument id. The design's ten points were a
   `PnL:` has always done and is the same fact surfacing in the same place. Between them sits `Rlz:` (2026-11-20), the sum
   down the `Realized` column from the same pass, so the bar reads total, banked, open: `PnL:` is `Rlz:` plus `Flt:`.
   A missing quote does not turn `Rlz:` `NaN`, since a realized figure does not depend on one. The ladder header has no `Rlz:`.
+  A spread's row is shown but left out of all three sums (2026-12-28): its legs' rows already hold its profit, so adding it
+  counted the price profit twice.
 - **DataGrid scrollbar (2026-11-27).** Every widget's grid takes its styles from one file, `Widget/DataGridStyles.axaml`:
   Avalonia's Fluent DataGrid styles plus one setter that keeps the rows out of the horizontal scrollbar's row
   (`PART_RowsPresenter` `Grid.RowSpan` 1, was 2). Why: the theme laid the rows over that row, so the bar covered the
@@ -1680,8 +1682,9 @@ does not check, so every client — a C++ one included — must refuse the shape
 
 `Server.OnFill(ref OrderState, Span<Fill>)` takes one fill event as one call: the order's state and its fills together,
 never as two calls (splitting them once let a position pass its risk limit live). `fills[0]` is the order's own
-instrument; for a spread that is the spread's id, units and price, which only count volume and the spread row's position
-view (`RiskLayer.OnFill` releases nothing for it). For a spread, one fill per leg follows: the order's `OrderId` with only
+instrument; for a spread that is the spread's id, units and price, which only count volume and move the spread's own row: its position,
+and since a row banks whatever fills it, the same profit and fees as its legs' rows together, so never add it to them
+(`RiskLayer.OnFill` releases nothing for it). For a spread, one fill per leg follows: the order's `OrderId` with only
 `PositionId` rewritten to the leg's (from the spread position's `LegPositionIds`), quantity = spread quantity x leg weight,
 price = the leg's price as received. An
 outright's span is `fills[0]` alone. This is the contract for every adapter: the CME router builds it from
@@ -4481,7 +4484,7 @@ September 2026 SOFR contract and last trades on 2026-12-15. The header had only 
 The header had two fee fields and nothing filled them, and no profit figure knew a fee. Now the server owns the fees,
 and every fill pays them.
 
-- `<server>/Fees/<exchange> <root>.fees` (`XCME ES.fees`), one file per product: every expiry and spread of an
+- `<server>/Fees/<exchange> <root>.fees` (`XCME ES.fees`), one file per product: every expiry of an
   exchange's root pays the same fees. It is static JSON, the whole of a `Fees` struct (`Data/Fees.cs`): `Exchange`,
   `Root`, `ClearingFee`, `ExchangeMakerFee`, `ExchangeTakerFee`, each for one contract and in dollars whatever the contract quotes in. The
   exchange charges one fee when our order was the passive one and another when it took liquidity; a negative fee is a
@@ -4495,6 +4498,22 @@ and every fill pays them.
 - No file means no fees: all three are 0. A file whose `Exchange` and `Root` are not the product it is filed under is
   refused loudly, naming the file (a copied file that was never edited). An edit to a file takes effect at the next
   server start.
+- **A spread pays its legs' fees (2026-12-28).** Its header's three fees are its legs' own, each times the leg's contracts in one
+  spread (`ServerContext.NewSpreadFees`), so a spread row's fees and profit after fees equal its legs' added up. Before, it took
+  its root's file as if a spread were one contract. Why the legs and not the file times the contracts: the legs may be on two
+  roots with different fees (SR1 minus ZQ: 0.34 + 0.31 = 0.65, not 2 × 0.34), and a spread's root may have no file (NOB). A file
+  for such a root is not read. Example: ZC with maker 0.40, taker 1.38, clearing 0.15: a calendar carries 0.80, 2.76 and 0.30, a
+  1 by 2 carries 1.20, 4.14 and 0.45.
+  - **A spread's legs are published before it, in simulation and live alike (the user's, 2026-12-28).** `OnInstrumentHeader` reads the legs'
+    headers, so a spread whose leg is not published yet throws. The simulator always had this order. The CME server published in catalog
+    order, a spread by its nearer leg's expiry, so 101,165 of 102,183 spreads in Production's week of 2026-12-20 came before one of
+    their legs (HFT_cpp's count): it must first hold back all products' spreads until every other instrument is published. Header ids move, which nothing keeps: they are a run's
+    own, and the week's files find an instrument by its exchange id or symbol.
+  - A leg charged in basis points throws too. A basis-point fee depends on its leg's price, which a spread's header cannot hold.
+  - Position rows are not restated: a spread row saved before this keeps the fees it booked.
+  - Verified in a scratch program, 11 checks, all passed, the ones on spreads failing on the code before: the figures above; ZC minus ZQ; a
+    spread root with no file; both refusals, which publish no row; and through `Server.OnFill`, 2 spreads bought (maker) and sold
+    (taker) a point higher: 100.00 on price less 7.12 and 1.20 reads 91.68 on the spread's row and on its legs together (95.84 before).
 - At each fill `PositionHeader.OnFill(in fill, instrument)` works out the fill's two fees — contracts ×
   `Instrument.GetExchangeFee(fill.FillType)` (the maker's for a `Maker` fill, the taker's for every other, an `Auction`
   fill included) and contracts × the header's `ClearingFee`, both dollars already, so no rate is applied (the user's:

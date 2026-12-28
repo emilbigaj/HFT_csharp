@@ -1345,7 +1345,8 @@ public sealed class ServerContext : Context
         publishedInstrumentHeader.State.InstrumentId = -1;
         publishedInstrumentHeader.State.ProductGroupId = -1;
         publishedInstrumentHeader.State.InstrumentHeaderId = serverHeader.InstrumentsCount;
-        Fees fees = GetFees(publishedInstrumentHeader.Definition.Exchange, publishedInstrumentHeader.Definition.Root);
+        bool isSpread = publishedInstrumentHeader.Definition.InstrumentType == InstrumentType.Spread;
+        Fees fees = isSpread ? NewSpreadFees(publishedInstrumentHeader.AsLegged()) : GetFees(publishedInstrumentHeader.Definition.Exchange, publishedInstrumentHeader.Definition.Root);
         publishedInstrumentHeader.State.ExchangeMakerFee = fees.ExchangeMakerFee;
         publishedInstrumentHeader.State.ExchangeTakerFee = fees.ExchangeTakerFee;
         publishedInstrumentHeader.State.ClearingFee = fees.ClearingFee;
@@ -1358,7 +1359,7 @@ public sealed class ServerContext : Context
         serverHeaderEntry.ReleaseLock();
     }
 
-    // The product's fees from its file, read once and kept: every expiry and spread of an exchange's root shares them. No file
+    // The product's fees from its file, read once and kept: every expiry of an exchange's root shares them (a spread: NewSpreadFees). No file
     // means no fees (0), as every header read before fees had files. Called as headers are published; cold path.
     private Fees GetFees(String8 exchange, String8 root)
     {
@@ -1373,6 +1374,32 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"ServerContext.GetFees: {feesPath} names {fees.Exchange} {fees.Root}, must be {exchange} {root}; correct the file's Exchange and Root.");
         _feesByExchangeAndRoot.Add((exchange, root), fees);
         return fees;
+    }
+
+    // A spread's fees: its legs' own, each times the leg's contracts in one spread, as the exchange and the clearer charge them. Why not
+    // the root's file times the contracts: legs may be on other roots, and a spread's root need not have a file. Cold path (see Spec.md "Fees").
+    private Fees NewSpreadFees(LeggedHeader leggedHeader)
+    {
+        Fees spreadFees = new Fees() { Exchange = leggedHeader.Definition.Exchange, Root = leggedHeader.Definition.Root };
+        foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
+        {
+            // Step 1: the leg's header, which must be published already, with fees that add up
+            int instrumentsCount = ServerHeader.GetReadonlyRef().InstrumentsCount;
+            if ((uint)legHeader.InstrumentHeaderId >= (uint)instrumentsCount)
+                throw new InvalidOperationException($"ServerContext.NewSpreadFees: a {spreadFees.Exchange} {spreadFees.Root} spread names leg header {legHeader.InstrumentHeaderId}, must be below {instrumentsCount}; publish a spread's legs before the spread.");
+            ref readonly InstrumentHeader legInstrumentHeader = ref GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef();
+            ref readonly InstrumentState legState = ref legInstrumentHeader.State;
+            bool isPerContract = legState.ExchangeMakerFee.FeeType == FeeType.PerContract && legState.ExchangeTakerFee.FeeType == FeeType.PerContract && legState.ClearingFee.FeeType == FeeType.PerContract;
+            if (!isPerContract)
+                throw new NotSupportedException($"ServerContext.NewSpreadFees: a {spreadFees.Exchange} {spreadFees.Root} spread's leg {legInstrumentHeader.Definition.Exchange} {legInstrumentHeader.Definition.Root} is charged in basis points, must be PerContract; a basis-point fee depends on the leg's price, which a spread's header cannot hold.");
+
+            // Step 2: its fees, for each of its contracts in one spread
+            int legContracts = Math.Abs(legHeader.Weight);
+            spreadFees.ExchangeMakerFee.Rate += legContracts * legState.ExchangeMakerFee.Rate;
+            spreadFees.ExchangeTakerFee.Rate += legContracts * legState.ExchangeTakerFee.Rate;
+            spreadFees.ClearingFee.Rate += legContracts * legState.ClearingFee.Rate;
+        }
+        return spreadFees;
     }
 
     public int AllocateInstrument(int instrumentHeaderId)

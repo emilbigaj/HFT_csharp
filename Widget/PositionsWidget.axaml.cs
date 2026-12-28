@@ -270,6 +270,8 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
         {
             widgetPosition.Refresh();
             _activeWidgetPositions.Add(widgetPosition);
+            if (widgetPosition.Instrument.IsLegged)
+                continue;   // Why: its legs' rows already hold its profit
             _totalProfit += widgetPosition.Profit;
             _totalRealized += widgetPosition.Realized;
             _totalFloating += widgetPosition.Floating;

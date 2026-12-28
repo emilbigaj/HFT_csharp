@@ -4,6 +4,27 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A spread's row is charged its legs' fees
+
+- Why: the header of a spread took its root's fees file as if a spread were one contract, so its row showed half a calendar's fees
+  (LE 0.66 a spread, must be 1.32), and none where the root has no file (NOB).
+- `ServerContext.OnInstrumentHeader` stamps a spread with its legs' fees added up, each times the leg's contracts
+  (`ServerContext.NewSpreadFees`), so its row's fees and profit after fees equal its legs' together. Outrights are unchanged.
+- A spread's legs must be published before it, live as in simulation (the user's decision). The CME server publishes most spreads before one of
+  their legs today, so it must change its order before, or together with, the C++ port of this: otherwise it throws at startup.
+- New throws, both at publishing: a leg not published yet, and a leg charged in basis points.
+- Tested on a scratch copy against the code before: 11 checks pass, the ones on spreads fail on the old code (Spec.md "Fees").
+- Saved spread rows keep the fees they booked. No layout change; the fill path is unchanged.
+- C++: P99. Until it is ported, live spread rows still show one contract's fees.
+
+## 2026-12-28 — The Positions widget no longer counts a spread's profit twice
+
+- Why: a spread fill moves the spread's row and its legs' rows, and `PnL:`, `Rlz:` and `Flt:` added up all of them. In one ETH
+  backtest (8 spreads) the realized total read 332.20; the legs, which are the money, made 152.30.
+- `PositionsWidget.Refresh` shows a spread's row but leaves it out of the three sums. The profit series were always right: they skip spreads.
+- `ProfitSeries.Add`: its comment said a spread's own profit is always zero; it is not, and now says why it is skipped.
+- C++: nothing to port. No layout change; GUI only.
+
 ## 2026-12-25 — Three ways an order id or a subscribe could hurt another strategy, closed
 
 - Why: found by the C++ port of P96 and P97; reproduced here before fixing. All three came with, or got worse through, position

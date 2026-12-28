@@ -64,7 +64,7 @@ public sealed class ProfitSeries
     /// Starts recording this position's profit and quantity, the first time a strategy gets it; a spread's is left alone.
     public void Add(Position position)
     {
-        // Step 1: a spread's fills land on its legs, so its own profit and quantity are always zero
+        // Step 1: a spread's fills land on its legs too, so counting its own row would count its profit twice
         Instrument instrument = position.Instrument;
         if (instrument.IsLegged)
             return;
