@@ -1122,11 +1122,13 @@ for the `Done` itself and freed straight after; a later echo of it fails the act
 Rejects are fed the same way: a server or exchange reject of the slot's current algo order is passed
 to `RiskLayer.OnOrderRejected` before the discard check, so a discarded reject (`TooManyActiveTargets`,
 `TooManyOrdersPerSecond`, ...) still releases what the client reserved when it sent the target.
-`OnOrderRejected` returns early for a reject from its own side (a client-side refusal happens before
-or at `TryAdd` and reserved nothing) and for a rejected Cancel (a cancel never reserves, and its
+`OnOrderRejected` releases nothing when the caller says the target was never reserved (`isReserved` false: the server's own refusal by `ValidateOrder`,
+and no other) and for a rejected Cancel (a cancel never reserves, and its
 profile — working + filled at the active's price, which is the in-flight Replace or Reduce's own
 profile while that amend is unacked — could match an in-flight entry exactly and remove it
-wrongly).
+wrongly). Until 2026-12-29 it took every reject with its own side's source for one that reserved nothing. The adapter refuses inside the `OrderTarget`
+callback (its session down) with the source Server, but the server had accepted that target and reserved it: with 2 working, a refused amend to 9 counted 9
+until the order ended, and each such refusal kept one of the order's 29 target slots.
 
 ### The position check, and the within-limit clip
 
@@ -1241,7 +1243,7 @@ rule). The admin and listen threads inject a message instead, and that thread re
   served spread with an unserved leg on 2026-12-28 (17,358 in Production); about 50 have a leg on another market-data channel, which must be configured with theirs.
 - **One read path.** `ReadExecution` reads the injection queue and every client's channel with one helper, `ReadMessages(source, isInjected)`, and one handler,
   `OnExecutionMessage`. They differ in two places: an injected order target is put on record by the server, as Logging's tap sees only what clients send, and only an
-  injected `ControlPositionRows` counts.
+  injected `ControlPositionRows` or `ControlSessionClosed` counts.
 - **Checked** on a live-mode server with its core thread running, three times: 300,000 resets against clicks, position orders and position changes (no row left
   mid-write, no change lost); 25 restarts of a Live strategy with a position order working (Stopped with none each time, no start refused, no first order
   reached the exchange); 10 more with the core thread held still while the strategy came back and sent three orders (none reached the exchange); 40 spreads
@@ -1814,6 +1816,8 @@ hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFil
   was corn on Friday and is gold on Monday; a corn fill missed on Friday and sent again on Sunday would have moved gold. The message names the fill, its price and time, and
   the position is corrected by hand. A fill with no exchange time counts as earlier: nothing shows that it is this week's.
   This is asked first and stops nothing: the position its id names now is another.
+  A server started on Sunday before 17:00 Chicago holds last week's numbers, and one started later the same day begins the new week's: a fill between the two is of this
+  week by the rule above and still of the old numbers. `_weekBegin` does not catch it. CmeServer's `_numberedFrom` (when the week's file was begun) does, and is the only guard: keep it.
 - **What is booked.** The strategy's row and the server's, the risk layer's position and session fills, the records and `Fill`. No order state: there
   is no row. No release of reserved risk, on the server or the client (`isReserved` false): nothing was reserved in this run.
 - **Never twice.** `LoadAllocatedPositions` reads the fills each restored book's file holds, the server's and the strategy's apart, and
@@ -5839,8 +5843,10 @@ What records share is one struct they contain, never copied fields:
   header's moves the grid (`SetTickSize`), and the daily restatement of the same one changes nothing. Then the tick is published on the
   instrument's ring, so a reader that sees the tick sees its header. A short-sale status for an instrument that is not a stock
   throws: it is a converter's bug.
-- The session's end on a close now runs just before the status is published; it ran just after. Both are on the server's one
-  thread, so only the order a client sees changes: the fills count has reset by the time it sees Closed.
+- The session's end on a close is the CoreGroup thread's work: the fills count's row and the CoreGroup's audit channel have that one writer. The market-data
+  thread injects a `ControlSessionClosed` (`ControlType` 205, never on a socket) before it publishes the status, and the CoreGroup thread does both at its next pass, before
+  it reads any client's order. Until 2026-12-29 the market-data thread did it itself: with the CoreGroup thread booking a fill in the same row the row's sequence could
+  stay odd, and every reader waited for good (HFT_cpp's test: 28 and 39 of 200 batches). An instrument in CoreGroup 0 has no such thread, so the adapter gives it no market data.
 - **The simulator.** `ExchangeSimulator.OnTick` drives a contract's simulated session from its recorded status and sends every
   other generic tick to the clients; `ReleaseToServer` hands each one to `Server.OnGenericTick` when its NIC time comes.
   - `InstrumentSimulator` keeps the exchange's last status record whole. A recorded status that says something new is

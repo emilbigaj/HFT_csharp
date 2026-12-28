@@ -253,10 +253,10 @@ public class RiskLayer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void OnOrderRejected(in OrderRejected orderRejected)
+    public void OnOrderRejected(in OrderRejected orderRejected, bool isReserved = true)
     {
-        // Nothing to release: a reject from this side never reserved anything here, and a cancel never reserves.
-        if (orderRejected.OrderRejectedSource == _orderRejectedSource || orderRejected.OrderTargetAction == OrderTargetAction.Cancel)
+        // Nothing to release: a target ValidateOrder refused here reserved nothing, and a cancel never does.
+        if (!isReserved || orderRejected.OrderTargetAction == OrderTargetAction.Cancel)
             return;
 
         ref OrderRisk orderRisk = ref GetOrderRisk(orderRejected.OrderHeader.OrderId);

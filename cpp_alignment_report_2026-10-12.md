@@ -2854,6 +2854,27 @@ The user's rule: "we dont stop everything on a mysterious fill we only stop the 
 - **Check:** two strategies on March corn, one of them also on May, the March/May spread and wheat, all with working orders, and a manual order on March. A late fill of strategy 1's March order: booked, 1 stopped on March and the spread, those two orders cancelled,
   one alert, all else trades on; the same fill again: no alert, nothing booked. A late spread fill: 1 stopped on March, May and the spread. An unknown order of this run on wheat: throws, 1 stopped on wheat only. A fill nine days old, with a low and with a high generation: throws, nobody stopped.
 
+### P111. MUST MIRROR: a close is handled on the CoreGroup thread (C# `Provider/Server.cs`, `Provider/Allocate.cs`; 2026-12-29)
+
+Found by HFT_cpp. `OnGenericTick` runs on the market-data thread, and on a closed status it wrote the `WorkingRisk` row and the CoreGroup's audit channel, which the CoreGroup thread writes: P105's fault. Two writers at once can leave the row's
+sequence odd, and every reader then waits for good.
+
+- `ControlType.SessionClosed = 205`, never on a socket. `ControlSessionClosed { Header<ControlType> @0; int InstrumentId = -1 @4; Timestamp ExchangeTimestamp @8 }`, 16 bytes.
+- `Inject(int instrumentId, in T message)`; the `OrderId` one calls it with `GetInstrumentId(orderId)`.
+- `OnTradingStatusUpdate`: the status is stored as before; when closed, only `Inject(instrumentId, ControlSessionClosed)`, still before the tick is published.
+- `OnExecutionMessage`, `SessionClosed` only when `isInjected`: `OnControlSessionClosed`: `EndMessageEfficiencyDay(in state, exchangeTimestamp)`, then `_riskLayer.OnSessionClosed(instrumentId)`. `EndMessageEfficiencyDay` takes the close's `Timestamp` in place of the update.
+- An instrument in CoreGroup 0 has no socket: the injection throws. CmeServer gives one no market data.
+- **Check:** one thread sends a close every 25 microseconds while the CoreGroup thread books fills on that instrument: the row's sequence is even after each batch and the count is 0 after the last close.
+
+### P112. MUST MIRROR: a refusal says whether its lots were reserved (C# `Provider/Server.cs`, `Provider/RiskLayer.cs`; 2026-12-29)
+
+Found by HFT_cpp and ILink3. The risk layer took every refusal with its own side's source for one of `ValidateOrder`'s, which reserves nothing. The adapter's refusal inside the `OrderTarget` callback (session down) has the source Server too, but the
+server had accepted the target and reserved it. Example: 2 working, an amend to 9 refused: the firm's row stayed at 9 until the order ended, and each such refusal kept one of the order's 29 target slots.
+
+- `RiskLayer.OnOrderRejected(in orderRejected, bool isReserved = true)`: returns when `!isReserved` or the target is a cancel. The source is no longer looked at.
+- `Server.OnOrderRejected(ref orderRejected, message, bool isReserved = true)` passes it on. Only the server's own refusal in `OnOrderTarget` passes false; the client and the adapter use the default.
+- **Check:** an order of 2, on an outright and on a spread; the callback refuses an amend to 9, one to 1, and 40 more: the firm's row says 2 after each, on both legs; the next amend goes out.
+
 ---
 
 ## 8. Do not port (C#-only)

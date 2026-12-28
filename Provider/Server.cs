@@ -211,7 +211,8 @@ public class Server : IDisposable
 
     // Hands a message about an order or a position to the thread that owns it, its instrument's CoreGroup's. The listen and admin threads
     // call this instead of writing a row or sending; a full socket makes them wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
-    private void Inject<T>(OrderId orderId, in T message) where T : unmanaged => _injectionSockets[_serverContext.GetCoreGroupId(orderId)]!.Write(in message);
+    private void Inject<T>(OrderId orderId, in T message) where T : unmanaged => Inject(_serverContext.GetInstrumentId(orderId), in message);
+    private void Inject<T>(int instrumentId, in T message) where T : unmanaged => _injectionSockets[_serverContext.GetInstrument(instrumentId).Header.State.CoreGroupId]!.Write(in message);
 
     // Refuses a fill that is then in no position: the algo stops on the position it names, and the exception tells the caller, who alerts. Why no
     // text at the callers: it would grow the frame every ordinary fill sets up.
@@ -327,6 +328,11 @@ public class Server : IDisposable
             {
                 ref readonly ControlPositionRows controlPositionRows = ref MemoryMarshal.AsRef<ControlPositionRows>(rdst);
                 OnControlPositionRows(in controlPositionRows);
+                break;
+            }
+            case (byte)ControlType.SessionClosed when isInjected:
+            {
+                OnControlSessionClosed(in MemoryMarshal.AsRef<ControlSessionClosed>(rdst));
                 break;
             }
 
@@ -735,8 +741,9 @@ public class Server : IDisposable
         return ref existingOrderState;
     }
 
-    // The entry point for every refused target, the server's own (OnOrderTarget) and the exchange's (see Spec.md).
-    public OrderRejected OnOrderRejected(ref OrderRejected orderRejected, string message)
+    // The entry point for every refused target, the server's own (OnOrderTarget) and the exchange's or its adapter's, which the server had
+    // accepted and reserved lots for (see Spec.md).
+    public OrderRejected OnOrderRejected(ref OrderRejected orderRejected, string message, bool isReserved = true)
     {
         // Why per reason: a refusal made only of races (a done order's OrderNotFound, an in-flight NotInSession) is discarded (see Spec.md)
         ref OrderState orderState = ref _serverContext.GetOrderState(orderRejected.OrderHeader.OrderId).GetRef();
@@ -753,7 +760,7 @@ public class Server : IDisposable
                 orderState.NewRejected(in orderRejected, out OrderState rejectedState);
                 OnOrderState(ref rejectedState);
             }
-            _riskLayer.OnOrderRejected(in orderRejected);
+            _riskLayer.OnOrderRejected(in orderRejected, isReserved);
             Reject(in orderRejected, message);
             return orderRejected;
         }
@@ -808,7 +815,7 @@ public class Server : IDisposable
             if (isCreate && !isRowFree)
                 Reject(in orderRejected, "Rejected by Server Risk Layer");   // Why: OnOrderRejected answers for the order in the row, and this one has none
             else
-                OnOrderRejected(ref orderRejected, "Rejected by Server Risk Layer");
+                OnOrderRejected(ref orderRejected, "Rejected by Server Risk Layer", isReserved: false);
         }
     }
 
@@ -1198,10 +1205,14 @@ public class Server : IDisposable
             Volatile.Write(ref Unsafe.As<TradingStatus, byte>(ref instrumentState.TradingStatus), (byte)tradingStatusUpdate.TradingStatus);
         }
         if (tradingStatusUpdate.TradingStatus.IsClosed())
-        {
-            EndMessageEfficiencyDay(in instrumentState, in tradingStatusUpdate);
-            _riskLayer.OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
-        }
+            Inject(tradingStatusUpdate.TickHeader.InstrumentId, new ControlSessionClosed() { InstrumentId = tradingStatusUpdate.TickHeader.InstrumentId, ExchangeTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp });
+    }
+
+    // The session's end: its product group's message-efficiency day and its fills count. CoreGroup thread only: the writer of both and of its audit channel.
+    private void OnControlSessionClosed(in ControlSessionClosed controlSessionClosed)
+    {
+        EndMessageEfficiencyDay(in _serverContext.GetInstrument(controlSessionClosed.InstrumentId).Header.State, controlSessionClosed.ExchangeTimestamp);
+        _riskLayer.OnSessionClosed(controlSessionClosed.InstrumentId);
     }
 
     // Moves one side of the price band; a deleted limit leaves that side unbounded
@@ -1257,11 +1268,11 @@ public class Server : IDisposable
 
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the
     // audit channel and Logging appends it to the group's file. CoreGroup thread: no I/O.
-    private void EndMessageEfficiencyDay(in InstrumentState instrumentState, in TradingStatusUpdate tradingStatusUpdate)
+    private void EndMessageEfficiencyDay(in InstrumentState instrumentState, Timestamp closedTimestamp)
     {
         ref MessageEfficiency messageEfficiency = ref _serverContext.GetMessageEfficiency(instrumentState.ProductGroupId).GetRef();
         MessageEfficiency endedMessageEfficiency = messageEfficiency;
-        DateTime local = Session.CME.ConvertToLocal(tradingStatusUpdate.TickHeader.ExchangeTimestamp);
+        DateTime local = Session.CME.ConvertToLocal(closedTimestamp);
         // Why only on a change: every instrument of the group closes; the first ends the day, the rest find it already ended
         if (messageEfficiency.Reset(local) && Clock.Mode == ClockMode.Realtime)
             WriteToAudit(instrumentState.CoreGroupId, in endedMessageEfficiency);

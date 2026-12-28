@@ -4,6 +4,17 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — A close is handled on the core thread; a refused increase gives its lots back
+
+- **A market's close:** the market-data thread reset the fills count and ended the message-efficiency day itself, in rows its CoreGroup's thread writes. Two writers at once could
+  leave the risk row marked as being written for good, and every reader waiting. Now it injects a `ControlSessionClosed` (`ControlType` 205) and the CoreGroup thread does both.
+  The server's count is reset at that thread's next pass, before it reads any client's order, no longer before a client sees the status.
+- **A refused increase:** `RiskLayer.OnOrderRejected` is told whether the lots were reserved (`isReserved`), instead of inferring it from who refused. An amend the
+  adapter refuses while its session is down gives back what the server had reserved. Before, 2 working and an amend to 9 refused counted 9 until the order ended.
+- Both found in ILink3's review and by HFT_cpp.
+- C++: P111, P112. In the NewRelease build, as P110.
+- Tested: closes sent while the core thread books fills, 200 batches, three times: no reader stuck (before: three batches left one stuck, where the test ends), the count 0 after the last close. An amend to 9, one to 1 and 40 more refused with 2 working, on an outright and a spread: 2 on every leg (before: 9). Every test of P100 to P110, and the same recorded day.
+
 ## 2026-12-29 — A fill that cannot be right stops the algo on its position
 
 - Why: a fill after its order ended, or of an order the server does not know, means something is wrong that nobody has found yet. The user's rule: alert, and stop the position.
