@@ -1799,6 +1799,10 @@ hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFil
   below `_firstGeneration`, the generation of a process started when the server was. `Client` calls `OrderIdAllocator.RaiseGeneration()` as it
   connects, so a process older than the server (a Workspace, a strategy that was waiting) still makes ids above it. Any other
   unknown order throws as before: in one run a fill always finds its row, so this is a repeat of a replaced order's or a bug.
+- **Only this week's fills (the user's, 2026-12-28).** A fill that traded before the week whose position ids the server holds began (Sunday 00:00 UTC of the date
+  given to `LoadAllocatedPositions`) throws and is not booked: order ids and position ids start over each week, so last week's name another position now. Example: position 5
+  was corn on Friday and is gold on Monday; a corn fill missed on Friday and sent again on Sunday would have moved gold. The message names the fill, its price and time, and
+  the position is corrected by hand. A fill with no exchange time counts as earlier: nothing shows that it is this week's.
 - **What is booked.** The strategy's row and the server's, the risk layer's position and session fills, the records and `Fill`. No order state: there
   is no row. No release of reserved risk, on the server or the client (`isReserved` false): nothing was reserved in this run.
 - **Never twice.** `LoadAllocatedPositions` reads the fills each restored book's file holds, the server's and the strategy's apart, and
@@ -1812,7 +1816,7 @@ hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFil
 - **The adapter's part.** It must keep the sequence number it asks from only after `OnFill` returned, or a crash in between loses the fill for good;
   a repeat is harmless.
 - **Residuals.** Two fills of one book with one NIC stamp, split by the crash: the second counts as booked. A server started before Sunday 00:00 UTC
-  sees ids made after it as older than itself (generations restart then): only an unknown order's fill is affected. An order of last week, resent after Sunday 00:00 UTC, throws: orders are Day and the session starts again each week. Logging and the server dying together (power)
+  sees ids made after it as older than itself (generations restart then): only an unknown order's fill is affected. A power loss
   can lose lines of either file.
 - **Cost.** None on the fill path: the branch that threw. One compare per fill on the client. Startup reads the week's positions' fill files.
 - Verified in a scratch program over five server runs with Logging live, each run killed at once after its last fill, 17 checks: booked fills resent change nothing; a missed
@@ -2344,7 +2348,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   server's position, so a server workspace shows it, counts it and can trade it out.
   A flat or empty file loads nothing. A file whose symbol is not listed cannot be loaded: every other file is loaded
   first, then the call throws naming each such symbol (an expired contract whose file was never flattened, or an
-  instrument the feed did not publish). Example: the firm ends the week long 10 in a contract and the strategy that
+  instrument the feed did not publish), and the server does not start (the user's, 2026-12-28; until then CmeServer printed it and went on). Example: the firm ends the week long 10 in a contract and the strategy that
   holds them is not started the next week; the server's file says 10, so the server workspace shows 10 from startup.
   In a backtest the server deletes its position files at startup, so there is nothing to load and the simulator does
   not call it; the live server's startup does.

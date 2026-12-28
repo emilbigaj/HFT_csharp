@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — Missed fills of an earlier week are refused; the order ticket takes a price of 0
+
+- **A missed fill** (one the last server missed, sent again) that traded before this week began throws and is not booked: order and position ids start over each week, so it
+  would have moved whatever position has the id now. The message names it; correct the position by hand. `OrderIdAllocator.GetWeekBegin` is the one rule for when a week begins.
+- **The order ticket** starts a new order at the book's centre also when that is 0, a normal price for a spread; before, it kept the last instrument's price
+  (`SendOrderViewModel.TryGetCentreTicks`).
+- **A held position whose contract is no longer listed** stops the live server's start (the user's). `LoadPositions` always threw for it; CmeServer passed over it.
+- Tested: a fill of last week refused in the crashed runs of P100, everything else there unchanged; six books in the ticket; every test of P100 to P107.
+- C++: P108.
+
 ## 2026-12-28 — A held spread no longer stops a new week's start
 
 - Why: at a week's first start `LoadPositions` allocated a held spread's instrument without its legs', so the start failed (`Index was outside the bounds of the array`)

@@ -279,8 +279,7 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
             if (value != null && IsCreateMode)
             {
                 QuantityInput = 0;
-                int centreTicks = ContextManager.ServerContext.TryReadMarketByPrice64(value.Instrument.InstrumentId, out MarketByPrice64 marketByPrice64) ? GetCentreTicks(in marketByPrice64) : 0;
-                if (centreTicks != 0)
+                if (ContextManager.ServerContext.TryReadMarketByPrice64(value.Instrument.InstrumentId, out MarketByPrice64 marketByPrice64) && TryGetCentreTicks(in marketByPrice64, out int centreTicks))
                     TicksInput = centreTicks;
             }
             else if (value == null)
@@ -428,16 +427,16 @@ public sealed class SendOrderViewModel : INotifyPropertyChanged
         }
     }
 
-    /// The book's centre in ticks: the mid when both sides show, else the one best price, else 0. Centres the ladder and a new order's price.
-    public static int GetCentreTicks(in MarketByPrice64 marketByPrice64)
+    /// The book's centre in ticks: the mid when both sides show, else the one best price; false, and 0, while the book is empty. Why a bool:
+    /// 0 is a price, a spread's. Centres the ladder and a new order's price.
+    public static bool TryGetCentreTicks(in MarketByPrice64 marketByPrice64, out int centreTicks)
     {
-        if (marketByPrice64.BidsCount > 0 && marketByPrice64.AsksCount > 0)
-            return (int)((marketByPrice64.BestBid.Ticks + marketByPrice64.BestAsk.Ticks) * 0.5);
-        if (marketByPrice64.BidsCount > 0)
-            return marketByPrice64.BestBid.Ticks;
-        if (marketByPrice64.AsksCount > 0)
-            return marketByPrice64.BestAsk.Ticks;
-        return 0;
+        bool hasBid = marketByPrice64.BidsCount > 0;
+        bool hasAsk = marketByPrice64.AsksCount > 0;
+        centreTicks = hasBid && hasAsk ? (int)((marketByPrice64.BestBid.Ticks + marketByPrice64.BestAsk.Ticks) * 0.5)
+            : hasBid ? marketByPrice64.BestBid.Ticks
+            : hasAsk ? marketByPrice64.BestAsk.Ticks : 0;
+        return hasBid || hasAsk;
     }
 
     // --- INotifyPropertyChanged ---
@@ -716,8 +715,9 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     /// Adds one row per tick the ladder's height shows, around the book's centre moved by the scroll offset. Timer thread.
     private void AddLadderRows(Instrument instrument, in MarketByPrice64 marketByPrice64)
     {
-        // Step 1: the centre, moved by the scroll offset
-        int centreTicks = SendOrderViewModel.GetCentreTicks(in marketByPrice64) + _ladderScrollOffset;
+        // Step 1: the centre, 0 for an empty book, moved by the scroll offset
+        SendOrderViewModel.TryGetCentreTicks(in marketByPrice64, out int bookCentreTicks);
+        int centreTicks = bookCentreTicks + _ladderScrollOffset;
 
         // Step 2: the ticks the ladder's height shows (24 px rows; 400 px until it is laid out)
         double availableHeight = LadderControl.Bounds.Height;

@@ -32,8 +32,11 @@ namespace Execution
         // every generation an earlier one used, unless it created over 4,000 orders a second since its start (see Spec.md "Order ids").
         private static ulong s_generation = GetFirstGeneration(DateTime.UtcNow);
 
+        /// The Sunday 00:00 UTC before this time: order ids and position ids start over from it.
+        public static DateTime GetWeekBegin(DateTime utcNow) => utcNow.Date.AddDays(-(int)utcNow.DayOfWeek);
+
         /// The generation a process started at this UTC time counts from.
-        public static ulong GetFirstGeneration(DateTime utcNow) => (ulong)(utcNow - utcNow.Date.AddDays(-(int)utcNow.DayOfWeek)).TotalMilliseconds * 4UL + 1UL;
+        public static ulong GetFirstGeneration(DateTime utcNow) => (ulong)(utcNow - GetWeekBegin(utcNow)).TotalMilliseconds * 4UL + 1UL;
 
         /// Lifts this process's generations to a process's started now, so every id made from here on is above the first of a server already
         /// running (see Spec.md "A fill the last server missed"); returns the first of them. Called as a client connects, before it sends.

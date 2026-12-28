@@ -49,6 +49,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P105 | Position rows are written by their CoreGroup thread alone: the admin and listen threads inject messages (`ControlPositionRows` 204, in-process); `ReadExecution` reads the injection socket and the clients with one helper | MUST PORT | none |
 | P106 | A position in a CoreGroup with no thread, or a spread in another CoreGroup than a leg, throws at allocation: the server does not start; a client's ask is refused | MUST PORT | none |
 | P107 | Every path allocates a spread's legs before the spread: a held spread no longer ends the first start of a week | MUST PORT | none |
+| P108 | A missed fill that traded before the week whose ids the server holds is refused; a held position in an unlisted contract ends the start | MUST PORT | with the CME server's start-up and alert |
 | C54 | Logging takes 8,192 links; a live series' ring is 64 KB; `ServerSocket.PollPids` asks about each process once a pass | NOTHING TO PORT (C# Logging; `PollPids` optional, the C++ server has 64 clients at most) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.

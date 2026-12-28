@@ -2821,6 +2821,16 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - The walk over the legs moves from the public `OnAllocateInstrument(clientId, ref)` into the private one with `writeAdminReply`, which calls itself with false for each leg. The public one checks the client id and calls it with true.
 - **Why:** `LoadPositions` calls the private one, so at the first start of a week (no instruments file yet) a held spread whose legs were not allocated ended the start.
 - **Check:** a held calendar alone, and with both legs, its file read first: the start holds 3 positions in each book.
+### P108. MUST PORT, WITH THE CME SERVER: a missed fill of an earlier week is refused; an unlisted held position stops the start (C# `Provider/Server.cs`, `Execution/OrderIdAllocator.cs`; Spec.md "A fill the last server missed"; 2026-12-28)
+
+- **`OrderIdAllocator::GetWeekBegin(utc)`:** the Sunday 00:00 UTC at or before it; `GetFirstGeneration` uses it.
+- **`Server::_weekBegin`:** `GetWeekBegin(now)` at construction, then `GetWeekBegin(date)` first in `LoadAllocatedPositions(date)`, also when the week has no file. Not the clock's: a server may start on a Saturday for the week to come, or run past
+  Sunday 00:00 UTC. It is read only for orders this run does not know, so a running server's own fills never meet it.
+- **`OnMissedFill`,** in its first loop, after the unknown-order check: `ExchangeTimestamp < _weekBegin` throws `Server.OnFill: fill {fillId} of {quantity} at {price}, order {id}, traded {time}, must be of this week (from {weekBegin}): an earlier week's ids name
+  other positions (this one is {symbol} now); the fill is not booked, correct the position by hand`. Nothing is booked. An exchange time of 0 is refused too: nothing shows that it is this week's.
+- **The fill's own contract** is known to the adapter only (its SecurityID): **the CME server must raise an alert that names it,** with quantity, price and time, and go on.
+- **An unlisted held position:** `LoadPositions` throws at its end, as it did, and **CmeServer must not catch it**: every exception of `LoadAllocatedPositions` and `LoadPositions` ends the start. No type of its own is needed (this replaces P106's note on two types).
+- **Check:** in P100's second run, a fill of the first run's order dated seven days back: throws, nothing moves; the same fill dated today books. A held position in a contract that is not listed: the others load, then the start ends.
 ---
 
 ## 8. Do not port (C#-only)

@@ -100,6 +100,7 @@ public class Server : IDisposable
     private readonly long[] _drainRequestAtCloseByClientId;   // per client: the request issued at its close (listen thread only)
 
     private readonly uint _firstGeneration = (uint)OrderIdAllocator.GetFirstGeneration(DateTime.UtcNow);   // an order id below it was made before this server started
+    private Timestamp _weekBegin = Timestamp.FromDateTime(OrderIdAllocator.GetWeekBegin(DateTime.UtcNow));   // of the week whose position ids this server holds (LoadAllocatedPositions); a fill from before it names another week's
 
     // The fills each book's files held at startup, and the missed ones booked since: the server's own, and every strategy's. Read by OnMissedFill only.
     private readonly HashSet<BookedFill> _bookedServerFills = new();
@@ -1071,6 +1072,8 @@ public class Server : IDisposable
             OrderId fillOrderId = fill.OrderHeader.OrderId;
             if (!fillOrderId.IsSameOrder(orderId) || fillOrderId.Generation >= _firstGeneration || !_serverContext.IsPositionAllocated(fillOrderId))
                 throw new ArgumentOutOfRangeException(nameof(fills), $"Server.OnFill: unknown order {fillOrderId.ClientOrderId}, fill {fill.FillId} of {fill.Quantity} at {fill.Price}, must be an order this server holds, or one made before it started on a position it restored; the fill is not booked, correct the position by hand");
+            if (fill.OrderHeader.ExchangeTimestamp < _weekBegin)
+                throw new ArgumentOutOfRangeException(nameof(fills), $"Server.OnFill: fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fillOrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, must be of this week (from {_weekBegin}): an earlier week's ids name other positions (this one is {_serverContext.GetInstrument(_serverContext.GetInstrumentId(fillOrderId)).Symbol} now); the fill is not booked, correct the position by hand");
         }
 
         // Step 2: each fill in each book that lacks it, then on record as OnFill's are
@@ -1412,6 +1415,7 @@ public class Server : IDisposable
     /// the file once.
     public void LoadAllocatedPositions(Timestamp date)
     {
+        _weekBegin = Timestamp.FromDateTime(OrderIdAllocator.GetWeekBegin(date.ToDateTime));   // Why not the clock's: a server may start on a Saturday for the week to come
         FileSystemPath positionsFilePath = _serverContext.GetPositionsFilePath(date);
         if (!File.Exists(positionsFilePath))
             return;
