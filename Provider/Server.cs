@@ -887,11 +887,28 @@ public class Server : IDisposable
         Console.WriteLine($"{ServerName}::OnAllocatePosition()\n{allocatePosition}");
     }
 
+    // Refuses a position no CoreGroup thread would own: one in a CoreGroup without a thread, or a spread in another than its legs. While the
+    // server starts it ends the start; a client's ask is refused (the user's: fail loudly; see Spec.md "A position has one writer").
+    private void ThrowIfNotServed(Instrument instrument)
+    {
+        int coreGroupId = instrument.Header.State.CoreGroupId;
+        if (_injectionSockets[coreGroupId] == null)
+            throw new InvalidOperationException($"Server.ThrowIfNotServed: {instrument.Symbol} has a position but is in CoreGroup {coreGroupId}, must be in one with a thread; configure its segment and market-data channel on {ServerName}, the server does not start without them");
+        foreach (InstrumentLeg leg in instrument.Legs)
+        {
+            Instrument legInstrument = _serverContext.GetInstrument(leg.InstrumentId);
+            if (legInstrument.Header.State.CoreGroupId != coreGroupId)
+                throw new InvalidOperationException($"Server.ThrowIfNotServed: {instrument.Symbol} is in CoreGroup {coreGroupId}, its leg {legInstrument.Symbol} in {legInstrument.Header.State.CoreGroupId}, must be in one; configure the leg's segment and market-data channel with the spread's");
+        }
+    }
+
     // Makes a position that is not there yet, a spread's legs' and then the server's own in the instrument before it, each with the
     // ids the message names (the week's file's) or the next ones; then fills the message in with what the position is. Each one made,
     // and one given its order rows later, is posted to the audit, which names the position's fills there, and to the AllocatePosition event.
     private void AllocatePositionRows(ref AllocatePosition allocatePosition)
     {
+        ThrowIfNotServed(_serverContext.GetInstrument(allocatePosition.InstrumentId));
+
         // Step 1: a spread's legs', with as many order rows as the spread; one that is there keeps what it has
         ref InstrumentHeader instrumentHeader = ref _serverContext.GetInstrumentHeaderByInstrumentId(allocatePosition.InstrumentId).GetRef();
         AllocatePosition unnumberedAllocatePosition = allocatePosition with { StrategyPositionId = -1, ServerPositionId = -1, OrderRowStart = -1 };

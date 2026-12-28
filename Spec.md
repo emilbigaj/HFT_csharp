@@ -1233,6 +1233,12 @@ rule). The admin and listen threads inject a message instead, and that thread re
     `LoadAllocatedPositions` reads the queue itself after each line; unread, it filled at 4,096 messages and the server's start hung. The same message, with no rows, has a new spread's
     status worked out again when a click on a leg came between working it out and counting the spread (`IsAlgoStatusStale`; a fence on each side).
   - The two rows an algo writes (`PositionOrderState`, `AlgoState`) are still reset by the listen thread: their writer is gone.
+- **A position with no core thread stops the server's start** (the user's, 2026-12-28: "the server should fail loudly and not start"). `Server.AllocatePositionRows`
+  first checks (`ThrowIfNotServed`) that the instrument's CoreGroup has a thread, and that a spread's legs are in its own CoreGroup, as its fills and its switch
+  write their rows. While the server starts (`LoadAllocatedPositions`, `LoadPositions`) the exception ends the start, naming the contract and what to configure; a client's
+  ask is refused and the server goes on. It counts every position the week's file names, flat ones too, so a segment cannot be taken out in mid-week. Before, a
+  position's second line in that file ended the start with a null reference (found by HFT_cpp). An instrument that is only read needs no thread. HFT_cpp counted no
+  served spread with an unserved leg on 2026-12-28 (17,358 in Production); about 50 have a leg on another market-data channel, which must be configured with theirs.
 - **One read path.** `ReadExecution` reads the injection queue and every client's channel with one helper, `ReadMessages(source, isInjected)`, and one handler,
   `OnExecutionMessage`. They differ in two places: an injected order target is put on record by the server, as Logging's tap sees only what clients send, and only an
   injected `ControlPositionRows` counts.

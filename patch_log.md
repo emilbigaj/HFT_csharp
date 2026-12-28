@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A position with no core thread stops the server's start
+
+- Why: the user's rule, "the server should fail loudly and not start". A position whose segment the run does not serve has no thread to own its rows. `282111e`
+  ended such a start with a null reference, and only when the week's file gave the position order rows (found by HFT_cpp).
+- `Server.AllocatePositionRows` checks first (`ThrowIfNotServed`): the CoreGroup has a thread, and a spread's legs are in the spread's. At startup the exception, naming
+  the contract, ends the start; later only the ask is refused.
+- It counts flat positions of the week's file too: a segment cannot be taken out in mid-week.
+- Tested: both files, a refused strategy, a refused spread, every test of P100 to P105, and the mock's spread backtest (the same 1,764 fills).
+- C++: P106. CmeServer must end with the message.
+
 ## 2026-12-28 — A position's rows have one writer, and the server reads its two queues with one method
 
 - Why: the listen thread (a strategy restarting) and the admin thread (a position's order rows, a new spread's status) wrote rows the core thread also writes, and a

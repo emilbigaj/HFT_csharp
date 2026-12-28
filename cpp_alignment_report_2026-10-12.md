@@ -2806,6 +2806,16 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - **Your trap, an event with two fills for one position,** is unaffected: nothing here waits for a row.
 - **Not lockstep.** **Check:** your 200,000 meetings, with the listen side calling the new reset: no odd sequence, no wrong status; a Live strategy with a working position order restarted: Stopped, none working, and an order sent at once is refused.
 
+### P106. MUST PORT: a position with no CoreGroup thread stops the server's start (C# `Provider/Server.cs`; Spec.md "A position has one writer"; 2026-12-28)
+
+- **`Server::ThrowIfNotServed(instrument)`,** called first in `AllocatePositionRows`, before its spread's legs are walked: so for every line of the week's file, every position file and every ask. It throws when
+  - the instrument's CoreGroup has no injection socket (0, or one not in `ServerHeader::CoreGroupIds`): `Server.ThrowIfNotServed: {symbol} has a position but is in CoreGroup {id}, must be in one with a thread; configure its segment and market-data channel on {server}, the server does not start without them`;
+  - a leg's CoreGroup is not its spread's: `... {symbol} is in CoreGroup {id}, its leg {leg} in {id}, must be in one; configure the leg's segment and market-data channel with the spread's`.
+- **At startup nothing catches it:** `LoadAllocatedPositions` and `LoadPositions` let it through, and **CmeServer must end the process with the message.** It throws in the middle of `LoadPositions`, so whoever went on would lack every
+  position file after that one. A caller may catch only the unlisted-contract exception, which `LoadPositions` throws at its end with the rest loaded; in C++ the two have different types (`std::logic_error` here, `std::runtime_error` there). In `ReadAdmin` it is any failed allocation: the ask is answered refused and the server goes on.
+- **Flat positions count.** The week's file names every position made this week, so a segment taken out in mid-week stops the start until it is back.
+- **CoreGroup 0 stays without an injection socket**; `ReadAdmin` is unchanged.
+- **Check:** a week's file with a position in CoreGroup 0: no start, the message names it; the same for a held position's file; at run time a strategy asking for one is refused, as is a spread with a leg in CoreGroup 0; one whose legs are served is not.
 ---
 
 ## 8. Do not port (C#-only)

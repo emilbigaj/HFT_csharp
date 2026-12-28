@@ -47,6 +47,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P103 | `FloorToTicks` / `CeilingToTicks` take a price within 1e-6 of a tick as that tick | MUST PORT | none |
 | P104 | A product's spreads are published nearest first (first leg's last trade, then the last leg's); out of order throws; the caller sorts | MUST PORT | with the CME server's publishing order |
 | P105 | Position rows are written by their CoreGroup thread alone: the admin and listen threads inject messages (`ControlPositionRows` 204, in-process); `ReadExecution` reads the injection socket and the clients with one helper | MUST PORT | none |
+| P106 | A position in a CoreGroup with no thread, or a spread in another CoreGroup than a leg, throws at allocation: the server does not start; a client's ask is refused | MUST PORT | none |
 | C54 | Logging takes 8,192 links; a live series' ring is 64 KB; `ServerSocket.PollPids` asks about each process once a pass | NOTHING TO PORT (C# Logging; `PollPids` optional, the C++ server has 64 clients at most) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
