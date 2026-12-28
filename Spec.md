@@ -1723,6 +1723,7 @@ hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFil
   each missed fill booked is added. A resent fill goes only to the book that lacks it, so a crash between the strategy's record and the
   server's is made good too. The key is the order id (with the leg's position in it) and the fill id: CME repeats a fill id on other
   orders (164 of 6,398 in Production, 2026-12-16 to 12-24), and order id with fill id never (HFT_cpp's count).
+  One lock guards the two sets: several CoreGroup threads can book missed fills at once.
 - **The files are complete by then.** Logging drains a dead server's rings and drops its links before it accepts the next server's, and
   the constructor waits for that. A fill line newer (by NIC time: a resent fill keeps its first exchange time) than its book's last
   position line is not counted as booked: the crash fell between the two lines, and the restored position lacks it. It is printed.

@@ -2729,7 +2729,7 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
   - strategy position, and its key not in `_bookedStrategyFills`: add it; lock, `PositionHeader::OnFill`, unlock; send the fill and the row on the strategy's channel;
   - key not in `_bookedServerFills`: add it; the server's row the same way; `RiskLayer::OnFill(fill, isReserved = false)`; audit the fill and the row; the `Fill` event;
   - print the fill, the order and which books took it. No order state is written or sent.
-- **Key:** the fill's own `ClientOrderId` (a leg's holds the leg's position) and `FillId`.
+- **Key:** the fill's own `ClientOrderId` (a leg's holds the leg's position) and `FillId`. One lock around each add: several CoreGroup threads can book missed fills at once.
 - **`_firstGeneration`:** `(uint32) OrderIdAllocator::GetFirstGeneration(utcNow)` when the server is constructed.
 - **`LoadAllocatedPositions`, step 4,** after each line's rows are made: `LoadBookedFills(server directory, symbol, _bookedServerFills)`, and for a strategy position
   `LoadBookedFills(strategy directory, symbol, _bookedStrategyFills)`: every line of `Fills/<symbol>.fill` whose `NicTimestamp` is at or before the last position

@@ -11,6 +11,7 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 - `Server.OnMissedFill`: a fill of an order made before this server started is booked to the positions its ids name, in each book whose files lack it.
   `LoadAllocatedPositions` reads what the files hold, so nothing is booked twice. Other unknown orders still throw, with a message that names the fill.
 - `OrderIdAllocator.RaiseGeneration`, called as a client connects, and the client's `isReserved`: an earlier process's order releases nothing here.
+- One lock guards the sets of booked fills, as several CoreGroup threads can book missed fills at once (found by HFT_cpp in 138c0bf).
 - Tested over five crashed runs (Spec.md "A fill the last server missed"). No layout or wire change; nothing on the normal fill path.
 - C++: P100. The live server is C++, so production has this only once it is ported and deployed, and CME keeps its sequence number after `OnFill`.
 

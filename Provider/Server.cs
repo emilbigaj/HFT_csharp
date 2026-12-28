@@ -85,6 +85,7 @@ public class Server : IDisposable
     // The fills each book's files held at startup, and the missed ones booked since: the server's own, and every strategy's. Read by OnMissedFill only.
     private readonly HashSet<BookedFill> _bookedServerFills = new();
     private readonly HashSet<BookedFill> _bookedStrategyFills = new();
+    private bool _bookedFillsLock;   // guards both: after a restart several CoreGroup threads can book missed fills at once
     private readonly record struct BookedFill(ulong ClientOrderId, ulong FillId);   // Why both: the exchange repeats a fill id on other orders (see Spec.md "A fill the last server missed")
 
     private bool _isDisposed;
@@ -955,7 +956,7 @@ public class Server : IDisposable
             int coreGroupId = instrument.Header.State.CoreGroupId;
             BookedFill bookedFill = new(fillOrderId.ClientOrderId, fill.FillId);
 
-            bool isMissedByStrategy = !fillOrderId.IsServerPosition && _bookedStrategyFills.Add(bookedFill);
+            bool isMissedByStrategy = !fillOrderId.IsServerPosition && TryAddBookedFill(_bookedStrategyFills, bookedFill);
             if (isMissedByStrategy)
             {
                 BookFill(ref positionEntry, in fill, instrument);
@@ -963,7 +964,7 @@ public class Server : IDisposable
                 WriteToExecution(positionHeader.StrategyId, coreGroupId, in positionHeader);
             }
 
-            bool isMissedByServer = _bookedServerFills.Add(bookedFill);
+            bool isMissedByServer = TryAddBookedFill(_bookedServerFills, bookedFill);
             if (isMissedByServer)
             {
                 ref SharedArrayEntry<PositionHeader> serverPositionEntry = ref _serverContext.GetServerPositionHeader(positionHeader.ServerPositionId);
@@ -975,6 +976,13 @@ public class Server : IDisposable
             }
             Console.WriteLine($"Server.OnMissedFill: {instrument.Symbol} fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fillOrderId.ClientOrderId}: booked to the strategy {isMissedByStrategy}, to the server {isMissedByServer}");
         }
+    }
+
+    // Adds the fill to a book's; false when the book has it.
+    private bool TryAddBookedFill(HashSet<BookedFill> bookedFills, BookedFill bookedFill)
+    {
+        using RAIISpinLock spinLock = new(ref _bookedFillsLock);
+        return bookedFills.Add(bookedFill);
     }
 
     private static void BookFill(ref SharedArrayEntry<PositionHeader> positionEntry, in Fill fill, Instrument instrument)
