@@ -24,6 +24,7 @@ public enum ControlType : byte
     RiskLimit = 201,
     TransferPosition = 202,
     RiskLimitRequest = 203,
+    PositionRows = 204,   // never on a socket: the server's admin thread to a CoreGroup's (ControlPositionRows)
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -100,6 +101,17 @@ public struct ControlAlgoStatus()
     {
         return Json.Serialize(this);
     }
+}
+
+// The server's admin thread -> the position's CoreGroup thread, through its injection socket: finish the row of a position just handed out
+// (see Spec.md "A position has one writer").
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct ControlPositionRows()
+{
+    public readonly Header<ControlType> Header = new(ControlType.PositionRows);
+    public OrderId OrderId;            // a template: the position
+    public int OrderRowStart = -1;     // its block of algo order rows
+    public int OrderRowCount = 0;      // 0: it has none coming, only its algo status is worked out again
 }
 
 // Client -> server request: config fields only. The server owns every limit row, its own positions' (the firm's limits) and each strategy's, and a client never sends one (see Spec.md).

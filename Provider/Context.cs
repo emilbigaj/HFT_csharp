@@ -1565,8 +1565,25 @@ public sealed class ServerContext : Context
         return _algoStatus;
     }
 
-    // Writes a position's status, a spread's from its legs' whatever is asked; true when it changed. Why the legs are read under the lock: the
-    // admin thread making a spread and a click on its leg may race, and whoever writes last must have read the leg last.
+    // Whether a spread just handed out missed a click on one of its legs: the click looked for spreads before this one was counted. The admin thread asks its CoreGroup's to set it right.
+    public bool IsAlgoStatusStale(in PositionHeader positionHeader)
+    {
+        Interlocked.MemoryBarrier();   // Why: the count is written before the legs are read (Server.OnControlAlgoStatus has the other fence)
+        return GetRowAlgoStatus(in positionHeader, positionHeader.AlgoStatus) != positionHeader.AlgoStatus;
+    }
+
+    // Gives a position its block of order rows, once. CoreGroup thread, the row's only writer. Why the start first: a reader that sees a count reads the rows it names
+    public void SetOrderRows(in ControlPositionRows controlPositionRows)
+    {
+        ref SharedArrayEntry<PositionHeader> positionEntry = ref GetPositionHeader(controlPositionRows.OrderId);
+        ref PositionHeader positionHeader = ref positionEntry.GetRef();
+        positionEntry.AcquireLock();
+        Volatile.Write(ref positionHeader.OrderRowStart, controlPositionRows.OrderRowStart);
+        Volatile.Write(ref positionHeader.OrderRowCount, (byte)controlPositionRows.OrderRowCount);
+        positionEntry.ReleaseLock();
+    }
+
+    // Writes a position's status, a spread's from its legs' whatever is asked; true when it changed. CoreGroup thread, the row's only writer.
     public bool TrySetAlgoStatus(OrderId orderId, AlgoStatus outrightAlgoStatus)
     {
         ref SharedArrayEntry<PositionHeader> positionEntry = ref GetPositionHeader(orderId);
@@ -1616,8 +1633,7 @@ public sealed class ServerContext : Context
         _serverPositionHeaders.GetEntry(newPositionId).Write(in positionHeader);
         SetServerHeaderCount(ref ServerHeader.GetRef().ServerPositionsCount, newPositionId + 1);
         _serverPositionIdByInstrumentId.GetEntry(instrumentId).Write(in newPositionId);
-        if (GetInstrument(instrumentId).IsLegged)
-            TrySetAlgoStatus(new OrderId { PositionId = newPositionId, IsServerPosition = true }, AlgoStatus.Live);   // Why again: a click on a leg before the count above did not find this row
+
         return newPositionId;
     }
 
@@ -1632,21 +1648,18 @@ public sealed class ServerContext : Context
     // A strategy's position in an instrument it reads: its position row from its file, its working-risk and risk-limit rows and its block
     // of order rows. Once per strategy and instrument; asked again it returns the one there is. The block is the strategy's own first
     // ask's and then fixed for the week: a position the server loaded by itself (0 rows asked) has none until then. Returns its
-    // StrategyPositionId. allocatePosition says whose, where and how many order rows, and, from the week's file, which ids. Admin thread.
-    public int AllocateStrategyPosition(in AllocatePosition allocatePosition)
+    // StrategyPositionId. allocatePosition says whose, where and how many order rows, and, from the week's file, which ids. A position that
+    // was there without order rows gets its block as newOrderRowStart (else -1), for its CoreGroup's thread to write (SetOrderRows). Admin thread.
+    public int AllocateStrategyPosition(in AllocatePosition allocatePosition, out int newOrderRowStart)
     {
-        // Step 1: made already: the live row is fresher than its file and may be mid-fill on the CoreGroup thread
+        // Step 1: made already: the live row is fresher than its file, and its CoreGroup's thread's to write
+        newOrderRowStart = -1;
         int strategyId = allocatePosition.StrategyId;
         int instrumentId = allocatePosition.InstrumentId;
         if (TryGetStrategyPositionId(strategyId, instrumentId, out int existingPositionId))
         {
-            ref PositionHeader existingPositionHeader = ref GetStrategyPositionHeader(existingPositionId).GetRef();
-            if (existingPositionHeader.OrderRowCount == 0 && allocatePosition.OrderRowCount > 0)
-            {
-                // Why the start first: a reader that sees a count reads the rows it names
-                Volatile.Write(ref existingPositionHeader.OrderRowStart, AllocateOrderRows(in allocatePosition));
-                Volatile.Write(ref existingPositionHeader.OrderRowCount, (byte)allocatePosition.OrderRowCount);
-            }
+            if (GetStrategyPositionHeader(existingPositionId).GetReadonlyRef().OrderRowCount == 0 && allocatePosition.OrderRowCount > 0)
+                newOrderRowStart = AllocateOrderRows(in allocatePosition);
             return existingPositionId;
         }
 
@@ -1677,8 +1690,7 @@ public sealed class ServerContext : Context
         _algoStates.GetEntry(newPositionId).Write(new AlgoState());
         _strategyPositionHeaders.GetEntry(newPositionId).Write(in positionHeader);
         SetServerHeaderCount(ref ServerHeader.GetRef().StrategyPositionsCount, newPositionId + 1);
-        if (GetInstrument(instrumentId).IsLegged)
-            TrySetAlgoStatus(new OrderId { PositionId = newPositionId }, AdmittedAlgoStatus);   // Why again: as for the server's position
+
         return newPositionId;
     }
 
@@ -1702,31 +1714,8 @@ public sealed class ServerContext : Context
     // A backtest has no operator to start its algos, and the RiskLayer refuses a stopped algo with AlgoIsStopped. Realtime is forced
     // Stopped rather than left to whatever a restored row said: a persisted Live would otherwise re-arm a strategy with nobody asking
     // for it. Enabling a strategy in production is a deliberate human act.
-    private static AlgoStatus AdmittedAlgoStatus => Clock.Mode == ClockMode.Simulation ? AlgoStatus.Live : AlgoStatus.Stopped;
+    public static AlgoStatus AdmittedAlgoStatus => Clock.Mode == ClockMode.Simulation ? AlgoStatus.Live : AlgoStatus.Stopped;
 
-    // A strategy about to be admitted again starts as a new one does: on every position it holds, its algo's switch, behaviours and
-    // position order start over; its quantity, price and profit stay. Called with no process behind the name and none of its orders
-    // working, on the listen thread. Why under each row's lock: the CoreGroup thread may be booking a manual order's fill or a user's click.
-    public void ResetStrategyPositions(int strategyId)
-    {
-        int strategyPositionsCount = ServerHeader.GetReadonlyRef().StrategyPositionsCount;
-        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
-        {
-            ref SharedArrayEntry<PositionHeader> positionHeaderEntry = ref GetStrategyPositionHeader(strategyPositionId);
-            if (!positionHeaderEntry.GetReadonlyRef().IsAllocated || positionHeaderEntry.GetReadonlyRef().StrategyId != strategyId)
-                continue;
-            positionHeaderEntry.AcquireLock();
-            positionHeaderEntry.GetRef().AlgoStatus = AdmittedAlgoStatus;
-            positionHeaderEntry.ReleaseLock();
-            ref SharedArrayEntry<PositionOrderTarget> positionOrderTargetEntry = ref GetPositionOrderTarget(strategyPositionId);
-            positionOrderTargetEntry.AcquireLock();
-            positionOrderTargetEntry.GetRef() = new PositionOrderTarget();
-            positionOrderTargetEntry.ReleaseLock();
-            // Why RecoveryWrite: the strategy wrote these two and may have died mid-write
-            GetPositionOrderState(strategyPositionId).RecoveryWrite(new PositionOrderState());
-            GetAlgoState(strategyPositionId).RecoveryWrite(new AlgoState());
-        }
-    }
 
     // The client reads the instrument: it joins the instrument's clients. No position: that is asked for apart.
     public void AllocateInstrument(int clientId, int instrumentId)

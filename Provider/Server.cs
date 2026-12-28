@@ -58,9 +58,28 @@ public class Server : IDisposable
     // off-thread writer on the same CCD, so the lock line stays CCD-resident.
     private readonly ExecutionLock[] _recvFromExchangeLocks = new ExecutionLock[8];
 
-    // Per-CoreGroup OrderTarget injection socket: the listen thread's close-out cancels EnqueueOrderTarget()
-    // here, the ReadExecution(cg) thread reads and sends them, so it stays the sole order sender (see Spec.md "Socket close protocol").
-    private readonly InProcessSocket<OrderTarget>?[] _orderTargetSockets = new InProcessSocket<OrderTarget>?[8];
+    // Per-CoreGroup injection socket: what another thread wants done to an order or a position, it writes here (Inject), and the
+    // ReadExecution(cg) thread reads it as it reads a client's channel, so it stays the sole order sender and the positions' only writer
+    // (see Spec.md "A position has one writer").
+    private readonly InProcessSocket?[] _injectionSockets = new InProcessSocket?[8];
+
+    // What ReadExecution reads messages from: a client's channel or the injection socket. Structs, so the shared loop is compiled for each and inlined.
+    private interface IMessageSource
+    {
+        ReadStatus TryRead(out ReadOnlySpan<byte> rdst);
+    }
+
+    private readonly struct ClientChannel(ServerSocket serverSocket, int clientId, int coreGroupId) : IMessageSource
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadStatus TryRead(out ReadOnlySpan<byte> rdst) => serverSocket.TryRead(clientId, coreGroupId, out rdst);
+    }
+
+    private readonly struct InjectionChannel(InProcessSocket injectionSocket) : IMessageSource
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadStatus TryRead(out ReadOnlySpan<byte> rdst) => injectionSocket.TryRead(out rdst);
+    }
 
     // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set at position allocation
     // (admin thread) and when a client opens, cleared when it closes (listen thread); read on the CoreGroup threads =>
@@ -139,11 +158,11 @@ public class Server : IDisposable
         _drainAcknowledgedByCoreGroupId = new PaddedLong[SocketChannel.ChannelCount];
         _drainRequestAtCloseByClientId = new long[serverHeader.ClientIds.Length];
 
-        // One OrderTarget injection socket per EXECUTION CoreGroup (admin carries none). Its writer waits while it is full, so its length bounds no close-out
+        // One injection socket per EXECUTION CoreGroup (admin carries none). Its writer waits while it is full, so its length bounds no close-out
         foreach (int coreGroupId in serverHeader.CoreGroupIds)
         {
             if (coreGroupId != SocketChannel.Admin)
-                _orderTargetSockets[coreGroupId] = new InProcessSocket<OrderTarget>($"{ServerName}.OrderTargets{coreGroupId}", OrderIdAllocator.ManualOrderRowsCapacity);
+                _injectionSockets[coreGroupId] = new InProcessSocket($"{ServerName}.Injection{coreGroupId}", OrderIdAllocator.ManualOrderRowsCapacity, Unsafe.SizeOf<PositionOrderTarget>());   // the largest message injected
         }
 
         _serverSocket.AllocateClientId = _serverContext.AllocateClientId;
@@ -186,101 +205,117 @@ public class Server : IDisposable
         _serverSocket.Listen();
     }
 
-    // Writer API for the injection socket (derives cg from the instrument). The listen thread's close-out cancels call this
-    // instead of sending; a full socket makes it wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
-    public void EnqueueOrderTarget(in OrderTarget orderTarget)
-    {
-        _orderTargetSockets[_serverContext.GetCoreGroupId(orderTarget.OrderHeader.OrderId)]!.Write(in orderTarget);
-    }
+    // Hands a message about an order or a position to the thread that owns it, its instrument's CoreGroup's. The listen and admin threads
+    // call this instead of writing a row or sending; a full socket makes them wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
+    private void Inject<T>(OrderId orderId, in T message) where T : unmanaged => _injectionSockets[_serverContext.GetCoreGroupId(orderId)]!.Write(in message);
 
     // Per-CoreGroup hot loop: ONE thread per CoreGroup runs ReadFromIlink() then this with its own
     // coreGroupId, so exchange fills/states/rejects and every connected client's targets and controls
     // for THIS segment apply on the same thread — every row the segment owns has exactly one writer.
     // One reader thread per (client, channel) => SPSC-safe; different segments touch different
-    // ReadOnlySockets. It also drains the injection socket first (off-thread cancels).
+    // ReadOnlySockets. It reads the injection socket first, by the same code (what other threads want done).
     // Realtime: the caller wraps this in try/catch -> AlertManager.OnException (as Scenario's ReadSocket loop); simulation: the Clock's exceptions go to the AlertManager.
-    /// Drains the injected targets and every client's channel for this CoreGroup. Returns true if it read anything.
+    /// Drains the injection socket and every client's channel for this CoreGroup. Returns true if it read anything.
     public bool ReadExecution(int coreGroupId)
     {
-        bool isRead = false;
-
-        // Drain injected OrderTargets first (off-thread cancels): sole reader, no lock
-        InProcessSocket<OrderTarget>? orderTargetSocket = _orderTargetSockets[coreGroupId];
-        while (orderTargetSocket != null && orderTargetSocket.TryRead(out OrderTarget orderTarget))
-        {
-            SendServerOrderTarget(in orderTarget);
-            isRead = true;
-        }
-
+        // Why the clients before the injection socket: a client polled from this pass on was announced after what was injected for it, so that is read first
         Bitset64 clientIds = new Bitset64(_clientIdsByCoreGroupId[coreGroupId].AtomicLoad());
+        bool isRead = ReadInjectionSocket(coreGroupId);
         foreach (int clientId in clientIds)
-        {
-            while (_serverSocket.TryRead(clientId, coreGroupId, out ReadOnlySpan<byte> rdst) == ReadStatus.New)
-            {
-                if (rdst.IsEmpty)
-                    continue;
-                isRead = true;
-
-                byte msgType = rdst[0];
-                switch (msgType)
-                {
-                    case (byte)OrderType.OrderTarget:
-                    {
-                        ref readonly OrderTarget orderTarget = ref MemoryMarshal.AsRef<OrderTarget>(rdst);
-                        OnOrderTarget(in orderTarget);
-                        break;
-                    }
-                    case (byte)OrderType.OrderRejected:
-                    {
-                        ref readonly OrderRejected orderRejected = ref MemoryMarshal.AsRef<OrderRejected>(rdst);
-                        // A manual order is not the algo's: its refusal never stops the strategy it books to (see Spec.md).
-                        if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
-                            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId, AlgoStatus.Stopped);
-                        break;
-                    }
-                    case (byte)ControlType.RiskLimit:
-                    {
-                        ref readonly ControlRiskLimit controlRiskLimit = ref MemoryMarshal.AsRef<ControlRiskLimit>(rdst);
-                        OnControlRiskLimit(in controlRiskLimit);
-                        break;
-                    }
-                    case (byte)ControlType.RiskLimitRequest:
-                    {
-                        ref readonly RiskLimitRequest riskLimitRequest = ref MemoryMarshal.AsRef<RiskLimitRequest>(rdst);
-                        OnRiskLimitRequest(in riskLimitRequest);
-                        break;
-                    }
-                    case (byte)ControlType.AlgoStatus:
-                    {
-                        ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rdst);
-                        // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
-                        // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
-                        OnControlAlgoStatus(controlAlgoStatus.OrderId, controlAlgoStatus.AlgoStatus, shouldCancelAlgoOrders: controlAlgoStatus.AlgoStatus != AlgoStatus.Live);
-                        break;
-                    }
-                    case (byte)ControlType.TransferPosition:
-                    {
-                        ref readonly ControlTransferPosition controlTransferPosition = ref MemoryMarshal.AsRef<ControlTransferPosition>(rdst);
-                        OnControlTransferPosition(in controlTransferPosition);
-                        break;
-                    }
-                    case (byte)OrderType.PositionOrderTarget:
-                    {
-                        ref readonly PositionOrderTarget positionOrderTarget = ref MemoryMarshal.AsRef<PositionOrderTarget>(rdst);
-                        OnPositionOrderTarget(in positionOrderTarget);
-                        break;
-                    }
-                    default:
-                        break;
-                }
-            }
-        }
+            isRead |= ReadMessages(new ClientChannel(_serverSocket, clientId, coreGroupId), isInjected: false);
 
         // Why: one cached read per pass; a write only after a client closed: everything this pass read is now handled (see Spec.md)
         long drainRequest = Volatile.Read(ref _drainRequest.Value);
         if (drainRequest != _drainAcknowledgedByCoreGroupId[coreGroupId].Value)
             Volatile.Write(ref _drainAcknowledgedByCoreGroupId[coreGroupId].Value, drainRequest);
         return isRead;
+    }
+
+    // The CoreGroup thread's, and before the threads run the loader's (LoadAllocatedPositions).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool ReadInjectionSocket(int coreGroupId)
+    {
+        InProcessSocket? injectionSocket = _injectionSockets[coreGroupId];
+        return injectionSocket != null && ReadMessages(new InjectionChannel(injectionSocket), isInjected: true);
+    }
+
+    // Reads and handles every message waiting on a client's channel or the injection socket. Returns true if it read anything. Hot path: no allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool ReadMessages<TMessageSource>(TMessageSource messageSource, bool isInjected) where TMessageSource : struct, IMessageSource
+    {
+        bool _isRead = false;
+        while (messageSource.TryRead(out ReadOnlySpan<byte> rdst) == ReadStatus.New)
+        {
+            if (rdst.IsEmpty)
+                continue;
+            _isRead = true;
+            OnExecutionMessage(rdst, isInjected);
+        }
+        return _isRead;
+    }
+
+    // One message for this CoreGroup, whoever sent it. CoreGroup thread only.
+    private void OnExecutionMessage(ReadOnlySpan<byte> rdst, bool isInjected)
+    {
+        switch (rdst[0])
+        {
+            case (byte)OrderType.OrderTarget:
+            {
+                ref readonly OrderTarget orderTarget = ref MemoryMarshal.AsRef<OrderTarget>(rdst);
+                // Why: Logging's tap records what a client sent; what the server sends itself it puts on record here
+                if (isInjected)
+                    SendServerOrderTarget(in orderTarget);
+                else
+                    OnOrderTarget(in orderTarget);
+                break;
+            }
+            case (byte)OrderType.OrderRejected:
+            {
+                ref readonly OrderRejected orderRejected = ref MemoryMarshal.AsRef<OrderRejected>(rdst);
+                // A manual order is not the algo's: its refusal never stops the strategy it books to (see Spec.md).
+                if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
+                    OnControlAlgoStatus(orderRejected.OrderHeader.OrderId, AlgoStatus.Stopped);
+                break;
+            }
+            case (byte)ControlType.RiskLimit:
+            {
+                ref readonly ControlRiskLimit controlRiskLimit = ref MemoryMarshal.AsRef<ControlRiskLimit>(rdst);
+                OnControlRiskLimit(in controlRiskLimit);
+                break;
+            }
+            case (byte)ControlType.RiskLimitRequest:
+            {
+                ref readonly RiskLimitRequest riskLimitRequest = ref MemoryMarshal.AsRef<RiskLimitRequest>(rdst);
+                OnRiskLimitRequest(in riskLimitRequest);
+                break;
+            }
+            case (byte)ControlType.AlgoStatus:
+            {
+                ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rdst);
+                // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
+                // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
+                OnControlAlgoStatus(controlAlgoStatus.OrderId, controlAlgoStatus.AlgoStatus, shouldCancelAlgoOrders: controlAlgoStatus.AlgoStatus != AlgoStatus.Live);
+                break;
+            }
+            case (byte)ControlType.TransferPosition:
+            {
+                ref readonly ControlTransferPosition controlTransferPosition = ref MemoryMarshal.AsRef<ControlTransferPosition>(rdst);
+                OnControlTransferPosition(in controlTransferPosition);
+                break;
+            }
+            case (byte)OrderType.PositionOrderTarget:
+            {
+                ref readonly PositionOrderTarget positionOrderTarget = ref MemoryMarshal.AsRef<PositionOrderTarget>(rdst);
+                OnPositionOrderTarget(in positionOrderTarget);
+                break;
+            }
+            case (byte)ControlType.PositionRows when isInjected:   // Why only then: no client may move a position's order rows
+            {
+                ref readonly ControlPositionRows controlPositionRows = ref MemoryMarshal.AsRef<ControlPositionRows>(rdst);
+                OnControlPositionRows(in controlPositionRows);
+                break;
+            }
+        }
     }
 
     // Realtime: the caller wraps this in try/catch -> AlertManager.OnException (as Scenario's ReadSocket loop); simulation: the Clock's exceptions go to the AlertManager.
@@ -397,7 +432,9 @@ public class Server : IDisposable
             SetAlgoStatus(legOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged);
         }
 
-        // Step 2: every spread of the same book that trades one of them, from its legs
+        // Step 2: every spread of the same book that trades one of them, from its legs. Why the fence: a spread made meanwhile is either
+        // counted here or sees the legs just written (IsAlgoStatusStale has the other one)
+        Interlocked.MemoryBarrier();
         ref readonly ServerHeader serverHeader = ref _serverContext.ServerHeader.GetReadonlyRef();
         int positionsCount = orderId.IsServerPosition ? serverHeader.ServerPositionsCount : serverHeader.StrategyPositionsCount;
         for (int positionId = 0; positionId < positionsCount; positionId++)
@@ -410,6 +447,16 @@ public class Server : IDisposable
             if (spreadInstrument.IsLegged && spreadInstrument.SharesLegWith(instrument))
                 SetAlgoStatus(spreadOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged || positionId == orderId.PositionId);
         }
+    }
+
+    // What the admin thread found missing on a position it had just handed out: its block of order rows, or, on a spread, a click on a leg
+    // that came before the spread could be found. CoreGroup thread only.
+    private void OnControlPositionRows(in ControlPositionRows controlPositionRows)
+    {
+        if (controlPositionRows.OrderRowCount > 0)
+            _serverContext.SetOrderRows(in controlPositionRows);
+        AlgoStatus algoStatus = _serverContext.GetPositionHeader(controlPositionRows.OrderId).GetReadonlyRef().AlgoStatus;
+        SetAlgoStatus(controlPositionRows.OrderId, algoStatus, shouldCancelAlgoOrders: false, isNamedByUser: false);   // an outright keeps its own, a spread takes its legs'
     }
 
     // One row's status, on record when it changed, as a fill's rows are. Its orders are cancelled when it changed or the user named it. Why not
@@ -479,7 +526,7 @@ public class Server : IDisposable
         acceptedPositionOrderTarget.OrderHeader.ExchangeTimestamp = now;
         acceptedPositionOrderTarget.OrderHeader.NicTimestamp = now;
 
-        // Step 3: the row, then on record as a switch's row is. Why under the lock: a returning strategy's reset writes it too (ServerContext.ResetStrategyPositions)
+        // Step 3: the row, then on record as a switch's row is
         positionOrderTargetEntry.AcquireLock();
         positionOrderTargetEntry.GetRef() = acceptedPositionOrderTarget;
         positionOrderTargetEntry.ReleaseLock();
@@ -563,7 +610,7 @@ public class Server : IDisposable
             orderTargetEntry.RecoveryWrite(in orderTarget);
             // Why: only a working slot's cancel is sent: a torn idle row's id may name no instrument, and the lookup would throw
             if (isWorking)
-                EnqueueOrderTarget(in orderTarget);
+                Inject(orderTarget.OrderHeader.OrderId, in orderTarget);
         }
         return _isClosedOut;
     }
@@ -575,8 +622,35 @@ public class Server : IDisposable
     {
         if (!TryCloseOutOrders(clientId))
             return false;
-        _serverContext.ResetStrategyPositions(clientId);
+        ResetStrategyPositions(clientId);
         return true;
+    }
+
+    // A strategy about to be admitted again starts as a new one does: on every position it holds, its algo's switch, behaviours and
+    // position order start over; its quantity, price and profit stay. The position's rows are its CoreGroup thread's, so that thread is
+    // asked, by the messages a user's clicks send; it reads them before the new process's first order (see Spec.md "A position has one writer"). Listen thread.
+    private void ResetStrategyPositions(int strategyId)
+    {
+        int strategyPositionsCount = _serverContext.ServerHeader.GetReadonlyRef().StrategyPositionsCount;
+        for (int strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
+        {
+            // Step 1: the strategy's own
+            ref readonly PositionHeader positionHeader = ref _serverContext.GetStrategyPositionHeader(strategyPositionId).GetReadonlyRef();
+            if (!positionHeader.IsAllocated || positionHeader.StrategyId != strategyId)
+                continue;
+            OrderId orderId = new() { PositionId = strategyPositionId };
+
+            // Step 2: its switch and its position order, if they are on; a spread has no switch: its legs' turn it
+            bool isSpread = _serverContext.GetInstrument(positionHeader.InstrumentId).IsLegged;
+            if (!isSpread && positionHeader.AlgoStatus != ServerContext.AdmittedAlgoStatus)
+                Inject(orderId, new ControlAlgoStatus() { OrderId = orderId, AlgoStatus = ServerContext.AdmittedAlgoStatus });
+            if (_serverContext.GetPositionOrderTarget(strategyPositionId).GetReadonlyRef().PositionOrderTargetStatus == OrderStateStatus.Active)
+                Inject(orderId, new PositionOrderTarget() { OrderHeader = new() { OrderId = orderId }, PositionOrderTargetStatus = OrderStateStatus.Done });
+
+            // Step 3: the two rows its algo writes. Why here: their writer is gone, and it may have died mid-write
+            _serverContext.GetPositionOrderState(strategyPositionId).RecoveryWrite(new PositionOrderState());
+            _serverContext.GetAlgoState(strategyPositionId).RecoveryWrite(new AlgoState());
+        }
     }
 
     // Every CoreGroup thread has finished a pass since the client's close: nothing it read from the client is still in flight.
@@ -842,15 +916,19 @@ public class Server : IDisposable
 
         // Step 3: the position itself
         ServerHeader serverHeaderBefore = _serverContext.ServerHeader.GetReadonlyRef();
+        int _newOrderRowStart = -1;   // of a block just handed to a position that was there: not in its row yet
         ref readonly PositionHeader positionHeader = ref isServerPosition
             ? ref _serverContext.GetServerPositionHeader(_serverContext.AllocateServerPosition(allocatePosition.InstrumentId, allocatePosition.ServerPositionId)).GetReadonlyRef()
-            : ref _serverContext.GetStrategyPositionHeader(_serverContext.AllocateStrategyPosition(in allocatePosition)).GetReadonlyRef();
+            : ref _serverContext.GetStrategyPositionHeader(_serverContext.AllocateStrategyPosition(in allocatePosition, out _newOrderRowStart)).GetReadonlyRef();
 
-        // Step 4: what it is
+        // Step 4: what it is; what its row still lacks goes to its CoreGroup's thread, the row's writer once the position is out (see Spec.md "A position has one writer")
+        bool hasNewOrderRows = _newOrderRowStart >= 0;
         allocatePosition.StrategyPositionId = positionHeader.StrategyPositionId;
         allocatePosition.ServerPositionId = positionHeader.ServerPositionId;
-        allocatePosition.OrderRowStart = positionHeader.OrderRowStart;
-        allocatePosition.OrderRowCount = positionHeader.OrderRowCount;
+        allocatePosition.OrderRowStart = hasNewOrderRows ? _newOrderRowStart : positionHeader.OrderRowStart;
+        allocatePosition.OrderRowCount = hasNewOrderRows ? allocatePosition.OrderRowCount : positionHeader.OrderRowCount;
+        if (hasNewOrderRows || _serverContext.IsAlgoStatusStale(in positionHeader))
+            Inject(allocatePosition.NewOrderId(), new ControlPositionRows() { OrderId = allocatePosition.NewOrderId(), OrderRowStart = _newOrderRowStart, OrderRowCount = hasNewOrderRows ? allocatePosition.OrderRowCount : 0 });
         allocatePosition.InstrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
         allocatePosition.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
         allocatePosition.Symbol = instrumentHeader.Symbology.Symbol;
@@ -1254,8 +1332,8 @@ public class Server : IDisposable
             marketDataRing.Dispose();
 
         // Why after the server socket: its listen thread, the injection sockets' writer, has stopped
-        foreach (InProcessSocket<OrderTarget>? orderTargetSocket in _orderTargetSockets)
-            orderTargetSocket?.Dispose();
+        foreach (InProcessSocket? injectionSocket in _injectionSockets)
+            injectionSocket?.Dispose();
 
         // Why after the server socket: its admin thread, the admin channel's only other writer, has stopped
         if (Clock.Mode == ClockMode.Realtime)
@@ -1347,6 +1425,7 @@ public class Server : IDisposable
             allocatePosition.ClientId = strategyId;
             allocatePosition.InstrumentId = allocateInstrument.InstrumentId;
             AllocatePositionRows(ref allocatePosition);
+            ReadInjectionSocket(_serverContext.GetInstrument(allocatePosition.InstrumentId).Header.State.CoreGroupId);   // Why here: a position's second line, with its order rows, injects them, and no CoreGroup thread runs yet
 
             // Step 4: the fills its files hold, so one the exchange sends again is not booked twice
             LoadBookedFills(_serverContext.DirectoryPath, allocatePosition.Symbol.ToString(), _bookedServerFills);

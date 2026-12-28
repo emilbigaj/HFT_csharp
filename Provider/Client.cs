@@ -541,6 +541,18 @@ public abstract class Client
         if (MemoryMarshal.AsRef<AllocatePosition>(ReadAdmin()).InstrumentId < 0)
             throw new InvalidOperationException($"Client.AllocatePosition: {instrument.Symbol} refused by server {ServerName}; see the server's log for why");
         _coreGroupIds.Set(instrument.Header.State.CoreGroupId);
+
+        // Why the wait: a position the server loaded by itself gets its order rows from its CoreGroup's thread, just after this reply
+        Timestamp waitingSince = Timestamp.UtcNow;
+        while (strategyId == _clientId && Context.GetPositionHeader(instrumentId).GetReadonlyRef().OrderRowCount == 0)
+        {
+            Thread.Sleep(1);
+            Timestamp now = Timestamp.UtcNow;
+            if ((now - waitingSince).TotalSeconds <= 3)
+                continue;
+            waitingSince = now;
+            Console.WriteLine($"Client.AllocatePosition: waiting for {ServerName}'s CoreGroup {instrument.Header.State.CoreGroupId} thread to give {instrument.Symbol} its order rows; check that it runs");
+        }
     }
 
     // Strategy: subscribe the instrument on the process's feed, which opens its ring and seeds its book for the first client that asks.

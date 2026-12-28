@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A position's rows have one writer, and the server reads its two queues with one method
+
+- Why: the listen thread (a strategy restarting) and the admin thread (a position's order rows, a new spread's status) wrote rows the core thread also writes, and a
+  shared row's "lock" does not keep a second writer out. Found by HFT_cpp, confirmed in C#: a row can be left mid-write for good, and whoever reads it hangs. Rare.
+- They now hand the change to the core thread through its injection queue (the user's design), with the messages a user's clicks send. New: `ControlPositionRows`.
+- `ReadExecution` reads the injection queue and the clients' channels with one helper and one handler (`ReadMessages`, `OnExecutionMessage`). `InProcessSocket` carries
+  any message, not order targets only.
+- A strategy that asks for a position the server had loaded waits until its order rows are written.
+- Tested three times with the core thread running (Spec.md "A position has one writer"), and the tests of P100 to P104 again. No measurable
+  cost: an empty pass 17 ns, was 18; a pass that reads one message 101 ns, was 105. The mock's spread backtest gives the same 1,764 fills and profit.
+- No layout, wire or lockstep change. C++: P105. The live server is C++, so production is protected once it is ported and deployed.
+
 ## 2026-12-28 — Late fills, spread rounding, GetSpread, and the order of spreads
 
 - **A fill after its order ended** no longer releases the order's reservation a second time, and is booked once. `Server.OnFill` marks it (`Fill.IsLate`, @53, a

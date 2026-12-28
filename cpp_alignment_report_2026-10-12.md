@@ -2789,6 +2789,23 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - **`Strategy.GetSpread` (C# only):** both legs futures of the asked exchange and root, weights equal and opposite, the first that fits.
 - **Check:** corn Mar/May, Mar/Jul, May/Jul is accepted; Mar/May after Mar/Jul throws and publishes nothing; a wheat Mar/May after a corn Mar/Jul is accepted; May/Jul goes on after a refusal.
 
+### P105. MUST PORT: a position's rows are written by its CoreGroup thread alone; one read path for the injection queue and the clients (C# `Provider/Server.cs`, `Provider/Context.cs`, `Provider/Client.cs`, `Socket/InProcessSocket.cs`; Spec.md "A position has one writer"; 2026-12-28)
+
+- **Instead of the exclusive lock you proposed** (the user's decision): the admin and listen threads inject a message, and the owner writes. `AcquireLock` stays what it is, a mark for readers.
+- **`InProcessSocket`** loses its type parameter: `InProcessSocket(name, capacity, maxMessageLength)`, `Write<T>(value)` (throws when `T` is longer), `ReadStatus TryRead(span&)` as a client's socket gives it; `ReadCount` moves only on `New`. The server's hold `sizeof(PositionOrderTarget)`.
+- **`Server::ReadExecution`:** first load the CoreGroup's client ids, **then** drain the injection socket, then those clients. The order matters: a client polled in this pass was announced after what was injected for it. Both go through
+  `ReadMessages(source, isInjected)` and one handler, `OnExecutionMessage(bytes, isInjected)`: the old switch, except that an injected `OrderTarget` goes to `SendServerOrderTarget`, and `ControlType::PositionRows` counts only when injected.
+- **`Server::Inject(orderId, message)`** replaces `EnqueueOrderTarget`.
+- **`ControlPositionRows`** (`ControlType::PositionRows = 204`, in-process only): `OrderId`, `int32 OrderRowStart = -1`, `int32 OrderRowCount = 0`. Handler: with a count, write start then count under the row's lock (`SetOrderRows`); then `SetAlgoStatus` with the row's own status, which moves a spread's to its legs'.
+- **`Server::ResetStrategyPositions`** (was `ServerContext`'s), listen thread, per position of the strategy: an outright whose `AlgoStatus` is not the admitted one: inject `ControlAlgoStatus`; a working `PositionOrderTarget`: inject one with status Done; then `RecoveryWrite` the two rows the algo writes, as before. It does not wait.
+- **`AllocateStrategyPosition`** no longer writes to an existing row: it returns the new block's start (-1: none), and `AllocatePositionRows` replies with it and injects `ControlPositionRows`.
+- **P101's second `TrySetAlgoStatus`** at allocation goes: after the count is out, a full fence, then `IsAlgoStatusStale(row)` (the legs' strictest differs from the row); if so, inject `ControlPositionRows` with no rows. `OnControlAlgoStatus` has a full fence between the legs and the walk over the spreads.
+- **`Client::AllocatePosition`:** after the reply, a strategy waits until its row's `OrderRowCount` is not 0, printing every 3 s which CoreGroup thread it waits for. A C++ client must do the same.
+- **`LoadAllocatedPositions`** reads the injection socket of the position's CoreGroup itself after each line (`ReadInjectionSocket`, which `ReadExecution` uses too): no CoreGroup thread runs yet, and a position's second line, with its order rows, injects them.
+- **A restart does not answer `NotReady`** for its reset: a refused connect ends the strategy's start. The new process may read `Live` until the core thread's next pass; its orders are read after the reset, so they are refused.
+- **Your trap, an event with two fills for one position,** is unaffected: nothing here waits for a row.
+- **Not lockstep.** **Check:** your 200,000 meetings, with the listen side calling the new reset: no odd sequence, no wrong status; a Live strategy with a working position order restarted: Stopped, none working, and an order sent at once is refused.
+
 ---
 
 ## 8. Do not port (C#-only)

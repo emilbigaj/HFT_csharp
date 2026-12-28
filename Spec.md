@@ -66,7 +66,7 @@ position was found by client id × instrument id. The design's ten points were a
   written, before `LoadPositions` (which stays: a new week's file is empty). Why: a process that outlives the server still
   maps order rows, and ids handed out in another order would point an old row at another position. A contract no longer
   listed leaves its ids unused for the week. In C# nothing calls these; the CME server does.
-- **A strategy that comes back starts as a new one does.** `ServerContext.ResetStrategyPositions`, just before the server
+- **A strategy that comes back starts as a new one does.** `Server.ResetStrategyPositions`, just before the server
   admits its name again (`Server.IsClientReady`): on every position it holds, its switch (Stopped in realtime), behaviours,
   order slots and position order start over; quantity, price and profit stay. Until 2026-12-25 a strategy that crashed
   while Live came back Live, because its rows outlived it.
@@ -846,7 +846,8 @@ the algo (accepted; see Accepted residuals).
 
 `ControlAlgoStatus` follows the same rule: it travels on the instrument's execution channel and
 `ReadExecution` applies it, so the local position row's status has the same single writer as its
-fills. The admin thread's only remaining row writes are allocation. One consequence for GUIs: the
+fills. The admin thread's only remaining row writes are a new position's, before anyone can find it
+(see "A position has one writer"). One consequence for GUIs: the
 server polls a client's execution channel only for CoreGroups that client has allocated in, so a
 workspace allocates the instrument to its manual client before sending a control for it.
 
@@ -1208,6 +1209,38 @@ Where the label matters:
 The simulator, like CME, decides reduce versus reprice from the price and quantity change itself,
 not from the action byte. An exchange adapter maps Reduce to the venue's quantity-down modify.
 
+### A position has one writer: its CoreGroup's thread; the others hand it over (2026-12-28)
+
+**Once a position is out, only its instrument's CoreGroup thread writes its rows** (its `PositionHeader` and its `PositionOrderTarget`; the user's
+rule). The admin and listen threads inject a message instead, and that thread reads it as it reads a client's.
+
+- **Why.** A shared row's `AcquireLock` is not a lock: it reads the sequence and writes it plus one, so that readers see a write in progress. With two
+  writers both can be inside at once. HFT_cpp forced it 200,000 times: the spread's status stayed wrong 2,747 times, and the row's sequence was left odd,
+  after which every `Read` of the row waits for good and the strategy, the GUI or the server hangs. In C# 300,000 resets against a busy core thread left a
+  row that way too. Rare in real use: both had to write one row in the same few nanoseconds. A stronger lock (HFT_cpp's first proposal) was not taken: it would
+  cost every fill.
+- **Who wrote besides it.** The listen thread, resetting a returning strategy's switch and position order; the admin thread, giving a loaded position its
+  order rows, and working a new spread's status out again. A user's position order was always right: the GUI sends it on the execution
+  channel. A new position's rows are written by the admin thread before its count or id is out, so nobody else can reach them.
+- **Now.**
+  - `Server.ResetStrategyPositions` (listen thread) injects what a user's clicks send: a `ControlAlgoStatus` for each outright whose switch is on (a spread follows
+    its legs) and a cancelling `PositionOrderTarget` where one works. It does not wait. The core thread reads its clients' list, then the
+    injection queue, then the clients, so it has handled both before the new process's first order: an order sent at once is refused `AlgoIsStopped`.
+    The new process may read the old switch for a moment. Why not refuse the connect until the reset is applied: a refused connect ends the strategy's start.
+  - `Server.AllocatePositionRows` (admin thread) injects a `ControlPositionRows` (`ControlType` 204, never on a socket: a client that sends one is ignored) with the block of
+    order rows. The strategy waits in `Client.AllocatePosition` until its row shows them, and says so every 3 s: a core thread that does not run keeps it there.
+    At startup no core thread runs yet and the week's file can name a position twice, the second time with its rows, so
+    `LoadAllocatedPositions` reads the queue itself after each line; unread, it filled at 4,096 messages and the server's start hung. The same message, with no rows, has a new spread's
+    status worked out again when a click on a leg came between working it out and counting the spread (`IsAlgoStatusStale`; a fence on each side).
+  - The two rows an algo writes (`PositionOrderState`, `AlgoState`) are still reset by the listen thread: their writer is gone.
+- **One read path.** `ReadExecution` reads the injection queue and every client's channel with one helper, `ReadMessages(source, isInjected)`, and one handler,
+  `OnExecutionMessage`. They differ in two places: an injected order target is put on record by the server, as Logging's tap sees only what clients send, and only an
+  injected `ControlPositionRows` counts.
+- **Checked** on a live-mode server with its core thread running, three times: 300,000 resets against clicks, position orders and position changes (no row left
+  mid-write, no change lost); 25 restarts of a Live strategy with a position order working (Stopped with none each time, no start refused, no first order
+  reached the exchange); 10 more with the core thread held still while the strategy came back and sent three orders (none reached the exchange); 40 spreads
+  allocated while their legs were being switched; a loaded position given its order rows; and a week's file naming one position 5,001 times.
+
 ### Client restart: the server admits a client once its previous orders are Done; the client skips the backlog
 
 - **The server decides** (`Server.IsClientReady`, asked by `ServerSocket` only for a name no live process holds). While any
@@ -1232,7 +1265,8 @@ not from the action byte. An exchange adapter maps Reduce to the venue's quantit
   for it on the listen thread: with the simulation clock paused the CoreGroup threads do not run, and every connect and
   dead-client check would stop.
 - **The injection queue is the sockets' ring (2026-12-16).** Each execution CoreGroup's queue is an
-  `InProcessSocket<OrderTarget>` (Socket/InProcessSocket.cs): a `WriteOnlySocket` and a `ReadOnlySocket` over one block of
+  `InProcessSocket` (Socket/InProcessSocket.cs; of order targets only until 2026-12-28, now of any message up to its largest, a
+  `PositionOrderTarget`): a `WriteOnlySocket` and a `ReadOnlySocket` over one block of
   private memory, so it uses Protocol.cs's seqlocked ring: the writer marks an entry odd, copies it, then publishes it even,
   and the reader takes an entry only once it is published whole. Writers serialise on its spinlock. Until 2026-12-16 it was
   a `ByteQueue`, a single-threaded class: the writer advanced its count before copying the cancel in, so the CoreGroup
@@ -1524,8 +1558,8 @@ until someone cancelled it).
   the instrument's CoreGroup thread. `PositionOrderState` (`OrderType` 20, 64 bytes) is written only by the strategy's algo. One
   row of each per strategy position, in `<server>/PositionOrderTargets` and
   `<server>/PositionOrderStates`. One row per position means at most one target at a time:
-  a new one replaces the old. The server resets both rows at `AllocatePosition`, so a reused row never hands its last owner's
-  target to a new algo.
+  a new one replaces the old. The server writes both blank when it makes the position, and a returning strategy's working target is cancelled before its
+  first order (see "A position has one writer"), so a row never hands its last owner's target to a new algo.
 - **They reuse `OrderHeader`.** Its `OrderId` is a template id, as on a position row: the sending GUI's manual client, the
   strategy and the instrument. The server sets `Seq` to the row's `Seq` + 1 for each target it accepts and stamps both timestamps.
   The state copies the target's header: its `Seq` is the revision the algo has seen (`IsConfirmedBy`), and its `NicTimestamp` is
