@@ -363,7 +363,7 @@ public class LoggingServer : IDisposable
     private int _workerThreadCount;
     private volatile bool _disposed;
     private SocketHeader?[] _clientSocketHeaders;
-    private readonly int Capacity = 1024;
+    private const int Capacity = 8192;   // links: every saved series is one (see Spec.md "Saved series")
     private const int s_realtimePollIntervalMilliseconds = 100;
 
     public Logger Logger { get; }

@@ -55,8 +55,12 @@ public class LoggableManager
 
 public class Series<T> : Loggable where T : unmanaged
 {
+    // Live, 64 KB in ordinary memory: a series writes a small record now and then, Logging reads every 100 ms, and a 2 MB huge page each used up the box's. A backtest
+    // at full speed could lap that before Logging reads it (see Spec.md "Saved series")
+    private static int RingLength => Clock.Mode == ClockMode.Realtime ? 64 * 1024 : Memory.HugePageLength;
+
     public T Value = default;
-    public Series(FileSystemPath filePath, string loggingServerName) : base(filePath, loggingServerName, Memory.HugePageLength)
+    public Series(FileSystemPath filePath, string loggingServerName) : base(filePath, loggingServerName, RingLength)
     {
     }
     public void Append(in T value)

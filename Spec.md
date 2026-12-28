@@ -2656,6 +2656,22 @@ the exchange instrument id):
 - let `AllocateInstrument` overwrite an entry instead, as a "fix": a record read before the new allocation would still be
   named from the old run.
 
+### Saved series (2026-12-28)
+
+Every saved series (`Series<T>`: a profit, a position, a markout, a factor) is a link of its own to Logging, and one Logging serves one
+server. Logging takes 8,192 links (`LoggingServer.Capacity`; it was 1,024, and the 1,025th series was refused, which stopped a strategy that
+quotes every listed spread at about 1,200).
+- **Its ring is 64 KB live** (`Series.RingLength`), in ordinary memory. It was one 2 MB huge page a series, of which the CME box has 4,096 in all,
+  and a client's own socket takes 16. x86 has huge pages of 2 MB and 1 GB only, no 64 KB one; a series writes a record now and
+  then, so the page size is not on any hot path. Logging reads every 100 ms: 64 KB is over 600 records of 96 bytes in between.
+- **2 MB in a backtest:** at full speed a strategy can write more than 64 KB before Logging reads it, and a writer never waits.
+- **`ServerSocket.PollPids` asks about each process once** in a run of clients of one process, not once a client: it runs every
+  millisecond, and 1,200 links of one strategy process took half a core to watch.
+- Measured on Linux (WSL), all series of one process, live mode, every point on file: 1,200 series, Logging idle at 0.18 cores (0.54 before `PollPids`
+  changed); 4,000 at 0.19-0.28; 7,900 at 0.61, all connected in 18 s.
+- **Open files are the next limit:** two a series, in Logging and in the strategy's process. The box starts processes at 8,192 (hard limit 524,288),
+  so past about 4,000 series raise it (`ulimit -n`) before starting them.
+
 ### A connect never restarts a ring (2026-11-24)
 
 `ServerSocket.OpenClient` always calls `Recover` (park at the ring's end). On a socket without `Persistance` it used to

@@ -1169,6 +1169,8 @@ public sealed class ServerSocket : IDisposable
     private void PollPids()
     {
         Timestamp now = Timestamp.UtcNow;
+        int _checkedProcessId = 0;   // the last one asked about: neighbouring clients are mostly one process, and asking is a system call
+        bool _isCheckedProcessAlive = false;
         for (int clientId = 0; clientId < Capacity; ++clientId)
         {
             ref ClientHeader clientHeader = ref _clientHeaders[clientId];
@@ -1181,7 +1183,12 @@ public sealed class ServerSocket : IDisposable
             }
             else if (status == ClientStatus.Open)
             {
-                if (!ProcessId.IsAlive(clientHeader.ClientProcessId))
+                if (clientHeader.ClientProcessId != _checkedProcessId)
+                {
+                    _checkedProcessId = clientHeader.ClientProcessId;
+                    _isCheckedProcessAlive = ProcessId.IsAlive(_checkedProcessId);
+                }
+                if (!_isCheckedProcessAlive)
                 {
                     CloseClient(clientId);
                 }

@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — 8,192 saved series per server, not 1,024
+
+- Why: every saved series is a link to Logging, which took 1,024; quoting every listed spread needs about 1,200 (Ags).
+- `LoggingServer.Capacity` 8,192. A live series' ring is 64 KB, not a 2 MB huge page (the box has 4,096); a backtest's stays 2 MB.
+- `ServerSocket.PollPids` checks each process once in a run of its clients: Logging idles at 0.18 cores with 1,200 series, was 0.54.
+- Tested on Linux with 1,200, 4,000 and 7,900 series: all points on file (Spec.md "Saved series").
+- C++: nothing to port. No lockstep: Logging reads a link's ring length from its connect request.
+
 ## 2026-12-28 — A fill the last server missed is booked when CME sends it again
 
 - Why: after a server crash the order rows are empty, so a resent fill threw `unknown clientOrderId` and the position stayed wrong (found by
