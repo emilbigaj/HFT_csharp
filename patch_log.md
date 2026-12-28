@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — A fill that cannot be right stops the algo on its position
+
+- Why: a fill after its order ended, or of an order the server does not know, means something is wrong that nobody has found yet. The user's rule: alert, and stop the position.
+- **Late fill:** still booked (P102). Then the algo is stopped on that position, its algo orders there are cancelled, and the new `Server.Alert` event is raised with the text.
+- **Refused fill** (an unknown order, or not of its event's order): throws as before, now after the algo is stopped on the position the order names. The exception is an
+  `InvalidOperationException`; it was an `ArgumentOutOfRangeException`.
+- Nothing else stops: other contracts, other strategies, manual orders. A missed fill sent again after a restart and an earlier week's fill stop nothing; the
+  earlier-week check now comes first, so that such a fill never stops the position that has its number now.
+- `Server.Alert` has no subscriber in C#, where the text is printed; CmeServer sends it to its alerts.
+- C++: P110. In the NewRelease build (the user, 2026-12-29: the run waits for it).
+- Tested: two strategies on March corn, one also on May, the spread and wheat, with a manual order (18 checks); 20,000 random orders, cancels, fills and late fills (1,724 late) against a model; every test of P100 to P109. An ordinary fill costs what it did: 253 ns against 267, a spread fill 535 against 551 (means of six rounds each), no allocation. A recorded day in the simulator: on the YM spread the same 4,263 fills; on YM and MYM about 48,600, none late, but main itself gives 48,568 to 48,912 from run to run (from 13:30:00 UTC on, cause not found; not new here).
+
 ## 2026-12-28 — An error reading a server's file names the file
 
 - Why: a damaged file ends the server's start, and the error said only what was wrong in it, not which of up to seventy files it was (asked for by ILink3).

@@ -1781,10 +1781,19 @@ position 4 and reserved -4, on the server and in the strategy, which would have 
   any repeat is (see "Duplicate fills are dropped by cumulative quantity").
 - **The client** gets a second Done with that quantity. `Position.IsRiskEvent` keeps it from the client's `RiskLayer`: the first Done freed the slot.
   When the strategy uses the slot again already, the id no longer matches its target row and the state is ignored.
+- **The algo stops on the position (the user's, 2026-12-29).** No exchange that keeps its order can send such a fill: iLink delivers in sequence, and
+  a cancel's report comes after the fills made before it. So a late fill is booked, and then the algo is stopped on its position with its algo orders
+  there cancelled (`Server.OnLateFill`: `OnControlAlgoStatus` to Stopped), and `Server.Alert` is raised with the text: whatever let it happen may have
+  got more wrong. A spread's fill stops both legs; stopping an outright stops that strategy's spreads that trade it, as a click does. Other
+  contracts, other strategies and manual orders go on; a person resumes. Example: strategies 1 and 2 trade March corn; 1's buy of 4 is cancelled, then
+  its fill of 4 arrives: 1's March goes up by 4 and 1 stops on March and on its March/May spread; its May, its wheat and all of 2 trade on.
+- **A fill that is refused** (`ThrowFillRefused`: an order this server does not know, or one that is not its event's) stops the algo on the position the event's
+  order names, when there is one, and throws; the caller alerts. It injects the stop, because an unknown id can name a position of another CoreGroup's thread.
+- **A manual order of a server workspace** names the firm's position, so its late or refused fill turns the master switch: every strategy stops in that contract.
 - **`OnMissedFill`** sets it too: nothing is reserved for an order from before the server started. The client keeps its own check beside it
   (`Generation` against its first), because the mark says what the server had released, not what this client process ever reserved.
 - **On file:** a fill's JSON has `IsLate` after `FillType`. A line without it reads as false.
-- **Not covered.** If the server's row already holds the slot's next order, a late fill of the old one throws "unknown order" and is booked nowhere, as before:
+- **Not covered.** If the server's row already holds the slot's next order, a late fill of the old one throws, is booked nowhere, and stops the algo on that position:
   the row cannot tell it from a repeat. It needs a new order on that slot to reach the server between the cancel and the fill. And a Done that
   already carries the filled quantity must not come before its fill, which would then be dropped as a repeat: the adapter's ordering.
 - **Checked** with a server and a strategy, spread legs and the reused slot included: 27 cases, and 20,000 random orders, cancels, fills and late fills
@@ -1798,11 +1807,13 @@ hand. Now `OnFill` hands a fill whose order row does not hold it to `OnMissedFil
 - **Which orders.** Only one made before this server started, on positions it restored (`LoadAllocatedPositions`): its generation is
   below `_firstGeneration`, the generation of a process started when the server was. `Client` calls `OrderIdAllocator.RaiseGeneration()` as it
   connects, so a process older than the server (a Workspace, a strategy that was waiting) still makes ids above it. Any other
-  unknown order throws as before: in one run a fill always finds its row, so this is a repeat of a replaced order's or a bug.
+  unknown order throws and stops the algo on the position it names (see "A fill after its order ended"): in one run a fill always finds its row, so this is
+  a repeat of a replaced order's or a bug.
 - **Only this week's fills (the user's, 2026-12-28).** A fill that traded before the week whose position ids the server holds began (Sunday 00:00 UTC of the date
   given to `LoadAllocatedPositions`) throws and is not booked: order ids and position ids start over each week, so last week's name another position now. Example: position 5
   was corn on Friday and is gold on Monday; a corn fill missed on Friday and sent again on Sunday would have moved gold. The message names the fill, its price and time, and
   the position is corrected by hand. A fill with no exchange time counts as earlier: nothing shows that it is this week's.
+  This is asked first and stops nothing: the position its id names now is another.
 - **What is booked.** The strategy's row and the server's, the risk layer's position and session fills, the records and `Fill`. No order state: there
   is no row. No release of reserved risk, on the server or the client (`isReserved` false): nothing was reserved in this run.
 - **Never twice.** `LoadAllocatedPositions` reads the fills each restored book's file holds, the server's and the strategy's apart, and

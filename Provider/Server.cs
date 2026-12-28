@@ -1,6 +1,7 @@
 //BEGIN_FILE HFT/Provider/Server.cs
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -124,6 +125,7 @@ public class Server : IDisposable
     public OrderStatedHandler? OrderState;
     public Action<OrderRejected, string>? OrderRejected;
     public FillHandler? Fill;
+    public Action<string>? Alert;   // what the owner must send the operator at once; raised on a CoreGroup thread
 
     public Action<AllocateInstrument>? AllocateInstrument;
     public Action<AllocatePosition>? AllocatePosition;   // a position was made, not merely asked for: the caller keeps it in the week's file (SavePosition)
@@ -158,6 +160,7 @@ public class Server : IDisposable
         _clientIdsByCoreGroupId = new Bitset64[SocketChannel.ChannelCount];
         _drainAcknowledgedByCoreGroupId = new PaddedLong[SocketChannel.ChannelCount];
         _drainRequestAtCloseByClientId = new long[serverHeader.ClientIds.Length];
+
 
         // One injection socket per EXECUTION CoreGroup (admin carries none). Its writer waits while it is full, so its length bounds no close-out
         foreach (int coreGroupId in serverHeader.CoreGroupIds)
@@ -209,6 +212,16 @@ public class Server : IDisposable
     // Hands a message about an order or a position to the thread that owns it, its instrument's CoreGroup's. The listen and admin threads
     // call this instead of writing a row or sending; a full socket makes them wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
     private void Inject<T>(OrderId orderId, in T message) where T : unmanaged => _injectionSockets[_serverContext.GetCoreGroupId(orderId)]!.Write(in message);
+
+    // Refuses a fill that is then in no position: the algo stops on the position it names, and the exception tells the caller, who alerts. Why no
+    // text at the callers: it would grow the frame every ordinary fill sets up.
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowFillRefused(in Fill fill, OrderId orderId)
+    {
+        if (_serverContext.IsPositionAllocated(orderId))
+            Inject(orderId, new ControlAlgoStatus() { OrderId = orderId, AlgoStatus = AlgoStatus.Stopped });   // Why not here: an unknown id may name a position of another CoreGroup's thread
+        throw new InvalidOperationException($"Server.OnFill: fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fill.OrderHeader.OrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, in an event of order {orderId.ClientOrderId}, must be of that order, and it one this server holds or one made before it started on a position it restored; it is not booked and the algo is stopped on its position: correct the position by hand and find out why before resuming");
+    }
 
     // Per-CoreGroup hot loop: ONE thread per CoreGroup runs ReadFromIlink() then this with its own
     // coreGroupId, so exchange fills/states/rejects and every connected client's targets and controls
@@ -316,6 +329,7 @@ public class Server : IDisposable
                 OnControlPositionRows(in controlPositionRows);
                 break;
             }
+
         }
     }
 
@@ -987,7 +1001,7 @@ public class Server : IDisposable
         foreach (ref Fill fill in fills)
         {
             if (!fill.OrderHeader.OrderId.IsSameOrder(orderId))
-                throw new ArgumentOutOfRangeException(nameof(fills), "Server.OnFill: fill does not belong to the order");
+                ThrowFillRefused(in fill, orderId);
             fill.IsLate = isLate;
         }
 
@@ -1058,6 +1072,19 @@ public class Server : IDisposable
         OrderState?.Invoke(in existingOrderState);
         foreach (ref readonly Fill fill in fills)
             Fill?.Invoke(in fill);
+        if (isLate)
+            OnLateFill(in fills[0], existingOrderState.OrderStateReason);
+    }
+
+    // A fill of an order that had ended: booked right, but no exchange that keeps its order can send one, so the algo stops on its position, a
+    // spread's on its legs, until the operator has looked (see Spec.md "A fill after its order ended"). CoreGroup thread; may allocate.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void OnLateFill(in Fill fill, OrderStateReason orderStateReason)
+    {
+        OnControlAlgoStatus(fill.OrderHeader.OrderId, AlgoStatus.Stopped, shouldCancelAlgoOrders: true);
+        string message = $"Server.OnLateFill: {_serverContext.GetInstrument(_serverContext.GetInstrumentId(fill.OrderHeader.OrderId)).Symbol} fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fill.OrderHeader.OrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, came after its order had ended ({orderStateReason}); it is booked and the algo is stopped on its position: find out why before resuming";
+        Console.WriteLine(message);
+        Alert?.Invoke(message);
     }
 
     // A fill for an order this server does not know. An order made before it started is one whose fill the last server missed and the
@@ -1070,10 +1097,11 @@ public class Server : IDisposable
         foreach (ref readonly Fill fill in fills)
         {
             OrderId fillOrderId = fill.OrderHeader.OrderId;
-            if (!fillOrderId.IsSameOrder(orderId) || fillOrderId.Generation >= _firstGeneration || !_serverContext.IsPositionAllocated(fillOrderId))
-                throw new ArgumentOutOfRangeException(nameof(fills), $"Server.OnFill: unknown order {fillOrderId.ClientOrderId}, fill {fill.FillId} of {fill.Quantity} at {fill.Price}, must be an order this server holds, or one made before it started on a position it restored; the fill is not booked, correct the position by hand");
-            if (fill.OrderHeader.ExchangeTimestamp < _weekBegin)
+            // Why first: its id names another position now, which must not be stopped
+            if (_serverContext.IsPositionAllocated(fillOrderId) && fill.OrderHeader.ExchangeTimestamp < _weekBegin)
                 throw new ArgumentOutOfRangeException(nameof(fills), $"Server.OnFill: fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fillOrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, must be of this week (from {_weekBegin}): an earlier week's ids name other positions (this one is {_serverContext.GetInstrument(_serverContext.GetInstrumentId(fillOrderId)).Symbol} now); the fill is not booked, correct the position by hand");
+            if (!fillOrderId.IsSameOrder(orderId) || fillOrderId.Generation >= _firstGeneration || !_serverContext.IsPositionAllocated(fillOrderId))
+                ThrowFillRefused(in fill, orderId);
         }
 
         // Step 2: each fill in each book that lacks it, then on record as OnFill's are

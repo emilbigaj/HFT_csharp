@@ -2837,6 +2837,23 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - Used at the 14 reads of a server's start: core group, rate limit, exchange rate, tick rule, fees, message efficiency, `ReadPositionHeader`; `RiskLimit::FromFile`; the week's clients, instruments and positions; the position line and the fills in
   `LoadBookedFills`; the position line in `TryGetLoadableInstrumentHeaderId`.
 - **Check:** each kind of file cut short: the start ends with a message that begins with that file's path.
+### P110. MUST MIRROR: a fill that cannot be right stops the algo on its position (C# `Provider/Server.cs`; 2026-12-29)
+
+The user's rule: "we dont stop everything on a mysterious fill we only stop the position". See Spec.md "A fill after its order ended".
+
+- `public Action<string>? Alert`: raised on a CoreGroup thread with a finished text. CmeServer subscribes and only enqueues.
+- `Server.OnFill`, last statement: `if (isLate) OnLateFill(in fills[0], existingOrderState.OrderStateReason)`.
+- `OnLateFill(in Fill fill, OrderStateReason orderStateReason)`, not inlined: `OnControlAlgoStatus(fill.OrderHeader.OrderId, Stopped, shouldCancelAlgoOrders: true)` directly, as this thread owns the rows; then print and `Alert`. The text:
+  `Server.OnLateFill: {symbol} fill {fill id} of {quantity} at {price}, order {client order id}, traded {exchange time}, came after its order had ended ({reason}); it is booked and the algo is stopped on its position: find out why before resuming`.
+- `ThrowFillRefused(in Fill fill, OrderId orderId)`, noreturn and not inlined, `orderId` the event's order: when `IsPositionAllocated(orderId)`, **`Inject`** a `ControlAlgoStatus { OrderId = orderId, AlgoStatus = Stopped }`, whose
+  handler cancels the algo orders too; then throw. Never write the rows here: an unknown id can name a position of another CoreGroup. It builds the text itself, so `OnFill`'s frame does not grow. Two callers:
+  - `OnFill`, a fill that is not of its event's order;
+  - `OnMissedFill`, an unknown order (generation not below `_firstGeneration`, or a position not allocated, or not of the event's order).
+- `OnMissedFill`, the order of the tests changes: first `IsPositionAllocated(fillOrderId) && fill.OrderHeader.ExchangeTimestamp < _weekBegin`, which throws as before and stops nothing, as the id names another position now; then the unknown-order test.
+- **CmeServer:** its own stop after an exception from `OnFill` is then redundant for these two, and harmless.
+- **Check:** two strategies on March corn, one of them also on May, the March/May spread and wheat, all with working orders, and a manual order on March. A late fill of strategy 1's March order: booked, 1 stopped on March and the spread, those two orders cancelled,
+  one alert, all else trades on; the same fill again: no alert, nothing booked. A late spread fill: 1 stopped on March, May and the spread. An unknown order of this run on wheat: throws, 1 stopped on wheat only. A fill nine days old, with a low and with a high generation: throws, nobody stopped.
+
 ---
 
 ## 8. Do not port (C#-only)

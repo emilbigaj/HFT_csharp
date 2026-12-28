@@ -51,6 +51,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | P107 | Every path allocates a spread's legs before the spread: a held spread no longer ends the first start of a week | MUST PORT | none |
 | P108 | A missed fill that traded before the week whose ids the server holds is refused; a held position in an unlisted contract ends the start | MUST PORT | with the CME server's start-up and alert |
 | P109 | `Json::Deserialize(json, path)`: an error reading a server's file names the file | SHOULD MIRROR | none |
+| P110 | A late or refused fill stops the algo on its position: `Server.Alert`, `OnLateFill`, `ThrowFillRefused` | MUST MIRROR | none |
 | C54 | Logging takes 8,192 links; a live series' ring is 64 KB; `ServerSocket.PollPids` asks about each process once a pass | NOTHING TO PORT (C# Logging; `PollPids` optional, the C++ server has 64 clients at most) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
