@@ -2763,6 +2763,32 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
   three orders are cancelled. S1 stops Mar/Jul: July is Stopped too, May trades. The master stops March: both strategies' March and Mar/May orders are cancelled and a Mar/May create is refused
   `AlgoIsStopped`. May ReduceOnly: May/Jul ReduceOnly. An exchange refusal of S1's Mar/May: S1's March and May are Stopped, July Live, no cancel from the server, S2 untouched.
 
+### P102. MUST PORT: a fill after its order ended releases nothing and is booked once (C# `Provider/Server.cs`, `Provider/RiskLayer.cs`, `Execution/Order.cs`; Spec.md "A fill after its order ended"; 2026-12-28)
+
+- **`Fill`** gains `bool IsLate` @53, the first reserved byte after `FillType` @52. 64 bytes as before. JSON: `"IsLate":false` right after `FillType`, on every fill line; a line without it reads false.
+- **`Server::OnFill`,** after the repeat check: `isLate = the row's OrderStateStatus == Done`, read before the state is written, and stored on every fill of the event, both ways.
+  If late, write only `QuantityFilled` to the row, under its lock, and tell the `RiskLayer` nothing of the state; else `WriteOrderState` as before. The rest is unchanged: positions, both `OnFill`s, the state and the fills on the channels.
+- **`RiskLayer::OnFill`** releases nothing when `!isReserved || fill.IsLate ||` the instrument is legged.
+- **`OnMissedFill`** sets `IsLate = true` on each fill and no longer passes `isReserved = false`. The client keeps its `Generation` check.
+- **`Position::IsRiskEvent`:** unchanged; its comment now says it also stops the second Done.
+- **Not covered, as before:** a late fill whose row already holds the slot's next order throws "unknown order".
+- **Not lockstep.** A server without it sends 0, which reads as today. **Check:** your 17, and 20,000 random orders, cancels, fills and late fills against a model of both reservations and both positions.
+
+### P103. MUST PORT: `FloorToTicks` and `CeilingToTicks` forgive 0.000001 of a tick (C# `Data/Instrument.cs`; Spec.md "Rounding to ticks"; 2026-12-28)
+
+- `floor(price * InverseTickSize + 1e-6)`, `ceil(price * InverseTickSize - 1e-6)`; `FloorPrice` and `CeilingPrice` are those times `TickSize`. `RoundToTicks` is unchanged.
+- **Check:** `TicksToPrice(x) - TicksToPrice(z)` floors and ceils to `x - z` for 200,000 random pairs at 0.1, 0.01, 0.005, 0.0005, 0.00005, 0.25 and 1 (before: 25 to 30% wrong at the first five).
+
+### P104. MUST PORT, WITH THE CME SERVER: a product's spreads are published nearest first, or publishing throws (C# `Provider/Context.cs`, `Strategy/Strategy.cs`; Spec.md "The order of spreads"; 2026-12-28)
+
+- **The user's rule: whoever publishes sorts; the library never sorts, it throws.**
+- **`ServerContext::OnInstrumentHeader`,** for a spread, after its fees and before anything is written: the smallest and the largest `LastTradeTimestamp` of its legs (a leg that is not a future counts as 0). Less than the pair of the last
+  spread of the same `Definition.Exchange` and `Definition.Root`, compared smallest first: throw, naming both. Equal is in order. Keep the pair per product, only of spreads that were published.
+- **The CME server** must publish in that order, or it stops at startup. It does today: HFT_cpp ran the rule over both catalogs as CmeServer sorts them (2026-12-28), Production's 102,183 spreads and NewRelease's 102,189, and
+  found none out of order. 2,707 and 2,849 equal the one before, so only a strictly nearer one may throw; about 4,000 in each have a leg on another root, so the times come from the legs' own headers.
+- **`Strategy.GetSpread` (C# only):** both legs futures of the asked exchange and root, weights equal and opposite, the first that fits.
+- **Check:** corn Mar/May, Mar/Jul, May/Jul is accepted; Mar/May after Mar/Jul throws and publishes nothing; a wheat Mar/May after a corn Mar/Jul is accepted; May/Jul goes on after a refusal.
+
 ---
 
 ## 8. Do not port (C#-only)

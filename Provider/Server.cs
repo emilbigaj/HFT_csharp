@@ -590,6 +590,8 @@ public class Server : IDisposable
         return true;
     }
 
+    /// Publishes one instrument. The caller sorts: a spread's legs before the spread, and a product's spreads nearest first, by their
+    /// first leg's last trade, then their last leg's. The library never sorts them: it throws on one out of order (see Spec.md "The order of spreads").
     public void OnInstrumentHeader(in InstrumentHeader instrumentHeader)
     {
         _serverContext.OnInstrumentHeader(in instrumentHeader);
@@ -872,7 +874,8 @@ public class Server : IDisposable
     public void OnFill(ref OrderState orderState, Span<Fill> fills)
     {
         OrderId orderId = orderState.OrderHeader.OrderId;
-        ref readonly OrderState existingOrderState = ref _serverContext.GetOrderState(orderId).GetReadonlyRef();
+        ref SharedArrayEntry<OrderState> orderStateEntry = ref _serverContext.GetOrderState(orderId);
+        ref OrderState existingOrderState = ref orderStateEntry.GetRef();
 
         if (existingOrderState.OrderHeader.OrderId != orderId)
         {
@@ -884,11 +887,13 @@ public class Server : IDisposable
         if (Math.Abs(orderState.QuantityFilled) <= Math.Abs(existingOrderState.QuantityFilled))
             return;
 
-        // Why no stamp here: the receiver gave the state and its fills one NIC stamp, which keeps ring order (state, fill, position) in the audit
-        foreach (ref readonly Fill fill in fills)
+        // Why no time stamp here: the receiver gave the state and its fills one NIC stamp, which keeps ring order (state, fill, position) in the audit
+        bool isLate = existingOrderState.OrderStateStatus == OrderStateStatus.Done;   // Why before the state is written: an order's normal last fill ends it below
+        foreach (ref Fill fill in fills)
         {
             if (!fill.OrderHeader.OrderId.IsSameOrder(orderId))
                 throw new ArgumentOutOfRangeException(nameof(fills), "Server.OnFill: fill does not belong to the order");
+            fill.IsLate = isLate;
         }
 
         // Fill is atomic - no torn orderstate/position reads by clients. Acquire in fills order,
@@ -904,7 +909,15 @@ public class Server : IDisposable
                 positionEntry.AcquireLock();
         }
 
-        WriteOrderState(ref orderState);
+        if (isLate)
+        {
+            // Why only this: the order stays ended as it did; the larger quantity makes the same fill sent again a repeat, dropped above
+            orderStateEntry.AcquireLock();
+            existingOrderState.QuantityFilled = orderState.QuantityFilled;
+            orderStateEntry.ReleaseLock();
+        }
+        else
+            WriteOrderState(ref orderState);
 
         // A leg fill IS an outright fill: its position, quantity (spread qty × weight) and sign are
         // the leg's, so RiskLayer.OnFill releases the leg's own reservation directly — same as an
@@ -954,8 +967,8 @@ public class Server : IDisposable
 
     // A fill for an order this server does not know. An order made before it started is one whose fill the last server missed and the
     // exchange sends again: it is booked to the positions its ids name, in each book whose files lack it, with no order state and no
-    // release, as nothing is reserved for it. Any other order throws, as does a position not restored. CoreGroup thread; recovery, so it may allocate.
-    private void OnMissedFill(ReadOnlySpan<Fill> fills)
+    // release, as nothing is reserved for it (IsLate). Any other order throws, as does a position not restored. CoreGroup thread; recovery, so it may allocate.
+    private void OnMissedFill(Span<Fill> fills)
     {
         // Step 1: an order from before this server started, on positions it restored
         OrderId orderId = fills[0].OrderHeader.OrderId;
@@ -967,8 +980,9 @@ public class Server : IDisposable
         }
 
         // Step 2: each fill in each book that lacks it, then on record as OnFill's are
-        foreach (ref readonly Fill fill in fills)
+        foreach (ref Fill fill in fills)
         {
+            fill.IsLate = true;
             OrderId fillOrderId = fill.OrderHeader.OrderId;
             ref SharedArrayEntry<PositionHeader> positionEntry = ref _serverContext.GetPositionHeader(fillOrderId);
             ref readonly PositionHeader positionHeader = ref positionEntry.GetReadonlyRef();
@@ -989,7 +1003,7 @@ public class Server : IDisposable
             {
                 ref SharedArrayEntry<PositionHeader> serverPositionEntry = ref _serverContext.GetServerPositionHeader(positionHeader.ServerPositionId);
                 BookFill(ref serverPositionEntry, in fill, instrument);
-                _riskLayer.OnFill(in fill, isReserved: false);
+                _riskLayer.OnFill(in fill);
                 WriteToAudit(coreGroupId, in fill);
                 WriteToAudit(coreGroupId, in serverPositionEntry.GetReadonlyRef());
                 Fill?.Invoke(in fill);

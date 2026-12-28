@@ -1727,6 +1727,29 @@ would make that fill look like a resend. In-order delivery rules that out. If CM
 assumption does not hold, the fallback is a recent-set keyed by `FillId` (ExecID), on both the C#
 and the C++ server. Drops are not counted or logged. A fill resent to a restarted server is the next section's.
 
+## A fill after its order ended (2026-12-28)
+
+A fill can arrive after the order's row says Done: the exchange reports the order cancelled, and then a trade it made first. The position must take
+it, but the order's reservation is gone already: its Done released it. Until 2026-12-28 the fill released it a second time, and the row kept its old
+filled quantity, so the same fill sent again was booked again. Example: a buy of 4 is cancelled with nothing filled, then its fill of 4 arrives:
+position 4 and reserved -4, on the server and in the strategy, which would have let the next orders go 4 past the limit; sent again: 8 and -8.
+
+- **`Fill.IsLate`** (@53, a reserved byte before; the fill stays 64 bytes) says that nothing is reserved for the fill. `Server.OnFill` sets it on every
+  fill of the event, both ways, from the row before it writes the state: an order's normal last fill ends the order itself, so it is not late.
+  `RiskLayer.OnFill` releases nothing for a late fill, on the server and in the client.
+- **The row stays as the order ended it**, status, reason and `Seq`, and takes only the larger filled quantity, so the same fill sent again is dropped as
+  any repeat is (see "Duplicate fills are dropped by cumulative quantity").
+- **The client** gets a second Done with that quantity. `Position.IsRiskEvent` keeps it from the client's `RiskLayer`: the first Done freed the slot.
+  When the strategy uses the slot again already, the id no longer matches its target row and the state is ignored.
+- **`OnMissedFill`** sets it too: nothing is reserved for an order from before the server started. The client keeps its own check beside it
+  (`Generation` against its first), because the mark says what the server had released, not what this client process ever reserved.
+- **On file:** a fill's JSON has `IsLate` after `FillType`. A line without it reads as false.
+- **Not covered.** If the server's row already holds the slot's next order, a late fill of the old one throws "unknown order" and is booked nowhere, as before:
+  the row cannot tell it from a repeat. It needs a new order on that slot to reach the server between the cancel and the fill. And a Done that
+  already carries the filled quantity must not come before its fill, which would then be dropped as a repeat: the adapter's ordering.
+- **Checked** with a server and a strategy, spread legs and the reused slot included: 27 cases, and 20,000 random orders, cancels, fills and late fills
+  (6,691 ordinary, 1,724 late) with both reservations and both positions against a model. The code before fails 22 of the 27.
+
 ## A fill the last server missed (2026-12-28)
 
 A server that dies can leave fills undelivered. iLink sees the gap in sequence numbers after the next logon and CME sends them again, but
@@ -2017,6 +2040,31 @@ constructor (standing in for a module initializer) calls `RegisterContext` while
 The old `Json.cs` deadlocks 3 runs in 3 on Windows and 3 in 3 on Linux (WSL); the new one finishes 5 in 5 and 3 in 3.
 The real Logging then took 100 racing rounds with no hang. C++ has no runtime resolver (glaze is compile time): nothing to
 port (C52).
+
+## The order of spreads: the caller sorts, the server refuses (2026-12-28)
+
+**Whoever publishes instruments sorts them. The library never sorts: it throws on a spread out of order** (the user's, 2026-12-28).
+
+- **The order.** Within one product (exchange and root), spreads go nearest first: by the last trade of the first leg to stop trading, then by the last trade of
+  the last one. Equal ones may follow each other. A leg that is not a future counts as the nearest. Example, corn: Mar/May, Mar/Jul, May/Jul. Mar/May after
+  Mar/Jul throws. Products do not affect each other, and a spread's legs still come before it (see "Fees").
+- **Who is the caller.** Live, the CME server, for every spread it serves: its order passes on all 102,183 Production and 102,189 NewRelease spreads
+  (HFT_cpp, 2026-12-28). In a backtest, whoever calls `ServerSimulator.OnInstrumentDetails`:
+  `Scenario.AddProductSearch` publishes a product's files in file-name order, and a spread is named by its months, so 341 of the catalog's 342 products
+  with spreads come out in order (144,214 spreads checked, 2026-12-28). The other is LNG by the day (XNYM LNG), several of whose contracts stop
+  trading on one day: a backtest that loads its spreads throws until its caller sorts them.
+- **Where.** `ServerContext.OnInstrumentHeader` (`ThrowIfSpreadOutOfOrder`) names the spread, its last trades and the ones before it. A refused spread
+  is not published, and the next one in order goes on.
+- **Why.** `Strategy.GetSpread` takes the first spread that fits. The live server listed a month's calendars in no order, so asking for Mar/May could return
+  Mar/Jul (ILink3 counted 111 of 153 wrong). It also took a spread with a leg on another root, live cattle against lean hogs. Now both legs must be futures
+  of the asked root, bought and sold one for one in the same number, and the first that fits is the nearest.
+
+## Rounding to ticks (2026-12-28)
+
+`Instrument.FloorToTicks`, `CeilingToTicks`, `FloorPrice` and `CeilingPrice` take a price within 0.000001 of a tick as that tick. The difference of two prices is
+rarely exact in binary: 3,650.0 - 3,670.1 at a tick of 0.1 came out a hair below -201 ticks, and the floor gave -202. Of 200,000 random differences 25 to 30%
+came out one tick off at 0.1, 0.01, 0.005, 0.0005 and 0.00005, none at 0.25 or 1; now none do, and a price between two ticks rounds as before.
+`RoundToTicks` was never affected.
 
 ## Spread names
 

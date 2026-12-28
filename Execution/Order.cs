@@ -502,6 +502,7 @@ public struct Fill()
     public double Price;
     public int Quantity;
     public FillType FillType;
+    public bool IsLate;   // @53: its order had already ended when it came, or this server never held it: nothing is reserved for it. The server sets it on every order's fill
 
     public Side Side
     {

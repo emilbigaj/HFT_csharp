@@ -221,42 +221,38 @@ public class Strategy
         return new FutureChain(futures);
     }
 
-    /// The first spread of root, on this strategy's client, whose bought leg still trades at longMaturity and whose sold leg at
-    /// shortMaturity; null when there is none. In simulation it first loads the product into the simulator.
+    /// The nearest calendar spread of root, both legs on root, on this strategy's client, whose bought leg still trades at longMaturity and
+    /// whose sold leg at shortMaturity; null when there is none. In simulation it first loads the product into the simulator.
     public Spread GetSpread(string exchange, string root, Timestamp longMaturity, Timestamp shortMaturity)
     {
+        // Step 1: the product, spreads and futures, loaded into the simulator first
         Scenario.AddProductSearch(exchange, root);
-
-        Context context = ContextManager.ServerContext;
-
         String8 exchangeString8 = new String8(exchange);
         String8 rootString8 = new String8(root);
-        foreach (InstrumentHeader instrumentHeader in context.EnumerateInstrumentHeaders())
-        {
-            if (instrumentHeader.Definition.InstrumentType != InstrumentType.Spread)
-                continue;
-            ref LeggedHeader leggedHeader = ref instrumentHeader.AsLegged();
-            if (leggedHeader.Definition.Exchange == exchangeString8 && leggedHeader.Definition.Root == rootString8)
-            {
-                LegHeader _longLegHeader = default;
-                LegHeader _shortLegHeader = default;
-                foreach (LegHeader legHeader in leggedHeader.Legs)
-                {
-                    if (legHeader.Weight > 0)
-                        _longLegHeader = legHeader;
-                    else if (legHeader.Weight < 0)
-                        _shortLegHeader = legHeader;
-                }
 
-                ref readonly FutureHeader longFutureHeader = ref context.GetInstrumentHeader(_longLegHeader.InstrumentHeaderId).GetReadonlyRef().AsFuture();
-                ref readonly FutureHeader shortFutureHeader = ref context.GetInstrumentHeader(_shortLegHeader.InstrumentHeaderId).GetReadonlyRef().AsFuture();
-                if (longFutureHeader.Future.LastTradeTimestamp >= longMaturity && shortFutureHeader.Future.LastTradeTimestamp >= shortMaturity)
-                {
-                    return (Client.GetInstrument(leggedHeader.State.InstrumentHeaderId) as Spread)!;
-                }
-            }
+        // Step 2: the first that fits. Why the first: the server refuses a product's spreads in any order but nearest first (see Spec.md "The order of spreads")
+        foreach (InstrumentHeader instrumentHeader in ContextManager.ServerContext.EnumerateInstrumentHeaders())
+        {
+            ref readonly InstrumentDefinition definition = ref instrumentHeader.Definition;
+            if (definition.InstrumentType != InstrumentType.Spread || definition.Exchange != exchangeString8 || definition.Root != rootString8)
+                continue;
+            ReadOnlySpan<LegHeader> legHeaders = instrumentHeader.AsLegged().Legs;
+            bool _isFitting = legHeaders.Length == 2 && legHeaders[0].Weight == -legHeaders[1].Weight;
+            foreach (ref readonly LegHeader legHeader in legHeaders)
+                _isFitting = _isFitting && IsLegFitting(legHeader.InstrumentHeaderId, exchangeString8, rootString8, legHeader.Weight > 0 ? longMaturity : shortMaturity);
+            if (_isFitting)
+                return (Client.GetInstrument(instrumentHeader.State.InstrumentHeaderId) as Spread)!;
         }
         return default!;
+    }
+
+    // Whether a spread's leg is a future of root that still trades at maturity. Why the root: a product lists spreads with a leg on another
+    // (live cattle against lean hogs, under live cattle).
+    private static bool IsLegFitting(int instrumentHeaderId, String8 exchange, String8 root, Timestamp maturity)
+    {
+        ref readonly InstrumentHeader legInstrumentHeader = ref ContextManager.ServerContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
+        bool isFutureOfRoot = legInstrumentHeader.Definition.InstrumentType == InstrumentType.Future && legInstrumentHeader.Definition.Exchange == exchange && legInstrumentHeader.Definition.Root == root;
+        return isFutureOfRoot && legInstrumentHeader.AsFuture().Future.LastTradeTimestamp >= maturity;
     }
 
     // The root's futures of contract's period whose contract is contract or later and whose contract month is one of months (any when

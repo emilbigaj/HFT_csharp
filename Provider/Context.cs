@@ -1122,6 +1122,7 @@ public sealed class ServerContext : Context
 {
     private static readonly SymbolStrings s_unknownSymbolStrings = new("?", "?");
     private SymbolStrings?[]? _symbolStrings;   // per instrument header id, built on first use (a GUI's; the trading server never asks)
+    private readonly Dictionary<(String8 Exchange, String8 Root), SpreadExpiry> _lastSpreadExpiryByExchangeAndRoot = new();   // each product's last spread's (the publishing thread only)
     private readonly Dictionary<(String8 Exchange, String8 Root), Fees> _feesByExchangeAndRoot = new();   // each product's fees file, read once, at its first header (the publishing thread only)
 
     // Server-only: the durable record of which clients and instruments were allocated, replayed at
@@ -1360,6 +1361,8 @@ public sealed class ServerContext : Context
         publishedInstrumentHeader.State.ExchangeMakerFee = fees.ExchangeMakerFee;
         publishedInstrumentHeader.State.ExchangeTakerFee = fees.ExchangeTakerFee;
         publishedInstrumentHeader.State.ClearingFee = fees.ClearingFee;
+        if (isSpread)
+            ThrowIfSpreadOutOfOrder(publishedInstrumentHeader.AsLegged());
 
         ref SharedArrayEntry<InstrumentHeader> instrumentHeaderEntry = ref _instrumentHeaders[publishedInstrumentHeader.State.InstrumentHeaderId];
         instrumentHeaderEntry.Write(publishedInstrumentHeader);
@@ -1410,6 +1413,35 @@ public sealed class ServerContext : Context
             spreadFees.ClearingFee.Rate += legContracts * legState.ClearingFee.Rate;
         }
         return spreadFees;
+    }
+
+    // The last trade of a spread's first leg to stop trading, and of its last.
+    private readonly record struct SpreadExpiry(Timestamp NearLastTradeTimestamp, Timestamp FarLastTradeTimestamp)
+    {
+        public bool IsNearerThan(SpreadExpiry other) => NearLastTradeTimestamp == other.NearLastTradeTimestamp ? FarLastTradeTimestamp < other.FarLastTradeTimestamp : NearLastTradeTimestamp < other.NearLastTradeTimestamp;
+    }
+
+    // Refuses a spread nearer than the one its product published before it: whoever publishes sorts them, the library never does, and
+    // Strategy.GetSpread takes the first that fits (see Spec.md "The order of spreads"). Its legs are published, NewSpreadFees saw to it. Cold path.
+    private void ThrowIfSpreadOutOfOrder(LeggedHeader leggedHeader)
+    {
+        // Step 1: when its legs stop trading; a leg that is not a future has no last trade and counts as the nearest
+        Timestamp _nearLastTradeTimestamp = Timestamp.MaxValue;
+        Timestamp _farLastTradeTimestamp = Timestamp.MinValue;
+        foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
+        {
+            ref readonly InstrumentHeader legInstrumentHeader = ref GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef();
+            Timestamp lastTradeTimestamp = legInstrumentHeader.Definition.InstrumentType == InstrumentType.Future ? legInstrumentHeader.AsFuture().Future.LastTradeTimestamp : Timestamp.MinValue;
+            _nearLastTradeTimestamp = Timestamp.Min(lastTradeTimestamp, _nearLastTradeTimestamp);
+            _farLastTradeTimestamp = Timestamp.Max(lastTradeTimestamp, _farLastTradeTimestamp);
+        }
+
+        // Step 2: at or after the product's last one
+        SpreadExpiry spreadExpiry = new(_nearLastTradeTimestamp, _farLastTradeTimestamp);
+        (String8 Exchange, String8 Root) product = (leggedHeader.Definition.Exchange, leggedHeader.Definition.Root);
+        if (_lastSpreadExpiryByExchangeAndRoot.TryGetValue(product, out SpreadExpiry lastSpreadExpiry) && spreadExpiry.IsNearerThan(lastSpreadExpiry))
+            throw new InvalidOperationException($"ServerContext.ThrowIfSpreadOutOfOrder: {leggedHeader.Symbology.Symbol}, whose legs last trade {spreadExpiry.NearLastTradeTimestamp} and {spreadExpiry.FarLastTradeTimestamp}, must not follow a spread of {product.Exchange} {product.Root} whose legs last trade {lastSpreadExpiry.NearLastTradeTimestamp} and {lastSpreadExpiry.FarLastTradeTimestamp}; sort a product's spreads nearest first before publishing them.");
+        _lastSpreadExpiryByExchangeAndRoot[product] = spreadExpiry;
     }
 
     public int AllocateInstrument(int instrumentHeaderId)

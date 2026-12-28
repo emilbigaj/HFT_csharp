@@ -132,7 +132,8 @@ public sealed class Position
     }
 
     // Whether the RiskLayer has yet to apply this state: a Done of a slot still in use, or an ack past the last one applied. An echo
-    // repeats a Done or an ack this client already saw.
+    // repeats a Done or an ack this client already saw. A late fill sends a second Done with more filled, which must not be applied: the
+    // first one freed the slot, so it is not (see Spec.md "A fill after its order ended").
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IsRiskEvent(in OrderState orderState)
     {

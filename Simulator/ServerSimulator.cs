@@ -1746,6 +1746,7 @@ public class ServerSimulator
     private readonly HashMap<string, int> _instrumentHeaderIdBySymbol = new HashMap<string, int>();
 
 
+    /// Publishes one instrument, once. The caller sorts, as for Server.OnInstrumentHeader: legs before their spread, a product's spreads nearest first.
     public void OnInstrumentDetails(InstrumentDetails instrumentDetails)
     {
         if (_instrumentDetailsBySymbol.TryAdd(instrumentDetails.Symbology.Symbol, instrumentDetails))

@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — Late fills, spread rounding, GetSpread, and the order of spreads
+
+- **A fill after its order ended** no longer releases the order's reservation a second time, and is booked once. `Server.OnFill` marks it (`Fill.IsLate`, @53, a
+  reserved byte before); neither `RiskLayer` releases anything for it. Before: a cancelled buy of 4, then its fill: position 4, reserved -4; sent again: 8 and -8.
+- **Rounding.** `FloorToTicks`, `CeilingToTicks`, `FloorPrice` and `CeilingPrice` take a price within 0.000001 of a tick as that tick. A difference of two prices
+  came out one tick off 25 to 30% of the time at ticks such as 0.1 and 0.01.
+- **`Strategy.GetSpread`** needs both legs on the asked root and returns the nearest that fits. Live it returned a longer calendar, or one with a leg on another root.
+- **The order of spreads.** Publishing a product's spreads in any order but nearest first throws (the user's rule). The library does not sort: whoever publishes
+  does (Spec.md "The order of spreads"). A backtest that loads LNG's spreads throws; every other product is in order.
+- Tested against the code before, 27 late-fill cases and 20,000 random events, 11 order and `GetSpread` cases, the five crashed runs of P100. No measurable cost,
+  no allocation: a fill through server and strategy 277 ns, was 270; a spread fill 574 ns, was 580 (medians of a few runs; they vary by more than that).
+- No layout or lockstep change; fill lines on file gain `IsLate`. C++: P102, P103, P104. The CME server already publishes in that order (HFT_cpp checked both catalogs).
+
 ## 2026-12-28 — A spread's algo status is the strictest of its legs'; spread rows leave the Risk Limits window
 
 - Why: stopping March left the Mar/May spread trading March. A spread now has no switch of its own (the user's design): stopped if a leg is stopped,
@@ -14,6 +27,7 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
   clip to the legs' (`Context.GetMaxPositionQuantity`).
 - Tested with a server, two strategies and the real windows, 48 checks; the mock's spread backtest gives the same 1,764 fills (Spec.md "Algo stop").
 - C++: P101. The live server is C++, so production has the new statuses only once it is ported and deployed. No layout or wire change.
+
 ## 2026-12-28 — A server asks about each client process once a pass, however its clients are spread
 
 - Why: `f1b2446` remembered only the last process asked about, so processes that connect at the same time, their links alternating, were asked about

@@ -682,17 +682,19 @@ public abstract class Instrument
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double RoundPrice(double price) => (price * InverseTickSize).RoundToInt() * TickSize;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int FloorToTicks(double price) => (price * InverseTickSize).FloorToInt();
+    private const double s_tickTolerance = 1e-6;   // a price this near a tick is on it: the difference of two prices is off by about 1e-11 ticks (see Spec.md "Rounding to ticks")
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public double FloorPrice(double price) => (price * InverseTickSize).FloorToInt() * TickSize;
+    public int FloorToTicks(double price) => (price * InverseTickSize + s_tickTolerance).FloorToInt();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int CeilingToTicks(double price) => (price * InverseTickSize).CeilingToInt();
+    public double FloorPrice(double price) => FloorToTicks(price) * TickSize;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public double CeilingPrice(double price) => (price * InverseTickSize).CeilingToInt()*TickSize;
+    public int CeilingToTicks(double price) => (price * InverseTickSize - s_tickTolerance).CeilingToInt();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double CeilingPrice(double price) => CeilingToTicks(price) * TickSize;
 
 
 

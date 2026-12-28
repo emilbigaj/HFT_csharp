@@ -231,7 +231,8 @@ public class RiskLayer
     }
 
 
-    // Every fill moves Position; only an algo order's counts toward the session's fills, and only an outright fill of an order this RiskLayer reserved releases one.
+    // Every fill moves Position; only an algo order's counts toward the session's fills, and only an outright fill of an order this RiskLayer
+    // reserved releases one: a late fill's order released everything when it ended (see Spec.md "A fill after its order ended").
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void OnFill(in Fill fill, bool isReserved = true)
     {
@@ -245,7 +246,7 @@ public class RiskLayer
 
         // A legged instrument's own fill is accounting only (volume/position view on the spread row); risk lives on the
         // legs, so releasing it here would double-release the legs the leg fills already covered. Risk is an outright concept.
-        if (!isReserved || _context.GetInstrument(positionHeader.InstrumentId).IsLegged)
+        if (!isReserved || fill.IsLate || _context.GetInstrument(positionHeader.InstrumentId).IsLegged)
             return;
 
         ApplyWorstQuantityDelta(fill.OrderHeader.OrderId, fill.Sign, -Math.Abs(fill.Quantity));
