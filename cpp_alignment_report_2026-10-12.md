@@ -2816,6 +2816,11 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - **Flat positions count.** The week's file names every position made this week, so a segment taken out in mid-week stops the start until it is back.
 - **CoreGroup 0 stays without an injection socket**; `ReadAdmin` is unchanged.
 - **Check:** a week's file with a position in CoreGroup 0: no start, the message names it; the same for a held position's file; at run time a strategy asking for one is refused, as is a spread with a leg in CoreGroup 0; one whose legs are served is not.
+### P107. MUST PORT: every path allocates a spread's legs before the spread (C# `Provider/Server.cs`; 2026-12-28)
+
+- The walk over the legs moves from the public `OnAllocateInstrument(clientId, ref)` into the private one with `writeAdminReply`, which calls itself with false for each leg. The public one checks the client id and calls it with true.
+- **Why:** `LoadPositions` calls the private one, so at the first start of a week (no instruments file yet) a held spread whose legs were not allocated ended the start.
+- **Check:** a held calendar alone, and with both legs, its file read first: the start holds 3 positions in each book.
 ---
 
 ## 8. Do not port (C#-only)

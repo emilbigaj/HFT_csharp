@@ -825,7 +825,11 @@ public class Server : IDisposable
         ref ServerHeader serverHeader = ref _serverContext.ServerHeader.GetRef();
         if (clientId >= serverHeader.ClientIds.Length)
             throw new ArgumentOutOfRangeException(nameof(clientId), "Server.OnInstrumentAllocated: clientId out of range");
+        OnAllocateInstrument(clientId, ref allocateInstrument, writeAdminReply: true);
+    }
 
+    private void OnAllocateInstrument(int clientId, ref AllocateInstrument allocateInstrument, bool writeAdminReply)
+    {
         // Spread ⇒ legs: a spread's legs must exist BEFORE the spread — CreateInstrument resolves
         // them and throws otherwise. Each leg is fully client-allocated too (the client tracks leg
         // positions and fills), but only the SPREAD — the instrument the client asked for — echoes
@@ -842,11 +846,6 @@ public class Server : IDisposable
             }
         }
 
-        OnAllocateInstrument(clientId, ref allocateInstrument, writeAdminReply: true);
-    }
-
-    private void OnAllocateInstrument(int clientId, ref AllocateInstrument allocateInstrument, bool writeAdminReply)
-    {
         int instrumentId = OnAllocateInstrument(ref allocateInstrument);
 
         _serverContext.AllocateInstrument(clientId, instrumentId);

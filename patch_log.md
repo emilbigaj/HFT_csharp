@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A held spread no longer stops a new week's start
+
+- Why: at a week's first start `LoadPositions` allocated a held spread's instrument without its legs', so the start failed (`Index was outside the bounds of the array`)
+  whenever the spread's file came before its legs', or the legs were not held. Found by HFT_cpp; as old as `LoadPositions`.
+- `Server.OnAllocateInstrument`: the walk over a spread's legs moves from the public method into the private one every caller uses. No line is added.
+- Tested: a calendar held alone, and with its legs, at a week's first start; every test of P100 to P106.
+- C++: P107.
+
 ## 2026-12-28 — A position with no core thread stops the server's start
 
 - Why: the user's rule, "the server should fail loudly and not start". A position whose segment the run does not serve has no thread to own its rows. `282111e`
