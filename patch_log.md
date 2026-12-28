@@ -4,6 +4,24 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — A spread's algo status is the strictest of its legs'; spread rows leave the Risk Limits window
+
+- Why: stopping March left the Mar/May spread trading March. A spread now has no switch of its own (the user's design): stopped if a leg is stopped,
+  else reduce only if a leg is, else live. Stop, Reduce Only or Resume on a spread sets its legs, for a strategy and for the server's master alike.
+- `Server.OnControlAlgoStatus` keeps the spread's row in step, so the order checks are untouched: no cost on the hot path.
+- A refused spread order now stops the strategy on both legs, not on that spread alone.
+- The Risk Limits window has no spread rows: nothing checked an order against them. Position orders did clip their target to them, and now
+  clip to the legs' (`Context.GetMaxPositionQuantity`).
+- Tested with a server, two strategies and the real windows, 48 checks; the mock's spread backtest gives the same 1,764 fills (Spec.md "Algo stop").
+- C++: P101. The live server is C++, so production has the new statuses only once it is ported and deployed. No layout or wire change.
+## 2026-12-28 — A server asks about each client process once a pass, however its clients are spread
+
+- Why: `f1b2446` remembered only the last process asked about, so processes that connect at the same time, their links alternating, were asked about
+  at every link: no saving (the user's question).
+- `ServerSocket.PollPids` keeps the pass's answers by process id. 1,200 links of 3 alternating processes: Logging idles at 0.14 cores, was 0.52.
+- Tested on Linux: one of 3 processes killed closes its 400 links and none of the others; the same with 12 processes.
+- C++: nothing to port (C54).
+
 ## 2026-12-28 — 8,192 saved series per server, not 1,024
 
 - Why: every saved series is a link to Logging, which took 1,024; quoting every listed spread needs about 1,200 (Ags).

@@ -554,6 +554,16 @@ public abstract class Context
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<RiskLimit> GetRiskLimit(int instrumentId) => ref _riskLimits.GetEntry(GetAllocatedPositionId(instrumentId));
 
+    // The largest position this context's own limits allow in the instrument, which a position order's target is clipped to: an outright is
+    // its own single leg; a spread's own limits are never read, its legs' are, each for the leg's contracts in one spread.
+    public int GetMaxPositionQuantity(Instrument instrument)
+    {
+        int _maxPositionQuantity = int.MaxValue;
+        foreach (InstrumentLeg leg in instrument.Legs)
+            _maxPositionQuantity = Math.Min(GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxPositionQuantity / Math.Abs(leg.Weight), _maxPositionQuantity);
+        return _maxPositionQuantity;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref SharedArrayEntry<WorkingRisk> GetWorkingRisk(int instrumentId) => ref _workingRisks.GetEntry(GetAllocatedPositionId(instrumentId));
 
@@ -588,7 +598,7 @@ public abstract class Context
     }
 
     // An algo may trade its position only while neither switch is Stopped: the position's own and the server's in the instrument, the
-    // master switch a server workspace turns; ReduceOnly trades (see Spec.md "Algo stop"). Hot path: two plain byte reads, no allocation.
+    // master switch a server workspace turns; ReduceOnly trades; a spread's rows hold the strictest of its legs' (see Spec.md "Algo stop"). Hot path: two plain byte reads, no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool CanAlgoTrade(int strategyPositionId)
     {
@@ -686,7 +696,7 @@ public abstract class Context
         // Step 3: what the algo does about it
         if (!isActive)
             return $"#{seq}: cancelled, the strategy trades";
-        int targetPositionQuantity = positionOrderTarget.GetTargetPositionQuantity(GetRiskLimit(instrumentId).GetReadonlyRef().MaxPositionQuantity);   // within the strategy's limit, as the algo trades it
+        int targetPositionQuantity = positionOrderTarget.GetTargetPositionQuantity(GetMaxPositionQuantity(GetInstrument(instrumentId)));   // within the strategy's limit, as the algo trades it
         if (positionOrderState.PositionOrderStateStatus != OrderStateStatus.Active)
             return $"#{seq}: done at {targetPositionQuantity}, the strategy trades";
         int remainingQuantity = targetPositionQuantity - GetPosition(instrumentId).PositionHeader.GetReadonlyRef().Quantity;
@@ -1506,6 +1516,43 @@ public sealed class ServerContext : Context
         return legPositionIds;
     }
 
+    // The status a position's row holds: this one for an outright; for a spread, which has no switch of its own, the strictest of its legs' in the same book.
+    private AlgoStatus GetRowAlgoStatus(in PositionHeader positionHeader, AlgoStatus outrightAlgoStatus)
+    {
+        Instrument instrument = GetInstrument(positionHeader.InstrumentId);
+        if (!instrument.IsLegged)
+            return outrightAlgoStatus;
+        bool isServerPosition = positionHeader.StrategyPositionId < 0;
+        AlgoStatus _algoStatus = AlgoStatus.Live;
+        for (int legIndex = 0; legIndex < instrument.Legs.Length; legIndex++)
+        {
+            int legPositionId = positionHeader.LegPositionIds[legIndex];
+            ref SharedArrayEntry<PositionHeader> legPositionEntry = ref isServerPosition ? ref GetServerPositionHeader(legPositionId) : ref GetStrategyPositionHeader(legPositionId);
+            _algoStatus = legPositionEntry.GetReadonlyRef().AlgoStatus.GetStricter(_algoStatus);
+        }
+        return _algoStatus;
+    }
+
+    // Writes a position's status, a spread's from its legs' whatever is asked; true when it changed. Why the legs are read under the lock: the
+    // admin thread making a spread and a click on its leg may race, and whoever writes last must have read the leg last.
+    public bool TrySetAlgoStatus(OrderId orderId, AlgoStatus outrightAlgoStatus)
+    {
+        ref SharedArrayEntry<PositionHeader> positionEntry = ref GetPositionHeader(orderId);
+        ref PositionHeader positionHeader = ref positionEntry.GetRef();
+        positionEntry.AcquireLock();
+        AlgoStatus algoStatus = GetRowAlgoStatus(in positionHeader, outrightAlgoStatus);
+        bool isChanged = positionHeader.AlgoStatus != algoStatus;
+        if (isChanged)
+        {
+            Timestamp now = Clock.Now;
+            positionHeader.ExchangeTimestamp = now;
+            positionHeader.NicTimestamp = now;
+            positionHeader.AlgoStatus = algoStatus;
+        }
+        positionEntry.ReleaseLock();
+        return isChanged;
+    }
+
     // The server's own position in an instrument, made when the first strategy or server workspace takes one: the firm's risk limit and
     // the server's position row from its files, and its working-risk row. Once per instrument; an instrument that is only read has none.
     // Returns its ServerPositionId; serverPositionId asks for one (the week's file's), -1 for the next. Admin thread.
@@ -1524,11 +1571,11 @@ public sealed class ServerContext : Context
         positionHeader.ServerPositionId = newPositionId;
         positionHeader.InstrumentId = instrumentId;
         positionHeader.StrategyId = OrderIdAllocator.ServerStrategyId;
-        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace stops it
-        positionHeader.AlgoStatus = AlgoStatus.Live;
         positionHeader.OrderRowStart = 0;
         positionHeader.OrderRowCount = 0;
         positionHeader.LegPositionIds = GetLegPositionIds(OrderIdAllocator.ServerStrategyId, instrumentId);
+        // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace stops it
+        positionHeader.AlgoStatus = GetRowAlgoStatus(in positionHeader, AlgoStatus.Live);
 
         // Step 3: its rows, then the count and the instrument's entry, so whoever finds the position finds them written
         _serverRiskLimits.GetEntry(newPositionId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(DirectoryPath, symbol).ToString(), instrumentId));
@@ -1537,6 +1584,8 @@ public sealed class ServerContext : Context
         _serverPositionHeaders.GetEntry(newPositionId).Write(in positionHeader);
         SetServerHeaderCount(ref ServerHeader.GetRef().ServerPositionsCount, newPositionId + 1);
         _serverPositionIdByInstrumentId.GetEntry(instrumentId).Write(in newPositionId);
+        if (GetInstrument(instrumentId).IsLegged)
+            TrySetAlgoStatus(new OrderId { PositionId = newPositionId, IsServerPosition = true }, AlgoStatus.Live);   // Why again: a click on a leg before the count above did not find this row
         return newPositionId;
     }
 
@@ -1582,10 +1631,10 @@ public sealed class ServerContext : Context
         positionHeader.ServerPositionId = serverPositionId;
         positionHeader.InstrumentId = instrumentId;
         positionHeader.StrategyId = (byte)strategyId;
-        positionHeader.AlgoStatus = AdmittedAlgoStatus;
         positionHeader.OrderRowStart = AllocateOrderRows(in allocatePosition);
         positionHeader.OrderRowCount = (byte)allocatePosition.OrderRowCount;
         positionHeader.LegPositionIds = GetLegPositionIds(strategyId, instrumentId);
+        positionHeader.AlgoStatus = GetRowAlgoStatus(in positionHeader, AdmittedAlgoStatus);
 
         // Step 4: its rows, then the count, so whoever finds the position finds them written
         // Why the server seeds its exposure too: the row is then readable (a remote desk's Risk Limits) before the strategy first runs; the strategy reseeds it at its start
@@ -1596,6 +1645,8 @@ public sealed class ServerContext : Context
         _algoStates.GetEntry(newPositionId).Write(new AlgoState());
         _strategyPositionHeaders.GetEntry(newPositionId).Write(in positionHeader);
         SetServerHeaderCount(ref ServerHeader.GetRef().StrategyPositionsCount, newPositionId + 1);
+        if (GetInstrument(instrumentId).IsLegged)
+            TrySetAlgoStatus(new OrderId { PositionId = newPositionId }, AdmittedAlgoStatus);   // Why again: as for the server's position
         return newPositionId;
     }
 

@@ -859,6 +859,22 @@ row in `StrategyPositionHeaders`) and the server's master for that instrument (`
 `ServerPositionHeaders`). `Context.CanAlgoTrade(strategyPositionId)` is the one check; the algo (`Position.CanAlgoTrade`
 in `Algo.Target`), the client's risk copy and the server's risk copy all use it, so a stopped algo sends nothing, and an
 order that races a stop is refused `AlgoIsStopped` at the server.
+- **A spread has no switch: its status is the strictest of its legs' (the user's, 2026-12-28).** Stopped is stricter than ReduceOnly, and
+  ReduceOnly than Live (`AlgoStatusExtensions.GetStricter`). Before, a spread's switch was its own, so stopping March left Mar/May trading March.
+  - Setting a spread (`Server.OnControlAlgoStatus`) sets each of its legs; every spread of the same book that trades one of them then follows. The
+    book is a strategy's own positions, or the server's for the master. Example: March, May and July are Live. Stop March: March, Mar/May and Mar/Jul
+    are Stopped, May, July and May/Jul trade on. Resume Mar/Jul: all are Live again.
+  - The row holds the result (`ServerContext.TrySetAlgoStatus`), so an order check still reads two bytes and knows nothing of legs. It is
+    worked out when a leg's switch turns and when the spread's position is made, under the row's lock, and goes on record only when it changed.
+  - A spread that is ReduceOnly must reduce every leg, also the one that is Live.
+  - A refused spread order stops the strategy on both legs (wanted: the user, 2026-12-28), so also its outrights in those months and its other spreads on them.
+  - A user's Stop or Reduce Only cancels the algo orders on the instrument named, for an outright also those on its spreads, and on every position
+    whose status changed. Stop All names every row, so a two-leg spread's order gets up to three cancels; the exchange's refusal of a late one
+    is discarded (`StateIsDone`).
+  - The Positions widget offers all three on a spread whatever its status: a stopped spread may have a leg that is Live.
+  - Tested 2026-12-28 with a server, two strategies and both workspaces' windows, on ZC March, May and July and their three spreads: all nine pairs of
+    statuses, clicks on a month and on a spread at both levels, an order racing a stop, a spread first traded with a leg stopped, a refused spread
+    order, Stop All. The mock's spread cycle makes the same 1,764 fills as before.
 - **Reduce only (2026-12-07).** A switch can also be `ReduceOnly` (2): the algo keeps trading, but an algo order is accepted only
   if, with every working lot on its side filled, the position it is checked against moves toward flat and no further: a buy's
   room is `max(-Position, 0) - WorstWorkingLongQuantity`, a sell's `max(Position, 0) + WorstWorkingShortQuantity`, per leg as
@@ -944,6 +960,9 @@ asks for 8, which passes its own check (8 <= 8), and the server refuses it (4 + 
   unchanged), so only a crafted packet on the unauthenticated Mirror link or a broken Workspace build could send either;
   the link's whitelist and VPN are the protection, as for orders and pause controls. The guard if one is wanted: the Local
   Mirror's stand-in refuses a control whose `StrategyId` is not its GUI name's principal (C#-only, about 4 lines).
+- **A spread's own limits are never read** (2026-12-28): each check is per leg, against the leg's limits. So the Risk Limits widget has no row for a
+  spread, and a position order's target on one is clipped to the tightest of its legs' limits, each divided by the leg's contracts in one spread
+  (`Context.GetMaxPositionQuantity`); before, it was clipped to the spread row's. Example: March 7, May 5: a Mar/May target stops at 5.
 - **The Risk Limits widget** shows the principal's own rows: a server workspace the firm's limits and exposure, a strategy
   workspace the strategy's, on the box and on a remote desk alike (all four arrays are under the server's name, so the
   Mirror copies them).
@@ -1530,7 +1549,7 @@ until someone cancelled it).
     own targets run, as after a cancel (`Algo.Target`): its orders replace the ladder's in the same zipper, with no cancel in
     between. The target stays `Active` on the server's row, but its revision is done: a later fill that moves the position away
     does not restart it; a new target (a new revision) does. A target the position already stands at ends at once.
-  - The target itself is clipped to the strategy's own position limit (`MaxPositionQuantity` of its risk limit row,
+  - The target itself is clipped to the strategy's own position limit (`MaxPositionQuantity` of its risk limit row, a spread's legs' rows,
     `PositionOrderTarget.GetTargetPositionQuantity`), read on every pass: MNQ's target 10 against a limit of 3 trades to 3 and
     ends there (the user's, 2026-12-14). The reached check, the ladder and the status line all use the clipped target. The
     ladder's orders are then clipped by the risk layer as any `TryTarget` order is (working orders count against the room).
@@ -2665,10 +2684,12 @@ quotes every listed spread at about 1,200).
   and a client's own socket takes 16. x86 has huge pages of 2 MB and 1 GB only, no 64 KB one; a series writes a record now and
   then, so the page size is not on any hot path. Logging reads every 100 ms: 64 KB is over 600 records of 96 bytes in between.
 - **2 MB in a backtest:** at full speed a strategy can write more than 64 KB before Logging reads it, and a writer never waits.
-- **`ServerSocket.PollPids` asks about each process once** in a run of clients of one process, not once a client: it runs every
-  millisecond, and 1,200 links of one strategy process took half a core to watch.
-- Measured on Linux (WSL), all series of one process, live mode, every point on file: 1,200 series, Logging idle at 0.18 cores (0.54 before `PollPids`
-  changed); 4,000 at 0.19-0.28; 7,900 at 0.61, all connected in 18 s.
+- **`ServerSocket.PollPids` asks about each process once a pass**, not once a client (`_isAliveByProcessId`, cleared at the start of each pass, its memory
+  kept): it runs every millisecond, asking is a system call, and 1,200 links took half a core to watch. It first remembered only the last
+  process asked about, which saves nothing when processes connect at the same time and their links alternate.
+- Measured on Linux (WSL), live mode, every point on file: 1,200 series, 4,000, and 7,900 connected in 18 s. Logging idle with 1,200 series of 3 processes
+  that alternate along the list: 0.14 cores (0.49 asking once a client, 0.52 remembering the last process). One of the processes killed: its 400 links
+  close, none of the others.
 - **Open files are the next limit:** two a series, in Logging and in the strategy's process. The box starts processes at 8,192 (hard limit 524,288),
   so past about 4,000 series raise it (`ulimit -n`) before starting them.
 

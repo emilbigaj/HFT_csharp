@@ -2743,6 +2743,26 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
   changes; the missed 3 (fill 12) and 2 spreads (24, 25, 26) give Mar 8, May -3, spread 3 in both books, and a live order keeps its 7 reserved; resend all: nothing changes.
   Run 3: the same resends: nothing changes. Then drop the strategy's last May line: run 4 books the resend to the strategy's May only. Then drop fill 26 and its position lines from both books: run 5 books that leg alone, in both.
 
+### P101. MUST PORT: a spread's algo status is the strictest of its legs' (C# `Provider/Server.cs`, `Provider/Context.cs`, `Execution/Order.cs`; Spec.md "Algo stop"; 2026-12-28)
+
+- **Rule:** Stopped, then ReduceOnly, then Live, the strictest first; not the enum's order (0, 2, 1), which stays. A spread has no switch of its own. It holds in each book apart:
+  a strategy's positions, and the server's (the master).
+- **`GetStricter(a, b)`** beside `AlgoStatus`; **`Instrument::SharesLegWith(other)`**: true when a leg of one is a leg of the other, an outright being its own leg.
+- **`ServerContext::TrySetAlgoStatus(OrderId, AlgoStatus)`:** under the row's lock, an outright takes the status given, a spread the strictest of `LegPositionIds`' rows from its own
+  pool, read inside the lock. On a change: `ExchangeTimestamp`, `NicTimestamp` (`Clock::Now`) and `AlgoStatus` (@17). Returns whether it changed.
+- **`Server::OnControlAlgoStatus(orderId, algoStatus, shouldCancelAlgoOrders = false)`:** first the outright named, or each leg of the spread named; then every allocated
+  spread of the same pool and `StrategyId` that shares a leg with it. Each row through one helper: `TrySetAlgoStatus`; on a change, the row on record as before
+  (now nothing is written when it did not change); then, if `shouldCancelAlgoOrders` and (it changed, or an outright was named, or the row is the one named), `CancelAlgoOrders(row)`, itself unchanged.
+- **`ReadExecution`, `ControlType::AlgoStatus`:** one call, with `shouldCancelAlgoOrders = status != Live`. A refused order's stop passes false, as before; a refused spread order so stops both legs.
+- **Allocation:** `AllocateServerPosition` and `AllocateStrategyPosition` set `AlgoStatus` after `LegPositionIds`: a spread's from its legs. After the count is published a spread calls
+  `TrySetAlgoStatus` once more, for a click on a leg in between.
+- **Position orders:** the target of one on a spread is clipped to `min(leg MaxPositionQuantity / |weight|)`, not to the spread row's limit (`Context::GetMaxPositionQuantity`); only if C++ algos work position orders.
+- **Not lockstep:** no layout or wire change. The C# windows send the same controls as before, so with a server that lacks this a spread keeps its own switch: a stop on
+  a month does not stop its spreads, while Stop All still stops everything.
+- **Check.** ZC March, May, July and their three spreads, strategies S1 and S2, all Live with one order resting on each. S1 stops March: S1's March, Mar/May and Mar/Jul are Stopped and only those
+  three orders are cancelled. S1 stops Mar/Jul: July is Stopped too, May trades. The master stops March: both strategies' March and Mar/May orders are cancelled and a Mar/May create is refused
+  `AlgoIsStopped`. May ReduceOnly: May/Jul ReduceOnly. An exchange refusal of S1's Mar/May: S1's March and May are Stopped, July Live, no cancel from the server, S2 untouched.
+
 ---
 
 ## 8. Do not port (C#-only)

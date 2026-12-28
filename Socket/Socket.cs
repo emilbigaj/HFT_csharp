@@ -894,6 +894,7 @@ public sealed class ServerSocket : IDisposable
     private SocketHeader[] _clientSocketHeaders;
     private readonly ClientHeader[] _clientHeaders;
     private Bitset64 _clientIds;  // replace with IBitset so it can handle any capacity
+    private readonly Dictionary<int, bool> _isAliveByProcessId = new(64);   // PollPids' answers of one pass; listen thread only
     private Thread? _listenThread;
     private volatile bool _isRunning;
 
@@ -1169,8 +1170,7 @@ public sealed class ServerSocket : IDisposable
     private void PollPids()
     {
         Timestamp now = Timestamp.UtcNow;
-        int _checkedProcessId = 0;   // the last one asked about: neighbouring clients are mostly one process, and asking is a system call
-        bool _isCheckedProcessAlive = false;
+        _isAliveByProcessId.Clear();   // Why: each process is asked about once a pass, a system call, however its clients are spread; Clear keeps its memory
         for (int clientId = 0; clientId < Capacity; ++clientId)
         {
             ref ClientHeader clientHeader = ref _clientHeaders[clientId];
@@ -1183,12 +1183,13 @@ public sealed class ServerSocket : IDisposable
             }
             else if (status == ClientStatus.Open)
             {
-                if (clientHeader.ClientProcessId != _checkedProcessId)
+                int processId = clientHeader.ClientProcessId;
+                if (!_isAliveByProcessId.TryGetValue(processId, out bool isAlive))
                 {
-                    _checkedProcessId = clientHeader.ClientProcessId;
-                    _isCheckedProcessAlive = ProcessId.IsAlive(_checkedProcessId);
+                    isAlive = ProcessId.IsAlive(processId);
+                    _isAliveByProcessId.Add(processId, isAlive);
                 }
-                if (!_isCheckedProcessAlive)
+                if (!isAlive)
                 {
                     CloseClient(clientId);
                 }

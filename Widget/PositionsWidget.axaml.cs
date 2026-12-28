@@ -172,14 +172,15 @@ public sealed partial class PositionsWidget : UserControl, IWidget, IDisposable
     /// The position's title, its algo's switch, order entry and the ladder.
     private void AddPositionMenuItems(ContextMenu contextMenu, WidgetPosition widgetPosition)
     {
-        // Step 1: title and the algo's switch, one item for each status it is not in
+        // Step 1: title and the algo's switch, one item for each status it is not in; every one for a spread, which sets its legs': they may differ
+        bool isSpread = widgetPosition.Instrument.IsLegged;
         contextMenu.Items.Add(WidgetMenus.NewTitleMenuItem(widgetPosition.ShortSymbol));
         contextMenu.Items.Add(new Separator());
-        if (widgetPosition.AlgoStatus != AlgoStatus.Stopped)
+        if (isSpread || widgetPosition.AlgoStatus != AlgoStatus.Stopped)
             contextMenu.Items.Add(NewAlgoStatusMenuItem("Stop Algo", AlgoStatus.Stopped, [widgetPosition]));
-        if (widgetPosition.AlgoStatus != AlgoStatus.ReduceOnly)
+        if (isSpread || widgetPosition.AlgoStatus != AlgoStatus.ReduceOnly)
             contextMenu.Items.Add(NewAlgoStatusMenuItem("Reduce Only", AlgoStatus.ReduceOnly, [widgetPosition]));
-        if (widgetPosition.AlgoStatus != AlgoStatus.Live)
+        if (isSpread || widgetPosition.AlgoStatus != AlgoStatus.Live)
             contextMenu.Items.Add(NewAlgoStatusMenuItem("Resume Algo", AlgoStatus.Live, [widgetPosition]));
 
         // Step 2: order entry

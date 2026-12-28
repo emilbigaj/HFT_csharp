@@ -626,6 +626,20 @@ public abstract class Instrument
     // > 1: every instrument is its own single leg (base ctor); legged means legs BEYOND itself.
     public bool IsLegged => _legs.Length > 1;
 
+    /// True when the two trade a contract in common: a spread and its leg, or two spreads with a month in common. Cold path.
+    public bool SharesLegWith(Instrument otherInstrument)
+    {
+        foreach (InstrumentLeg leg in Legs)
+        {
+            foreach (InstrumentLeg otherLeg in otherInstrument.Legs)
+            {
+                if (leg.InstrumentId == otherLeg.InstrumentId)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     protected Instrument(SharedArrayEntry<InstrumentHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry)
     {
         _headerEntry = headerEntry;

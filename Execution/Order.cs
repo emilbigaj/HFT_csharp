@@ -842,6 +842,17 @@ public enum AlgoStatus : byte   // explicit values: on the wire in ControlAlgoSt
     ReduceOnly = 2,   // the algo trades, but its RiskLayer refuses any order that could grow its position or turn it over (see Spec.md "Algo stop")
 }
 
+public static class AlgoStatusExtensions
+{
+    /// The stricter of two switches: Stopped, then ReduceOnly, then Live. Not the enum's order, which is the wire's.
+    public static AlgoStatus GetStricter(this AlgoStatus algoStatus, AlgoStatus otherAlgoStatus)
+    {
+        if (algoStatus == AlgoStatus.Stopped || otherAlgoStatus == AlgoStatus.Stopped)
+            return AlgoStatus.Stopped;
+        return algoStatus == AlgoStatus.ReduceOnly ? algoStatus : otherAlgoStatus;
+    }
+}
+
 // Why: position files and audit lines written before 2026-12-07 name a stopped switch "Paused"
 public sealed class AlgoStatusJsonConverter : JsonConverter<AlgoStatus>
 {

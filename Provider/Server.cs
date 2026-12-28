@@ -253,11 +253,9 @@ public class Server : IDisposable
                     case (byte)ControlType.AlgoStatus:
                     {
                         ref readonly ControlAlgoStatus controlAlgoStatus = ref MemoryMarshal.AsRef<ControlAlgoStatus>(rdst);
-                        OnControlAlgoStatus(controlAlgoStatus.OrderId, controlAlgoStatus.AlgoStatus);
                         // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
                         // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
-                        if (controlAlgoStatus.AlgoStatus != AlgoStatus.Live)
-                            CancelAlgoOrders(controlAlgoStatus.OrderId);
+                        OnControlAlgoStatus(controlAlgoStatus.OrderId, controlAlgoStatus.AlgoStatus, shouldCancelAlgoOrders: controlAlgoStatus.AlgoStatus != AlgoStatus.Live);
                         break;
                     }
                     case (byte)ControlType.TransferPosition:
@@ -386,21 +384,43 @@ public class Server : IDisposable
     }
 
     // CoreGroup thread only (ReadExecution, Reject): the position row's writer alongside OnFill. A strategy position's switch is its
-    // own; a server position's (a server workspace's) is the master switch, which every algo on the instrument also needs Live.
-    public void OnControlAlgoStatus(OrderId orderId, AlgoStatus algoStatus)
+    // own; a server position's (a server workspace's) is the master switch, which every algo on the instrument also needs Live. A spread has
+    // no switch: setting it sets its legs', and every spread of the book that trades one of them follows (see Spec.md "Algo stop").
+    public void OnControlAlgoStatus(OrderId orderId, AlgoStatus algoStatus, bool shouldCancelAlgoOrders = false)
     {
-        // Step 1: the row's status and time, in place. Why under the lock: a returning strategy's reset writes the status too (ServerContext.ResetStrategyPositions)
-        ref SharedArrayEntry<PositionHeader> positionEntry = ref _serverContext.GetPositionHeader(orderId);
-        ref PositionHeader positionHeader = ref positionEntry.GetRef();
-        Timestamp now = Clock.Now;
-        positionEntry.AcquireLock();
-        positionHeader.ExchangeTimestamp = now;
-        positionHeader.NicTimestamp = now;
-        positionHeader.AlgoStatus = algoStatus;
-        positionEntry.ReleaseLock();
+        // Step 1: the outright's own switch, or each of the spread's legs'
+        ref readonly PositionHeader positionHeader = ref _serverContext.GetPositionHeader(orderId).GetReadonlyRef();
+        Instrument instrument = _serverContext.GetInstrument(positionHeader.InstrumentId);
+        for (int legIndex = 0; legIndex < instrument.Legs.Length; legIndex++)
+        {
+            OrderId legOrderId = instrument.IsLegged ? orderId.NewLegOrderId(positionHeader.LegPositionIds[legIndex]) : orderId;
+            SetAlgoStatus(legOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged);
+        }
 
-        // Step 2: on record as a fill's rows are
-        WriteToRecord(orderId, in positionHeader);
+        // Step 2: every spread of the same book that trades one of them, from its legs
+        ref readonly ServerHeader serverHeader = ref _serverContext.ServerHeader.GetReadonlyRef();
+        int positionsCount = orderId.IsServerPosition ? serverHeader.ServerPositionsCount : serverHeader.StrategyPositionsCount;
+        for (int positionId = 0; positionId < positionsCount; positionId++)
+        {
+            OrderId spreadOrderId = orderId with { PositionId = positionId };
+            ref readonly PositionHeader spreadPositionHeader = ref _serverContext.GetPositionHeader(spreadOrderId).GetReadonlyRef();
+            if (!spreadPositionHeader.IsAllocated || spreadPositionHeader.StrategyId != positionHeader.StrategyId)
+                continue;
+            Instrument spreadInstrument = _serverContext.GetInstrument(spreadPositionHeader.InstrumentId);
+            if (spreadInstrument.IsLegged && spreadInstrument.SharesLegWith(instrument))
+                SetAlgoStatus(spreadOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged || positionId == orderId.PositionId);
+        }
+    }
+
+    // One row's status, on record when it changed, as a fill's rows are. Its orders are cancelled when it changed or the user named it. Why not
+    // always: Stop All names every row, and each leg's orders would be cancelled again for every spread on it.
+    private void SetAlgoStatus(OrderId orderId, AlgoStatus algoStatus, bool shouldCancelAlgoOrders, bool isNamedByUser)
+    {
+        bool isChanged = _serverContext.TrySetAlgoStatus(orderId, algoStatus);
+        if (isChanged)
+            WriteToRecord(orderId, in _serverContext.GetPositionHeader(orderId).GetRef());
+        if (shouldCancelAlgoOrders && (isChanged || isNamedByUser))
+            CancelAlgoOrders(orderId);
     }
 
     // CoreGroup thread only: the position rows' writer, as OnFill. Moves part of one book's position into another as Transfer fills at

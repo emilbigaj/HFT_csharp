@@ -678,7 +678,7 @@ public partial class SendOrderWidget : UserControl, IWidget, IDisposable
     private PositionOrderTarget NewTypedPositionOrderTarget(int instrumentId, out int positionQuantity, out int maxPositionQuantity)
     {
         positionQuantity = GetPositionQuantity(instrumentId);
-        maxPositionQuantity = _context.Primary.GetRiskLimit(instrumentId).GetReadonlyRef().MaxPositionQuantity;
+        maxPositionQuantity = _context.Primary.GetMaxPositionQuantity(_context.Primary.GetInstrument(instrumentId));
         return _viewModel.NewPositionOrderTarget(default, OrderStateStatus.Active);
     }
 

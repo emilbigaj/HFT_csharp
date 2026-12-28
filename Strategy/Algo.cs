@@ -159,7 +159,7 @@ public unsafe abstract class Algo
         // Step 2: a working target trades the position until it first stands there; ended, cancelled or none, its state says Done and the strategy trades
         bool isPositionOrderEnded = _positionOrderTarget.PositionOrderTargetStatus != OrderStateStatus.Active
             || (_positionOrderTarget.IsConfirmedBy(in _positionOrderState) && _positionOrderState.PositionOrderStateStatus == OrderStateStatus.Done)
-            || _positionOrderTarget.IsReached(GetPositionQuantity(), GetMaxPositionQuantity());
+            || _positionOrderTarget.IsReached(GetPositionQuantity(), Client.Context.GetMaxPositionQuantity(Instrument));
         if (!isPositionOrderEnded)
             return TargetPositionOrderTarget();
         UpdatePositionOrderState(OrderStateStatus.Done);
@@ -175,13 +175,9 @@ public unsafe abstract class Algo
 
         // Step 2: the ladder, through the path a strategy's targets take
         StackList<Target> ladderTargets = new(stackalloc Target[Position.OrderRowCount]);
-        _positionOrderTarget.NewTargets(positionQuantity, GetMaxPositionQuantity(), in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
+        _positionOrderTarget.NewTargets(positionQuantity, Client.Context.GetMaxPositionQuantity(Instrument), in Instrument.MarketByPrice, Clock.Now, ref ladderTargets);
         return TargetCore(ref ladderTargets, isBestEffort: true);
     }
-
-    // The strategy's own position limit on this instrument, which a position order's target is clipped to.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int GetMaxPositionQuantity() => Client.Context.GetRiskLimit(Instrument.InstrumentId).GetReadonlyRef().MaxPositionQuantity;
 
     // Writes this algo's state row when the revision it saw or its status changed; otherwise nothing.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

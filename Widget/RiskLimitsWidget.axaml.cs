@@ -162,8 +162,8 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
 
     private int GetPositionQuantity(int instrumentId) => _context.Primary.GetPositionHeader(instrumentId).Read().Quantity;
 
-    /// Refreshes each allocated instrument's row in place, and its request row while a request waits, creating each on first sight,
-    /// and posts the active rows to the grids.
+    /// Refreshes each allocated outright's row in place, and its request row while a request waits, creating each on first sight,
+    /// and posts the active rows to the grids. A spread has no row.
     private void Refresh()
     {
         // Step 1: each allocated instrument's row, and its request row while its request waits
@@ -175,6 +175,8 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             // Why the catch: an instrument not fully ready yet gets its rows, or their new values, on a later pass
             try
             {
+                if (_context.Primary.GetInstrument(instrumentId).IsLegged)
+                    continue;   // Why: a spread's own limits are never read: its legs' are
                 RiskLimit riskLimit = GetRiskLimit(instrumentId);
                 WorkingRisk workingRisk = GetWorkingRisk(instrumentId);
                 int positionQuantity = GetPositionQuantity(instrumentId);
