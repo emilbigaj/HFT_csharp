@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-28 — An error reading a server's file names the file
+
+- Why: a damaged file ends the server's start, and the error said only what was wrong in it, not which of up to seventy files it was (asked for by ILink3).
+- `Json.Deserialize<T>(json, path)`: on a failure it throws `InvalidDataException`, `Json.Deserialize: {path}, must hold JSON of {type}; correct the file or restore it: {why}`, with the
+  original inside. The 14 reads of a server's start use it: core groups, rate limits, exchange rates, tick rules, fees, message efficiency, risk limits, positions, fills
+  and the week's clients, instruments and positions.
+- Tested: a position, a risk limit and a rate limit file cut short.
+- C++: P109. Not in the NewRelease build, which stays on `ec38e71`: it changes a message only.
+
 ## 2026-12-28 — Missed fills of an earlier week are refused; the order ticket takes a price of 0
 
 - **A missed fill** (one the last server missed, sent again) that traded before this week began throws and is not booked: order and position ids start over each week, so it

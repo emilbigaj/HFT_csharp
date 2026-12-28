@@ -217,6 +217,19 @@ public static class Json
         return JsonSerializer.Deserialize<T>(json, typeInfo)!;
     }
 
+    /// Reads a file's text, or one line of it; a failure names the file, as it may end the caller's start. Cold path.
+    public static T Deserialize<T>(string json, string path)
+    {
+        try
+        {
+            return Deserialize<T>(json);
+        }
+        catch (Exception exception)
+        {
+            throw new System.IO.InvalidDataException($"Json.Deserialize: {path}, must hold JSON of {typeof(T).Name}; correct the file or restore it: {exception.Message}", exception);
+        }
+    }
+
     public static T Deserialize<T>(ref Utf8JsonReader reader, JsonSerializerOptions options)
     {
         JsonTypeInfo<T> typeInfo = (JsonTypeInfo<T>)options.GetTypeInfo(typeof(T));

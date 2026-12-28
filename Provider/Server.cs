@@ -1374,7 +1374,7 @@ public class Server : IDisposable
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
-            SocketHeader socketHeader = Json.Deserialize<SocketHeader>(line);
+            SocketHeader socketHeader = Json.Deserialize<SocketHeader>(line, clientsFilePath);
             socketHeader.ClientId = _serverContext.AllocateClientId(in socketHeader);
             // Why: at startup a refused client is a broken clients file, not a connect to answer: stop loudly
             if (socketHeader.ClientId < 0)
@@ -1395,7 +1395,7 @@ public class Server : IDisposable
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
-            AllocateInstrument allocateInstrument = Json.Deserialize<AllocateInstrument>(line);
+            AllocateInstrument allocateInstrument = Json.Deserialize<AllocateInstrument>(line, instrumentsFilePath);
             allocateInstrument.InstrumentHeaderId = _serverContext.GetInstrumentHeaderIdByExchangeInstrumentId(allocateInstrument.ExchangeInstrumentId);
             if (allocateInstrument.InstrumentHeaderId < 0)
             {
@@ -1426,7 +1426,7 @@ public class Server : IDisposable
                 continue;
 
             // Step 1: its instrument, by the exchange's id: a header id is this run's own
-            AllocatePosition allocatePosition = Json.Deserialize<AllocatePosition>(line);
+            AllocatePosition allocatePosition = Json.Deserialize<AllocatePosition>(line, positionsFilePath);
             int instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByExchangeInstrumentId(allocatePosition.ExchangeInstrumentId);
             if (instrumentHeaderId < 0)
             {
@@ -1461,16 +1461,17 @@ public class Server : IDisposable
     private static void LoadBookedFills(string directoryPath, string symbol, HashSet<BookedFill> bookedFills)
     {
         string fillsFilePath = ServerContext.GetFillsFilePath(directoryPath, symbol).ToString();
-        string? positionLine = Tools.Tools.ReadLastLine(ServerContext.GetPositionFilePath(directoryPath, symbol).ToString());
+        string positionFilePath = ServerContext.GetPositionFilePath(directoryPath, symbol).ToString();
+        string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
         if (!File.Exists(fillsFilePath) || positionLine == null)
             return;
 
-        Timestamp positionTimestamp = Json.Deserialize<PositionHeader>(positionLine).NicTimestamp;   // Why not the exchange time: a fill sent again keeps its first
+        Timestamp positionTimestamp = Json.Deserialize<PositionHeader>(positionLine, positionFilePath).NicTimestamp;   // Why not the exchange time: a fill sent again keeps its first
         foreach (string line in File.ReadLines(fillsFilePath))
         {
             if (string.IsNullOrWhiteSpace(line))
                 continue;
-            Fill fill = Json.Deserialize<Fill>(line);
+            Fill fill = Json.Deserialize<Fill>(line, fillsFilePath);
             if (fill.OrderHeader.NicTimestamp <= positionTimestamp)
                 bookedFills.Add(new BookedFill(fill.OrderHeader.OrderId.ClientOrderId, fill.FillId));
             else
@@ -1529,7 +1530,7 @@ public class Server : IDisposable
     {
         instrumentHeaderId = -1;
         string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
-        if (positionLine == null || Json.Deserialize<PositionHeader>(positionLine).Quantity == 0)
+        if (positionLine == null || Json.Deserialize<PositionHeader>(positionLine, positionFilePath).Quantity == 0)
             return false;
         if (isServerNameRequired && GetServerName(positionLine) != ServerName.ToString())
             return false;

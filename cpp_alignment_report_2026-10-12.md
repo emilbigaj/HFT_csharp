@@ -2831,6 +2831,12 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 - **The fill's own contract** is known to the adapter only (its SecurityID): **the CME server must raise an alert that names it,** with quantity, price and time, and go on.
 - **An unlisted held position:** `LoadPositions` throws at its end, as it did, and **CmeServer must not catch it**: every exception of `LoadAllocatedPositions` and `LoadPositions` ends the start. No type of its own is needed (this replaces P106's note on two types).
 - **Check:** in P100's second run, a fill of the first run's order dated seven days back: throws, nothing moves; the same fill dated today books. A held position in a contract that is not listed: the others load, then the start ends.
+### P109. SHOULD MIRROR: an error reading a server's file names the file (C# `Tools/Json.cs`, `Provider/Server.cs`, `Provider/Context.cs`, `Execution/Order.cs`; 2026-12-28)
+
+- `Json::Deserialize<T>(json, path)` calls the one without a path; on any failure it throws `Json.Deserialize: {path}, must hold JSON of {type name}; correct the file or restore it: {the original message}` (C#: `InvalidDataException`, the original inside).
+- Used at the 14 reads of a server's start: core group, rate limit, exchange rate, tick rule, fees, message efficiency, `ReadPositionHeader`; `RiskLimit::FromFile`; the week's clients, instruments and positions; the position line and the fills in
+  `LoadBookedFills`; the position line in `TryGetLoadableInstrumentHeaderId`.
+- **Check:** each kind of file cut short: the start ends with a message that begins with that file's path.
 ---
 
 ## 8. Do not port (C#-only)

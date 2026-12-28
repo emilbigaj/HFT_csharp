@@ -278,7 +278,7 @@ public struct RiskLimit(int instrumentId)
     public static RiskLimit FromFile(string riskLimitPath, int instrumentId)
     {
         string? riskLimitLine = Tools.Tools.ReadLastLine(riskLimitPath);
-        RiskLimit riskLimit = riskLimitLine != null ? Json.Deserialize<RiskLimit>(riskLimitLine) : Clock.Mode == ClockMode.Simulation ? GetMaxLimits(instrumentId) : GetMinLimits(instrumentId);
+        RiskLimit riskLimit = riskLimitLine != null ? Json.Deserialize<RiskLimit>(riskLimitLine, riskLimitPath) : Clock.Mode == ClockMode.Simulation ? GetMaxLimits(instrumentId) : GetMinLimits(instrumentId);
         riskLimit.InstrumentId = instrumentId;
         return riskLimit;
     }

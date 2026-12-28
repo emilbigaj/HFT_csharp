@@ -1167,14 +1167,14 @@ public sealed class ServerContext : Context
             ref readonly ServerHeader serverHeader = ref ServerHeader.GetReadonlyRef();
             foreach (string coreGroupPath in Directory.GetFiles(CoreGroupsDirectoryPath, "*.coregroup"))
             {
-                CoreGroup coreGroup = Json.Deserialize<CoreGroup>(File.ReadAllText(coreGroupPath));
+                CoreGroup coreGroup = Json.Deserialize<CoreGroup>(File.ReadAllText(coreGroupPath), coreGroupPath);
                 int coreGroupId = coreGroup.CoreGroupId;
                 if (!serverHeader.CoreGroupIds[coreGroupId])
                     throw new InvalidOperationException($"{GetType()}({serverName}), {coreGroupPath}: CoreGroupId {coreGroupId} is not set in ServerHeader.CoreGroupIds");
                 _coreGroups.GetEntry(coreGroupId).Write(in coreGroup);
 
                 string rateLimitPath = GetRateLimitFilePath(DirectoryPath, coreGroup.CoreGroupName.ToString()).ToString();
-                RateLimit rateLimit = File.Exists(rateLimitPath) ? Json.Deserialize<RateLimit>(File.ReadAllText(rateLimitPath)) : Clock.Mode == ClockMode.Simulation ? RateLimit.GetMaxLimits(coreGroupId) : RateLimit.GetMinLimits(coreGroupId);
+                RateLimit rateLimit = File.Exists(rateLimitPath) ? Json.Deserialize<RateLimit>(File.ReadAllText(rateLimitPath), rateLimitPath) : Clock.Mode == ClockMode.Simulation ? RateLimit.GetMaxLimits(coreGroupId) : RateLimit.GetMinLimits(coreGroupId);
                 rateLimit.RateLimitId = coreGroupId;
                 _rateLimits.GetEntry(coreGroupId).Write(new RollingRateLimit(rateLimit));
             }
@@ -1190,7 +1190,7 @@ public sealed class ServerContext : Context
             {
                 Currency currency = Currencies.FromString(Path.GetFileNameWithoutExtension(exchangeRatePath));
                 string? exchangeRateLine = Tools.Tools.ReadLastLine(exchangeRatePath);
-                double usdRate = exchangeRateLine != null ? Json.Deserialize<ExchangeRate>(exchangeRateLine).UsdRate : double.NaN;
+                double usdRate = exchangeRateLine != null ? Json.Deserialize<ExchangeRate>(exchangeRateLine, exchangeRatePath).UsdRate : double.NaN;
                 ThrowIfExchangeRateIsNotValid(currency, usdRate);
                 _exchangeRates.GetEntry((int)currency).Write(in usdRate);
             }
@@ -1198,7 +1198,7 @@ public sealed class ServerContext : Context
             // Every tick rule that has a file, one static JSON TickRule each; a rule with none is a fixed grid (see Spec.md "Tick bands")
             foreach (string tickRulePath in Directory.GetFiles(TickRulesDirectoryPath, "*.tickrule"))
             {
-                TickRule tickRule = Json.Deserialize<TickRule>(File.ReadAllText(tickRulePath));
+                TickRule tickRule = Json.Deserialize<TickRule>(File.ReadAllText(tickRulePath), tickRulePath);
                 _tickBands.GetEntry((int)tickRule.TickRuleType).Write(TickBands.FromBands(tickRule.TickBands));
             }
         }
@@ -1382,7 +1382,7 @@ public sealed class ServerContext : Context
 
         // Step 2: its file, which must name the product it is filed under
         string feesPath = GetFeesFilePath(DirectoryPath, exchange.ToString(), root.ToString()).ToString();
-        fees = File.Exists(feesPath) ? Json.Deserialize<Fees>(File.ReadAllText(feesPath)) : new Fees() { Exchange = exchange, Root = root };
+        fees = File.Exists(feesPath) ? Json.Deserialize<Fees>(File.ReadAllText(feesPath), feesPath) : new Fees() { Exchange = exchange, Root = root };
         if (fees.Exchange != exchange || fees.Root != root)
             throw new InvalidOperationException($"ServerContext.GetFees: {feesPath} names {fees.Exchange} {fees.Root}, must be {exchange} {root}; correct the file's Exchange and Root.");
         _feesByExchangeAndRoot.Add((exchange, root), fees);
@@ -1499,8 +1499,9 @@ public sealed class ServerContext : Context
             throw new InvalidOperationException($"ServerContext.AllocateProductGroupId: {productGroupRoot} needs a row, but all {productGroupCount} are taken; raise ServerHeader.ProductGroupsCapacity and restart the server");
 
         // Step 2: the group's first instrument claims the next row and loads the group's last day from its file
-        string? messageEfficiencyLine = Tools.Tools.ReadLastLine(GetMessageEfficiencyFilePath(DirectoryPath, productGroupRoot.ToString()).ToString());
-        MessageEfficiency messageEfficiency = messageEfficiencyLine != null ? Json.Deserialize<MessageEfficiency>(messageEfficiencyLine) : Clock.Mode == ClockMode.Simulation ? MessageEfficiency.GetMaxLimits(productGroupRoot) : MessageEfficiency.GetMinLimits(productGroupRoot);
+        string messageEfficiencyPath = GetMessageEfficiencyFilePath(DirectoryPath, productGroupRoot.ToString()).ToString();
+        string? messageEfficiencyLine = Tools.Tools.ReadLastLine(messageEfficiencyPath);
+        MessageEfficiency messageEfficiency = messageEfficiencyLine != null ? Json.Deserialize<MessageEfficiency>(messageEfficiencyLine, messageEfficiencyPath) : Clock.Mode == ClockMode.Simulation ? MessageEfficiency.GetMaxLimits(productGroupRoot) : MessageEfficiency.GetMinLimits(productGroupRoot);
         if (Clock.Mode == ClockMode.Simulation)
             messageEfficiency.TradeDate = DateTime.MinValue;
         messageEfficiency.ProductGroupRoot = productGroupRoot;
@@ -1513,8 +1514,9 @@ public sealed class ServerContext : Context
     // A position row as its file last left it (an empty one without a file): what it holds and has made, not which position it was.
     private static PositionHeader ReadPositionHeader(string directoryPath, string symbol)
     {
-        string? positionLine = Tools.Tools.ReadLastLine(GetPositionFilePath(directoryPath, symbol).ToString());
-        return positionLine != null ? Json.Deserialize<PositionHeader>(positionLine) : new PositionHeader();
+        string positionFilePath = GetPositionFilePath(directoryPath, symbol).ToString();
+        string? positionLine = Tools.Tools.ReadLastLine(positionFilePath);
+        return positionLine != null ? Json.Deserialize<PositionHeader>(positionLine, positionFilePath) : new PositionHeader();
     }
 
     // The next id of a pool, or the one the week's file names; throws when the pool is full.
