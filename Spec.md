@@ -5154,7 +5154,17 @@ them, the first time a position is got, beside its markouts.
   series in its first minute: the first live day of this feature, each root and the book step up by what their current
   contracts have made so far. A backtest starts every series at zero.
 - An open position with no quote has no profit figure (not a number), so its minute writes nothing and a later minute
-  catches up. A minute in which nothing changed writes nothing. A spread gets no series: its fills land on its legs.
+  catches up. A minute in which nothing changed writes nothing.
+- **A spread** (2026-12-30): its fills land on its own row and on its legs' rows, so its profit is there twice. The legs are the
+  ones that count: `ProfitSeries.Add` adds a spread's legs with it, and only they feed the root, the groups and the book. The
+  spread keeps its own two series (`Profit ES -Dec26 +Mar27`, `Position ES -Dec26 +Mar27`), which feed nothing; a group that
+  names a spread stays at zero. A position is added once however it arrives: by itself, or as the leg of one spread or of two.
+  Before, a spread was skipped and its legs were recorded only if the strategy got their positions itself; Equity's Spreads does
+  not, so its `Profit` series stayed empty. Verified on that strategy, 1 to 6 October 2026: at each of 4,075 minutes a root equals
+  its legs and the book equals every leg; realized 297.90 both by legs and by spreads; the same trades as before.
+  An open leg is marked at its own mid, and a far month's book can be off at a release or at the close (the book read 3,158.80
+  for the minute of 2026-10-01 14:00, between -2.45 and 21.30); what it reads at the close stays until the reopen. Realized
+  profit never depends on it, and the spread's own series, marked at the spread's book, did not move there.
 - The names belong to `Position` (`ProfitSeriesName`, `PositionSeriesName`, and the two words `Profit` and `Position`
   the root's and the book's use), and the file to `Context.GetSeriesFilePath<T>`, so the GUI, which cannot see the
   Strategy project, builds the same path (2026-12-14). The Positions widget's "Open Equity Curve", under "Open Ladder",

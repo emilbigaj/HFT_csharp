@@ -11,7 +11,8 @@ namespace Strategy;
 /// ("Profit"); and for each group a strategy adds, the profit of the roots and contracts it names ("Profit M6E+6E"). A point each time,
 /// at its Frequency, a value changed. A root's, a group's and the book's profit are running totals fed by changes, never a sum of the
 /// positions held now, so a contract that has rolled out of the strategy keeps what it made in them; a root's position is the sum of
-/// its contracts' quantities now, a quantity being a state, not a history (see Spec.md "Profit series"). One per client: every
+/// its contracts' quantities now, a quantity being a state, not a history (see Spec.md "Profit series"). A spread has its own two series
+/// and counts in no root, group or book: its legs, added with it, do. One per client: every
 /// strategy on the client adds its positions and groups here. Positions and groups are added on a strategy's thread and the pass runs
 /// on the Clock thread; cold path, and it allocates only when a position or a group is added.
 public sealed class ProfitSeries
@@ -61,15 +62,22 @@ public sealed class ProfitSeries
         new TickTocker(nameof(ProfitSeries), (int)Frequency.TotalMilliseconds, OnTickTock);
     }
 
-    /// Starts recording this position's profit and quantity, the first time a strategy gets it; a spread's is left alone.
+    /// Starts recording this position's profit and quantity, the first time it is added; a spread's legs are added with it.
     public void Add(Position position)
     {
-        // Step 1: a spread's fills land on its legs too, so counting its own row would count its profit twice
-        Instrument instrument = position.Instrument;
-        if (instrument.IsLegged)
+        // Step 1: once each: a leg may be got by itself too, or belong to two spreads
+        if (Array.Exists(_contractSeries, existingContractSeries => existingContractSeries.Position == position))
             return;
 
-        // Step 2: its root's series, made the first time a contract of that root is added
+        // Step 2: a spread's legs first: its fills land on them too, so they carry its profit to their root and the book
+        Instrument instrument = position.Instrument;
+        if (instrument.IsLegged)
+        {
+            foreach (InstrumentLeg leg in instrument.Legs)
+                Add(_strategy.Client.Context.GetPosition(leg.InstrumentId));
+        }
+
+        // Step 3: its root's series, made the first time a contract of that root is added
         RootSeries? rootSeries = Array.Find(_rootSeries, existingRootSeries => existingRootSeries.Root == instrument.Root);
         if (rootSeries == null)
         {
@@ -77,7 +85,7 @@ public sealed class ProfitSeries
             Volatile.Write(ref _rootSeries, [.. _rootSeries, rootSeries]);
         }
 
-        // Step 3: its own series. Why the root first: the pass must never meet a contract whose root it does not write
+        // Step 4: its own series. Why the root first: the pass must never meet a contract whose root it does not write
         ContractSeries contractSeries = new ContractSeries(position, _strategy.NewSeries<Point>(position.ProfitSeriesName), _strategy.NewSeries<Point>(position.PositionSeriesName), rootSeries);
         Volatile.Write(ref _contractSeries, [.. _contractSeries, contractSeries]);
     }
@@ -117,10 +125,12 @@ public sealed class ProfitSeries
         {
             Profit profit = contractSeries.Position.Profit;
             double profitChange = AppendIfChanged(contractSeries.ProfitSeries, timestamp, profit.Total);
+            AppendIfChanged(contractSeries.PositionSeries, timestamp, profit.Quantity);
+            if (contractSeries.Position.Instrument.IsLegged)
+                continue;   // Why: its legs count its profit
             contractSeries.RootSeries.ProfitChange += profitChange;
             bookProfitChange += profitChange;
             AddToGroups(groupSeriesArray, contractSeries.Position.Instrument.ShortSymbol, profitChange);
-            AppendIfChanged(contractSeries.PositionSeries, timestamp, profit.Quantity);
             contractSeries.RootSeries.Quantity += profit.Quantity;
         }
 

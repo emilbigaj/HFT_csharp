@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — A strategy that trades only spreads has its profit series
+
+- `ProfitSeries.Add`: a spread's legs are added with it, each position once, and the spread gets a profit and a position series of its own, which feed no root, group or book. Before, a spread was
+  skipped and its legs were recorded only if the strategy got their positions itself, so Equity's Spreads (found by the user) had an empty `Profit` series and no other. The entry of 2026-12-28 that
+  says the profit series were always right was wrong for such a strategy.
+- A live strategy with spreads gains two series per spread at its next build; its totals do not change if it already gets its legs (`SpreadLadder`).
+- C++: nothing to port (C56). No layout, wire or server change.
+- Tested: Equity's Spreads, 1 to 6 October, legs also got by themselves after the spread: at each of 4,075 minutes the roots, a group and the book equal their legs; the same trades as before.
+
 ## 2026-12-29 — Core group 1 is Crypto; a strategy can turn a future down before it gets a row
 
 - `CMECoreGroup.Reserved` (1) is now `Crypto`: the user gave cores 4 to 6 to CME's crypto futures (segment 74, channel 326) on Production, and a strategy names its group by this enum. Same value; nothing used

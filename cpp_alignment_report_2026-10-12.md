@@ -3220,6 +3220,8 @@ listed.
 - **C55. 2026-12-29, a spread's ladder shows its implied volume** (C# GUI only): `Spread.NewImpliedMarketByPrice` and
   `GetTicksPerWholeTick`, `LadderWidget`. It reads the server's books and `IsImpliedMatching`; nothing on a wire or in shared
   memory changes. What it corrected in `GetBestTicks` is in P114.
+- **C56. 2026-12-30, a spread's legs are added to the profit series with it** (C# strategy library only): `ProfitSeries.Add`. A
+  strategy that got only a spread's position had an empty `Profit` series. The position rows and fills it reads are unchanged.
 
 ---
 
