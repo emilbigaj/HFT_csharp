@@ -70,6 +70,9 @@ public class Series<T> : Loggable where T : unmanaged
     }
 }
 
+/// Says whether a future is one the caller wants; asked of every candidate before any is onboarded, so a rejected one never gets a row.
+public delegate bool FutureSelector(in FutureDefinition future);
+
 public class Strategy
 {
     public void OpenWorkspace(string workspaceName)
@@ -192,10 +195,11 @@ public class Strategy
     }
 
     /// The nearest future of root whose contract is contract or later, on this strategy's client: of contract's period and, given
-    /// months, of one of those contract months. Null when there is none. In simulation it first loads the product into the simulator.
-    public Future GetFuture(string exchange, string root, ContractPeriod contract, int[]? months = null)
+    /// months, of one of those contract months, and given isWanted, one it accepts. Null when there is none. In simulation it first
+    /// loads the product into the simulator.
+    public Future GetFuture(string exchange, string root, ContractPeriod contract, int[]? months = null, FutureSelector? isWanted = null)
     {
-        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months))
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months, isWanted))
             return (Client.GetInstrument(instrumentHeaderId) as Future)!;
         return default!;
     }
@@ -213,10 +217,10 @@ public class Strategy
 
     /// Every future of root whose contract is contract or later, on this strategy's client, chosen as GetFuture chooses, nearest
     /// first. In simulation it first loads the product into the simulator.
-    public FutureChain GetFutureChain(string exchange, string root, ContractPeriod contract, int[]? months = null)
+    public FutureChain GetFutureChain(string exchange, string root, ContractPeriod contract, int[]? months = null, FutureSelector? isWanted = null)
     {
         List<Future> futures = new List<Future>();
-        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months))
+        foreach (int instrumentHeaderId in GetFutureHeaderIds(exchange, root, contract, months, isWanted))
             futures.Add((Client.GetInstrument(instrumentHeaderId) as Future)!);
         return new FutureChain(futures);
     }
@@ -255,9 +259,10 @@ public class Strategy
         return isFutureOfRoot && legInstrumentHeader.AsFuture().Future.LastTradeTimestamp >= maturity;
     }
 
-    // The root's futures of contract's period whose contract is contract or later and whose contract month is one of months (any when
-    // null), nearest first. Why the period: a root may list weeklies or dailies beside its monthlies, and a chain must not mix them
-    private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, ContractPeriod contract, int[]? months)
+    // The root's futures of contract's period whose contract is contract or later, whose contract month is one of months (any when
+    // null) and that isWanted accepts (any when null), nearest first. Why the period: a root may list weeklies or dailies beside its
+    // monthlies, and a chain must not mix them
+    private IEnumerable<int> GetFutureHeaderIds(string exchange, string root, ContractPeriod contract, int[]? months, FutureSelector? isWanted = null)
     {
         // Step 1: the product's futures, loaded into the simulator first. Why not its spreads: a root's are hundreds (see Spec.md "Loading a product")
         Scenario.AddProductSearch(exchange, root, InstrumentType.Future);
@@ -274,7 +279,8 @@ public class Strategy
             ref readonly FutureDefinition future = ref instrumentHeader.AsFuture().Future;
             bool isWantedContract = future.Contract.PeriodType == contract.PeriodType && future.Contract.CompareTo(contract) >= 0;
             bool isWantedMonth = months == null || months.Contains(future.Contract.Month);
-            if (isWantedContract && isWantedMonth)
+            bool isSelected = isWanted == null || isWanted(in future);
+            if (isWantedContract && isWantedMonth && isSelected)
                 futureHeaderIdsByContract.Add(future.Contract, instrumentHeader.State.InstrumentHeaderId);
         }
         return futureHeaderIdsByContract.Values;
