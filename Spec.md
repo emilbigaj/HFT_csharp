@@ -5892,8 +5892,13 @@ What records share is one struct they contain, never copied fields:
   highest is -8.25, as CME's refusal said.
   - **Why not the mid:** it is wrong exactly when the book is thin. March last at 439.00, 438.75 bid, 444.25 offered: the mid says 441.50, the rule 439.00.
   - Only a strategy's client checks it, on its algo's orders: its own feed has the trades and the book at hand, and the server need not read another thread's.
-  - **Before the first trade** the process has seen (the user's, 2026-12-29) a buy is measured from the best bid and a sell from the best offer, or from the other when
-    that side is empty. CME's reference lies between the two, so this is the strict side: 438.75 bid, 444.25 offered, band 9.75: buys to 448.50, sells to 434.50.
+  - **The best bid and offer** are, on each side, the better of the spread's own book and what its legs' books imply, while the exchange matches implied prices there
+    (`InstrumentState.IsImpliedMatching`; the user's, 2026-12-29); otherwise its own book alone. CME's rule counts implied bids and offers too. Example, Mar/May corn on New
+    Release: its own book was -22.50 / 0.25, the legs 438.75 / 439.00 and 449.25 / 449.50 give -10.75 / -10.25, which is what trades. If its own bid is -10.50, that one
+    counts. A side that a leg lacks is not implied. Only for legs of the spread's own product: across products the exchange quotes a spread its own way.
+  - **Before the first trade** the process has seen, the reference is only known to lie between the bid and the offer, so a buy is measured from the offer and a sell from
+    the bid: only an order certainly outside is refused. 438.75 bid, 444.25 offered, band 9.75: buys to 454.00, sells to 429.00. Measured from the own side (the first
+    version, never run) the calendar above took no buy over -20.00, so the test quoter would never have traded (found by ILink3).
   - No band, a band of zero, or an empty book with no trade: not checked, and the exchange decides.
   - **Residual:** it is an estimate. In 7 of the 11 refusals in our logs CME named a curve value (`CrvBnd`), which it does not publish. Where that differs from our
     reference, CME can still refuse an order we send (which stops that algo), or we hold back one it would take.
@@ -5904,7 +5909,7 @@ What records share is one struct they contain, never copied fields:
   - **Residual:** a daily limit that moves in the microseconds between a `TryTarget` check and the server's stops that algo.
 - **On the desk:** Instrument Headers shows LowerPriceLimit, UpperPriceLimit and PriceBandWidth in prices, blank for none, and keeps the rows of instruments in use current
   (its status column too, which stayed as it was when the instrument was allocated).
-- **Hot path:** three compares on the instrument's row, already read, and on the client two reads of its own book. No allocation.
+- **Hot path:** three compares on the instrument's row, already read, and on the client a few reads of its own books (about 6 ns on an outright, 20 on a calendar with implied prices). No allocation.
 
 **The daily price band** is on every header, so a strategy, the risk layer and the simulator read it without the feed:
 - `InstrumentState.UpperTicksBound` @12 and `LowerTicksBound` @16 (row @140 and @144 since 2026-12-14; @68 and @72 before), in grid ticks.

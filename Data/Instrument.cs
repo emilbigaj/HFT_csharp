@@ -598,33 +598,28 @@ public abstract class Instrument
         return TryGetQuote(in _marketByPrice, out quote);
     }
 
-    /// Whether an order at these ticks is within the exchange's TickBandWidth of its reference, which is estimated by its own rule from this
-    /// process's feed: the last trade, or the best bid above it or the best offer below it. True with no band or an empty book and no
-    /// trade: the exchange decides (see Spec.md "Tick limits"). Feed thread only; hot path: no allocation.
+    /// Whether an order at these ticks is within the exchange's TickBandWidth of its reference, estimated by its own rule from this process's
+    /// feed: the last trade, lifted by a higher bid or dropped by a lower offer (see Spec.md "Tick limits"). Feed thread only; hot path: no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsWithinTickBand(int sign, int ticks)
     {
-        // Step 1: is there a band, and anything to measure it from
+        // Step 1: no band, nothing to be within
         int tickBandWidth = Header.State.TickBandWidth;
-        bool hasTrade = _lastTradeTicks != int.MinValue;
-        bool hasBid = _marketByPrice.BidsCount > 0;
-        bool hasAsk = _marketByPrice.AsksCount > 0;
-        bool hasReference = hasTrade || hasBid || hasAsk;
-        if (tickBandWidth == int.MaxValue || !hasReference)
+        if (tickBandWidth == int.MaxValue)
             return true;
 
-        // Step 2: the last trade; before the first, the touch on the order's own side, or the other side's when that is empty
-        int bestBidTicks = _marketByPrice.Bids.BestTicks;
-        int bestAskTicks = _marketByPrice.Asks.BestTicks;
-        bool isTouchBid = hasBid && (sign > 0 || !hasAsk);   // Why the own side: the exchange's reference is between the two, so this one is the strict one
-        int _referenceTicks = hasTrade ? _lastTradeTicks : isTouchBid ? bestBidTicks : bestAskTicks;
+        // Step 2: the reference; before the first trade it is only known to lie between the bid and the offer, so an order is measured from the far one
+        GetBestTicks(out int bestBidTicks, out int bestAskTicks);
+        int farTicks = sign > 0 ? bestAskTicks : bestBidTicks;
+        int referenceTicks = _lastTradeTicks == int.MinValue ? farTicks : Math.Min(Math.Max(bestBidTicks, _lastTradeTicks), bestAskTicks);
+        return sign * ((long)ticks - referenceTicks) <= tickBandWidth;
+    }
 
-        // Step 3: a higher bid lifts it, a lower offer drops it
-        if (hasBid)
-            _referenceTicks = Math.Max(bestBidTicks, _referenceTicks);
-        if (hasAsk)
-            _referenceTicks = Math.Min(bestAskTicks, _referenceTicks);
-        return sign * ((long)ticks - _referenceTicks) <= tickBandWidth;
+    /// The best bid and offer the exchange matches against, as far as this process knows: MinValue for no bid, MaxValue for no offer. Feed thread only.
+    protected internal virtual void GetBestTicks(out int bestBidTicks, out int bestAskTicks)
+    {
+        bestBidTicks = _marketByPrice.BidsCount > 0 ? _marketByPrice.Bids.BestTicks : int.MinValue;
+        bestAskTicks = _marketByPrice.AsksCount > 0 ? _marketByPrice.Asks.BestTicks : int.MaxValue;
     }
 
     // The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.
@@ -845,6 +840,8 @@ public sealed class Spread : Instrument
     public Instrument Long => LegInstruments[Array.FindIndex(_legs, leg => leg.Weight > 0)];    // a two-leg spread's bought leg
     public Instrument Short => LegInstruments[Array.FindIndex(_legs, leg => leg.Weight < 0)];   // its sold leg
 
+    private readonly bool _isOneProduct;   // every leg is of the spread's own product: a calendar, a butterfly
+
     public Spread(SharedArrayEntry<LeggedHeader> headerEntry, SharedArrayEntry<double> exchangeRateEntry, Instrument[] legInstruments)
         : base(headerEntry.Cast<InstrumentHeader>(), exchangeRateEntry)
     {
@@ -856,5 +853,40 @@ public sealed class Spread : Instrument
         _legs = new InstrumentLeg[legHeaders.Length];
         for (int legIndex = 0; legIndex < legHeaders.Length; legIndex++)
             _legs[legIndex] = new InstrumentLeg(legInstruments[legIndex].InstrumentId, legHeaders[legIndex].Weight);
+        _isOneProduct = Array.TrueForAll(legInstruments, legInstrument => legInstrument.Definition.Root == Definition.Root);
+    }
+
+    /// On each side the better of its own book's price and the one its legs' books imply, while the exchange matches implied prices here: its own book
+    /// can be far wider than what trades. Why one product only: across products the exchange quotes a spread its own way, not as its legs' sum.
+    protected internal override void GetBestTicks(out int bestBidTicks, out int bestAskTicks)
+    {
+        // Step 1: its own book, and nothing else unless prices are implied
+        base.GetBestTicks(out bestBidTicks, out bestAskTicks);
+        if (!Header.State.IsImpliedMatching || !_isOneProduct)
+            return;
+
+        // Step 2: buying the spread hits the bid of each leg sold and lifts the offer of each leg bought; selling it, the reverse
+        double _impliedBidPrice = 0;
+        double _impliedAskPrice = 0;
+        bool _hasImpliedBid = true;
+        bool _hasImpliedAsk = true;
+        for (int legIndex = 0; legIndex < LegInstruments.Length; legIndex++)
+        {
+            Instrument legInstrument = LegInstruments[legIndex];
+            int weight = _legs[legIndex].Weight;
+            legInstrument.GetBestTicks(out int legBestBidTicks, out int legBestAskTicks);
+            bool hasLegBid = legBestBidTicks != int.MinValue;
+            bool hasLegAsk = legBestAskTicks != int.MaxValue;
+            _hasImpliedBid &= weight > 0 ? hasLegBid : hasLegAsk;
+            _hasImpliedAsk &= weight > 0 ? hasLegAsk : hasLegBid;
+            _impliedBidPrice += weight * legInstrument.TicksToPrice(weight > 0 ? legBestBidTicks : legBestAskTicks);
+            _impliedAskPrice += weight * legInstrument.TicksToPrice(weight > 0 ? legBestAskTicks : legBestBidTicks);
+        }
+
+        // Step 3: the tighter on each side
+        if (_hasImpliedBid)
+            bestBidTicks = Math.Max(RoundToTicks(_impliedBidPrice), bestBidTicks);
+        if (_hasImpliedAsk)
+            bestAskTicks = Math.Min(RoundToTicks(_impliedAskPrice), bestAskTicks);
     }
 }

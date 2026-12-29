@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — A spread's band is measured from the tighter of its own book and its legs'
+
+- `Instrument.IsWithinTickBand`: the best bid and offer are now, on each side, the better of the spread's own and what its legs imply while implied matching is on there
+  (`GetBestTicks`, the user's); before the first trade a buy is measured from the offer and a sell from the bid. Before, a calendar with a thin book of its own and no trade
+  dropped every order: Mar/May corn on New Release, own bid -22.50, band 2.50, so no buy over -20.00 while it trades at -10.50. Found by ILink3 before it was ever run.
+- `Server.StopAlgosSharingLeg` is public: CmeServer calls it for a trade no position shows.
+- C++: P114's client part and P113, amended. No layout, wire or server change.
+- Tested: 73 checks (implied on and off, either book the tighter, a leg with no offer, an old trade, the night's order). The clip costs about 6 ns more than before the limits on an outright, 20 on a calendar.
+  Also Production's two open Nikkei positions, on copies of their files in the old form: loaded by the server and the strategy, counted by the limits, traded to flat.
+
 ## 2026-12-29 — A spread has its own algo status; prices the exchange would refuse are not sent; the limits on the desk
 
 - **Statuses.** An outright and a spread each have their own switches again: a refused order, a Stop, a Reduce Only or a Resume moves its own position's and no

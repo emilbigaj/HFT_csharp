@@ -456,8 +456,8 @@ public class Server : IDisposable
     }
 
     // A fill that cannot be right makes the position wrong in every contract it trades: the algo stops, its orders cancelled, on each position
-    // of the same book that trades one of them, a spread's legs and an outright's spreads included (see Spec.md "Algo stop"). CoreGroup thread only.
-    private void StopAlgosSharingLeg(OrderId orderId)
+    // of the same book that trades one of them, a spread's legs and an outright's spreads included (see Spec.md "Algo stop"). Public: the CME server calls it for a trade no position shows. CoreGroup thread only.
+    public void StopAlgosSharingLeg(OrderId orderId)
     {
         ref readonly PositionHeader positionHeader = ref _serverContext.GetPositionHeader(orderId).GetReadonlyRef();
         Instrument instrument = _serverContext.GetInstrument(positionHeader.InstrumentId);
