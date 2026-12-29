@@ -55,9 +55,10 @@ where the two reports differ, the 2026-10-12 item wins.
 | P111 | A close is handled on the CoreGroup thread: `ControlSessionClosed` (`ControlType` 205), `Inject(instrumentId)` | MUST MIRROR | none: never on a socket |
 | P112 | `isReserved` on `Server.OnOrderRejected` and `RiskLayer.OnOrderRejected` | MUST MIRROR | none |
 | P113 | A spread's own algo status (reverses P101's); `StopAlgosSharingLeg`; `ControlFillRefused` (`ControlType` 206) | MUST MIRROR | none: never on a socket |
-| P114 | Tick limits checked; `TickBandWidth` generic tick (104); `InstrumentState` 80 bytes with `TickBandWidth` @72, type state @208; `OutsideTickLimits` 61, loud; `PriceLimit` renamed `TickLimit` | MUST MIRROR | L23 |
+| P114 | Tick limits checked; `TickBandWidth` generic tick (104); `InstrumentState` 80 bytes with `TickBandWidth` @72, type state @208; `OutsideTickLimits` 61, loud; `PriceLimit` renamed `TickLimit`; amended the same day: `GetBestTicks` floors the implied bid, rounds the offer up, and counts a leg in the spread's unit | MUST MIRROR | L23 (the amendment: none) |
 | P115 | Names: `TickRule*`, `TickBand*` -> `TickSizeRule*`, `TickSizeBand*`; the shared array `TickSizeBands`; `TickSizeRules/*.ticksizerule` | MUST MIRROR | L23 |
 | C54 | Logging takes 8,192 links; a live series' ring is 64 KB; `ServerSocket.PollPids` asks about each process once a pass | NOTHING TO PORT (C# Logging; `PollPids` optional, the C++ server has 64 clients at most) | none |
+| C55 | A spread's ladder shows its implied volume (`Spread.NewImpliedMarketByPrice`) | NOTHING TO PORT (C# GUI) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

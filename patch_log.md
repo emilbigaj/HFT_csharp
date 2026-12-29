@@ -4,6 +4,17 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — A spread's ladder shows its implied volume
+
+- **The ladder** (the user's): while the exchange matches implied prices in a spread, the volume its two legs' books make is shown price by price, on rows of its own
+  behind the regular ones (`Spread.NewImpliedMarketByPrice`). A tick finer than the legs' has a row only when something is on it.
+- **The view** of every ladder is held on the middle of the market, so rows coming and going above it no longer move the prices.
+- **Two mistakes in the band** (`Spread.GetBestTicks`), found on the way: a price the legs make between two of the spread's ticks was taken at the nearest tick and is
+  now taken at the worse one, as CME trades it; and calendars quoted in another unit than their legs (ZQ, SR1, SR3, TBF3, TI3) got an implied price 100 times too small.
+- C++: P114, `GetBestTicks` amended. The rest is GUI (C55).
+- Tested: 24,000 random books of eight spreads against a brute force in decimals (equal ticks, finer ticks, another unit, a butterfly), no difference; whole ticks of the calendars of
+  all 293 products; the 73 checks of the limits; the widget off-screen on recorded corn, palladium and euro books. The band costs the same as before.
+
 ## 2026-12-29 — A spread's band is measured from the tighter of its own book and its legs'
 
 - `Instrument.IsWithinTickBand`: the best bid and offer are now, on each side, the better of the spread's own and what its legs imply while implied matching is on there

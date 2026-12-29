@@ -2904,7 +2904,9 @@ See Spec.md "Tick limits".
 - `RiskLayer.ValidateOrder`, once the reasons so far are empty and before the rate limit: a create or a replace whose ticks are above `UpperTicksBound` or below `LowerTicksBound` is refused with `OutsideTickLimits`, an algo's and a manual order's alike. Reduce and Cancel are never checked.
   The band is checked by a client's risk layer only, so the server needs no reference price.
 - **Client only (a C++ strategy, if there is one):** `Instrument.IsWithinTickBand(sign, ticks)`: reference = the last trade's last level, raised to the best bid, then lowered to the best offer; before the first trade the best offer for a buy, the best bid for a sell; `sign * (ticks - reference) <= TickBandWidth`; true with no band, or no price on the side it needs.
-  `GetBestTicks`: its own book, INT32_MIN for no bid and INT32_MAX for no offer. A spread whose `IsImpliedMatching` is set and whose legs share its root takes on each side the better of that and its legs': implied bid = sum of weight x (leg bid if bought, leg offer if sold), implied offer the reverse, in prices, then rounded to the spread's ticks; a side a leg lacks is not implied.
+  `GetBestTicks`: its own book, INT32_MIN for no bid and INT32_MAX for no offer. A spread whose `IsImpliedMatching` is set and whose legs share its root takes on each side the better of that and its legs': implied bid = sum of weight x (leg bid if bought, leg offer if sold), implied offer the reverse; a side a leg lacks is not implied.
+  **Amended later on 2026-12-29:** each leg's price counts times weight x the spread's `DisplayFactor` / the leg's (worked out once, at construction: `_legPriceWeights`), and the sum goes to ticks with `FloorToTicks` for the bid and `CeilingToTicks` for the offer, not `RoundToTicks`.
+  Check: euro Dec/Mar, spread tick 0.00002, legs 0.00005: a sum of 0.00425 is a bid of 0.00424 and an offer of 0.00426. ZQ Jan/Feb, `DisplayFactor` 1 against 0.01: legs 96.500 and 96.450 make 5.0, which is 10 ticks of 0.5.
 - **Check:** limits 1890/1610: 1890 and 1610 are taken, 1891 and 1609 refused on both sides with `OutsideTickLimits`, which stops the algo; a manual 1891 the same reason, stopping nothing; a resting order above a lowered limit may shrink and be cancelled, not grow.
 
 ### P115. MUST MIRROR: the tick-size tables say so in their names (C# `Data/Instrument.cs`, `Provider/Context.cs`; 2026-12-29)
@@ -3215,6 +3217,9 @@ listed.
   attaches to `CME_<environment>`; backtests read Production. The CME server's reader is CME's (ILink3, CME 68ade25:
   default `/mnt/Z/SessionEvent/CME/<Production|NewRelease>`). The old `Z:\SessionEvent\CME\{MarketSegment,ProductGroup}`
   are retired. See Spec.md "Session events".
+- **C55. 2026-12-29, a spread's ladder shows its implied volume** (C# GUI only): `Spread.NewImpliedMarketByPrice` and
+  `GetTicksPerWholeTick`, `LadderWidget`. It reads the server's books and `IsImpliedMatching`; nothing on a wire or in shared
+  memory changes. What it corrected in `GetBestTicks` is in P114.
 
 ---
 

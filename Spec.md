@@ -4609,6 +4609,31 @@ trade was implied, and one aggressor's fill can be part outright and part implie
   - Not about implied: ZL matches by CME's Configurable algorithm (K), not first-in-first-out; the simulator's queues are
     first-in-first-out. Measured and parked as its own design.
 
+## Implied volume: a spread's ladder shows what its legs make (2026-12-29)
+
+While the exchange matches implied prices in a spread (`InstrumentState.IsImpliedMatching`), an order there also trades through its legs' books. The ladder shows that
+volume on rows of its own (the user's).
+
+- **What it is.** `Spread.NewImpliedMarketByPrice(the legs' books)`: what an order would trade through the legs, price by price, each resting lot of a leg used once.
+  Example, long March and short May: March is bid 540.25 for 50 and May offered at 440.00 for 50, so 50 can be sold at 100.25. When one leg's level is used up, its next
+  one takes its place. Only for legs of the spread's own product, as the band ("Tick limits").
+- **Units.** A leg's price counts times its weight and the ratio of the two `DisplayFactor`s: the calendars of ZQ, SR1, SR3, TBF3 and TI3 are quoted in basis points, their legs in percent.
+- **Between two of the spread's ticks** it trades at the worse one, a bid down and an offer up (euro, 9 of 9 recorded trades, 7 to 11 Dec 2026).
+- **Only the outrights.** CME also implies through other spreads. Of 1,405 implied trades in ten grain and livestock calendars (8 to 10 Dec 2026), 901 came from the
+  two outrights alone, 503 needed a butterfly or a condor and 1 is unclear; none came from other calendars, with or without outrights. The server lists futures and
+  one-to-one calendars, so those other spreads are not there to read, and what is shown is the least there is: where a trade took a whole price, CME had exactly this at
+  the best implied price 496 times of 596, and more the other 100 times.
+- **The rows.** At one price, going away from the market: my first order with the regular volume, my further orders, then the implied volume, dimmer and in italics. A price
+  with implied volume only has that row only. In a first in, first out market the implied lots do trade last (crude and natural gas, 4,155 of 4,171 prices); in
+  grains and livestock (40% first in, first out, 60% pro rata) they share with the regular ones, and stand behind all the same.
+- **Whole ticks.** A spread can tick finer than its legs (palladium 0.1 on 0.5). A whole tick is the smallest step on its own grid and on every leg's
+  (`Spread.GetTicksPerWholeTick`), and always has a row; a tick between two of them has one only when something is there: implied or regular volume, or my order. The
+  calendars of 138 of the catalog's 293 products have such ticks.
+- **The view stays on the market's middle.** Rows come and go above it, and each would push every price down a row, so `LadderWidget` moves the scroll by as many. For
+  every ladder, an outright's too: it is now held on the middle of the bid and the offer, not on the offer, and my further orders no longer move it.
+- Worked out in the GUI at each refresh, from the books on the server or a remote desk's copy of them. The order window's small ladder shows the spread's own book only.
+- **Residual:** 64 of the spread's ticks a side, as in every book. The legs are read one after the other, so for one refresh a number can mix two moments.
+
 ## Refused ticks: the book counts them (2026-12-07)
 
 A `MarketByPrice64` applies an update only if it is not older than the last one it applied (`ExchangeTimestamp`; an equal
@@ -5895,7 +5920,8 @@ What records share is one struct they contain, never copied fields:
   - **The best bid and offer** are, on each side, the better of the spread's own book and what its legs' books imply, while the exchange matches implied prices there
     (`InstrumentState.IsImpliedMatching`; the user's, 2026-12-29); otherwise its own book alone. CME's rule counts implied bids and offers too. Example, Mar/May corn on New
     Release: its own book was -22.50 / 0.25, the legs 438.75 / 439.00 and 449.25 / 449.50 give -10.75 / -10.25, which is what trades. If its own bid is -10.50, that one
-    counts. A side that a leg lacks is not implied. Only for legs of the spread's own product: across products the exchange quotes a spread its own way.
+    counts. A side that a leg lacks is not implied. Only for legs of the spread's own product: across products the exchange quotes a spread its own way. A price
+    between two of the spread's ticks counts at the worse one, and a leg's price in the spread's unit (see "Implied volume"); the first version took the nearest tick and no unit.
   - **Before the first trade** the process has seen, the reference is only known to lie between the bid and the offer, so a buy is measured from the offer and a sell from
     the bid: only an order certainly outside is refused. 438.75 bid, 444.25 offered, band 9.75: buys to 454.00, sells to 429.00. Measured from the own side (the first
     version, never run) the calendar above took no buy over -20.00, so the test quoter would never have traded (found by ILink3).
@@ -5958,7 +5984,7 @@ What records share is one struct they contain, never copied fields:
   next limit arrives.
 - The Mirror's layout hash covers each array's element size and capacity, not field offsets. It does not catch the header's
   moved fields, so the lockstep deploy (handoff L18) is the only guard.
-- Nothing refuses an order outside the band yet, and nothing reads `IsImpliedMatching` or `ShortSaleStatus` yet.
+- Nothing reads `ShortSaleStatus` yet.
 - Databento's `sequence` and `channel_id` are not stored.
 
 **Verified (2026-12-09):**

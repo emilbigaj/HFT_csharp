@@ -38,12 +38,12 @@ public sealed class LadderWidgetState
     public bool ShowMyOrders { get; set; } = true;
 }
 
-/// A price ladder on one instrument: the server's book with my working orders beside their prices, the instrument's trading
-/// status, my position, PnL and floating PnL in the header, and order entry, cancel and amend on right-click. Rows are built on a timer
-/// thread into one of two row caches and applied on the UI thread. Cold path (GUI).
+/// A price ladder on one instrument: the server's book with my working orders beside their prices, on a spread its implied volume on rows of
+/// its own (see Spec.md "Implied volume"), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
+/// cancel and amend on right-click. Rows are built on a timer thread into one of two row caches and applied on the UI thread. Cold path (GUI).
 public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 {
-    private const int s_rowDepth = 64;   // rows shown above the best ask and below the best bid
+    private const int s_wholeTicksDepth = 64;   // whole ticks shown above the best ask and below the best bid
 
     // The trading status's traffic light, as the Message Efficiency widget keeps its own: these are text, so full strength rather than Lighten()ed
     private static readonly IBrush s_tradingStatusOpenBrush = new ImmutableSolidColorBrush(Palette.SafeGreen);
@@ -58,6 +58,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     private readonly ObservableCollection<Instrument> _pickerInstruments = new();   // the header picker's items: the primary client's instruments
     private bool _isShowingMyOrders = true;
     private bool _isAutoScrollPending;   // re-center once the rows overflow the view, then clear
+    private int _shownMiddleRowIndex;    // the row of the market's middle in the rows on screen; UI thread only
 
     private readonly List<RenderedLadderRow> _renderedLadderRows = new();   // this pass's rows, handed to LadderControl by the UI post
     // Why two caches: LadderControl keeps drawing the last pass's rows while this pass rewrites the other cache
@@ -225,11 +226,20 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             myOrderQuantities.Add(new OrderQuantity(orderState.OrderHeader.OrderId, orderState.WorkingQuantity, orderState.QuantityAhead));
         }
 
-        // Step 3: each price's rows, top to bottom
-        (int startTicks, int endTicks) = DetermineTickRange(in marketByPrice);
+        // Step 3: each price's rows, top to bottom, a spread's implied volume among them
+        MarketByPrice64 impliedMarketByPrice = ReadImpliedMarketByPrice();
+        int ticksPerWholeTick = Instrument is Spread spread ? spread.GetTicksPerWholeTick() : 1;
+        (int bestBidTicks, int bestAskTicks) = GetBestTicks(in marketByPrice, in impliedMarketByPrice);
+        int middleTicks = (int)Math.Floor((bestBidTicks + bestAskTicks) / 2.0);
+        int depthTicks = s_wholeTicksDepth * ticksPerWholeTick;
+        int _middleRowIndex = 0;
         _renderedLadderRows.Clear();
-        for (int ticks = startTicks; ticks >= endTicks; ticks--)
-            AddPriceRows(writeCache, in marketByPrice, ticks);
+        for (int ticks = bestAskTicks + depthTicks; ticks >= bestBidTicks - depthTicks; ticks--)
+        {
+            if (ticks == middleTicks)
+                _middleRowIndex = _renderedLadderRows.Count;
+            AddPriceRows(writeCache, in marketByPrice, in impliedMarketByPrice, ticks, isWholeTick: ticks % ticksPerWholeTick == 0);
+        }
 
         // Step 4: the exchange's status for the instrument, and my position, PnL and floating PnL on it, for the header
         TradingStatus tradingStatus = Instrument.Header.State.TradingStatus;
@@ -257,6 +267,10 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             LadderControl.IsCompactMode = !_isShowingMyOrders;
             LadderControl.UpdateRows(_renderedLadderRows);
 
+            // Why: rows come and go above the view (implied volume, my further orders), and each would push every price on screen down a row
+            LadderScroller.Offset += new Vector(0, (_middleRowIndex - _shownMiddleRowIndex) * FastLadderControl.RowHeight);
+            _shownMiddleRowIndex = _middleRowIndex;
+
             if (_isAutoScrollPending)
                 Dispatcher.UIThread.Post(CenterLadder, DispatcherPriority.Input);
         });
@@ -271,7 +285,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         _ => s_tradingStatusClosedBrush,
     };
 
-    /// Scrolls the ladder to its middle once its rows overflow the view, clearing the one-time request when it does.
+    /// Scrolls the ladder to the market's middle once its rows overflow the view, clearing the one-time request when it does.
     private void CenterLadder()
     {
         if (_refreshTimer.IsDisposed || !_isAutoScrollPending)
@@ -279,14 +293,26 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
         if (LadderScroller.Extent.Height > LadderScroller.Bounds.Height)
         {
-            double scrollCenter = (LadderControl.Bounds.Height - LadderScroller.Bounds.Height) / 2.0;
+            double scrollCenter = (_shownMiddleRowIndex + 0.5) * FastLadderControl.RowHeight - LadderScroller.Bounds.Height / 2.0;
             LadderScroller.Offset = new Vector(0, Math.Max(0, scrollCenter));
             _isAutoScrollPending = false;
         }
     }
 
-    /// Adds one price's rows: my further sells above it, the price row with the book's quantities and my first buy and sell, my further buys below it.
-    private void AddPriceRows(List<RenderedLadderRow> writeCache, in MarketByPrice64 marketByPrice, int ticks)
+    /// The book the exchange implies in this spread, from its legs' books on the server; empty for an outright.
+    private MarketByPrice64 ReadImpliedMarketByPrice()
+    {
+        if (Instrument is not Spread spread)
+            return new MarketByPrice64();
+        MarketByPrice64[] legMarketsByPrice = new MarketByPrice64[spread.LegInstruments.Length];
+        for (int legIndex = 0; legIndex < legMarketsByPrice.Length; legIndex++)
+            ContextManager.ServerContext.TryReadMarketByPrice64(spread.LegInstruments[legIndex].InstrumentId, out legMarketsByPrice[legIndex]);   // one not written yet reads as empty, and implies nothing
+        return spread.NewImpliedMarketByPrice(legMarketsByPrice);
+    }
+
+    /// Adds one price's rows. The price row holds the regular quantities and my first buy and sell. Behind it, sells upwards and buys downwards, come my
+    /// further orders, then the implied volume. A price with implied volume only has no price row, and a tick between two whole ones with nothing on it no row.
+    private void AddPriceRows(List<RenderedLadderRow> writeCache, in MarketByPrice64 marketByPrice, in MarketByPrice64 impliedMarketByPrice, int ticks, bool isWholeTick)
     {
         // Step 1: my orders at this price by side, fewest ahead first
         _buyOrderQuantities.Clear();
@@ -304,24 +330,38 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             _sellOrderQuantities.Sort(OrderQuantity.CompareByAhead);
         }
 
-        // Step 2: my further sells above the price row, the furthest back on top
+        // Step 2: what is at this price
+        int bidQuantity = marketByPrice.GetBidQuantity(ticks);
+        int askQuantity = marketByPrice.GetAskQuantity(ticks);
+        int impliedBidQuantity = impliedMarketByPrice.GetBidQuantity(ticks);
+        int impliedAskQuantity = impliedMarketByPrice.GetAskQuantity(ticks);
+        bool hasRegular = bidQuantity > 0 || askQuantity > 0 || _buyOrderQuantities.Count > 0 || _sellOrderQuantities.Count > 0;
+        bool hasImplied = impliedBidQuantity > 0 || impliedAskQuantity > 0;
+        if (!isWholeTick && !hasRegular && !hasImplied)
+            return;
+        string priceText = Instrument.TicksToPriceString(ticks);
+
+        // Step 3: the implied offers on top, then my further sells above the price row, the furthest back on top
+        if (impliedAskQuantity > 0)
+            AddRow(writeCache, ticks, priceText, "", impliedAskQuantity.ToString(), default, default, isImplied: true);
         for (int sellOrderIndex = _sellOrderQuantities.Count - 1; sellOrderIndex > 0; sellOrderIndex--)
             AddRow(writeCache, ticks, "", "", "", default, _sellOrderQuantities[sellOrderIndex]);
 
-        // Step 3: the price row
-        int bidQuantity = marketByPrice.GetBidQuantity(ticks);
-        int askQuantity = marketByPrice.GetAskQuantity(ticks);
+        // Step 4: the price row
         OrderQuantity firstBuyOrderQuantity = _buyOrderQuantities.Count > 0 ? _buyOrderQuantities[0] : default;
         OrderQuantity firstSellOrderQuantity = _sellOrderQuantities.Count > 0 ? _sellOrderQuantities[0] : default;
-        AddRow(writeCache, ticks, Instrument.TicksToPriceString(ticks), bidQuantity > 0 ? bidQuantity.ToString() : "", askQuantity > 0 ? askQuantity.ToString() : "", firstBuyOrderQuantity, firstSellOrderQuantity);
+        if (hasRegular || !hasImplied)
+            AddRow(writeCache, ticks, priceText, bidQuantity > 0 ? bidQuantity.ToString() : "", askQuantity > 0 ? askQuantity.ToString() : "", firstBuyOrderQuantity, firstSellOrderQuantity);
 
-        // Step 4: my further buys below it
+        // Step 5: my further buys below it, then the implied bids
         for (int buyOrderIndex = 1; buyOrderIndex < _buyOrderQuantities.Count; buyOrderIndex++)
             AddRow(writeCache, ticks, "", "", "", _buyOrderQuantities[buyOrderIndex], default);
+        if (impliedBidQuantity > 0)
+            AddRow(writeCache, ticks, priceText, impliedBidQuantity.ToString(), "", default, default, isImplied: true);
     }
 
     /// Writes one row into the write cache's next slot (adding the slot the first time the ladder grows this long) and lists it for the UI post.
-    private void AddRow(List<RenderedLadderRow> writeCache, int ticks, string priceText, string bidQuantityText, string askQuantityText, OrderQuantity myBuyOrderQuantity, OrderQuantity mySellOrderQuantity)
+    private void AddRow(List<RenderedLadderRow> writeCache, int ticks, string priceText, string bidQuantityText, string askQuantityText, OrderQuantity myBuyOrderQuantity, OrderQuantity mySellOrderQuantity, bool isImplied = false)
     {
         int rowIndex = _renderedLadderRows.Count;
         if (rowIndex == writeCache.Count)
@@ -330,21 +370,20 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
         // Why quantity and ahead apart: FastLadderControl draws them either side of a fixed chevron
         renderedLadderRow.Update(ticks, priceText, bidQuantityText, askQuantityText, myBuyOrderQuantity.QuantityText, myBuyOrderQuantity.AheadText,
-            mySellOrderQuantity.QuantityText, mySellOrderQuantity.AheadText, myBuyOrderQuantity.OrderId, mySellOrderQuantity.OrderId);
+            mySellOrderQuantity.QuantityText, mySellOrderQuantity.AheadText, myBuyOrderQuantity.OrderId, mySellOrderQuantity.OrderId, isImplied);
         _renderedLadderRows.Add(renderedLadderRow);
     }
 
-    /// The ticks shown, top to bottom: s_rowDepth above the best ask to s_rowDepth below the best bid, around the one side
-    /// there is, or around 0 for an empty book.
-    private static (int StartTicks, int EndTicks) DetermineTickRange(in MarketByPrice64 marketByPrice)
+    /// The best bid and offer, regular or implied: both the one side there is, or 0 for an empty book.
+    private static (int BestBidTicks, int BestAskTicks) GetBestTicks(in MarketByPrice64 marketByPrice, in MarketByPrice64 impliedMarketByPrice)
     {
-        if (marketByPrice.IsEmpty)
-            return (s_rowDepth, -s_rowDepth);
-        if (marketByPrice.Bids.IsEmpty)
-            return (marketByPrice.Asks.BestTicks + s_rowDepth, marketByPrice.Asks.BestTicks - s_rowDepth);
-        if (marketByPrice.Asks.IsEmpty)
-            return (marketByPrice.Bids.BestTicks + s_rowDepth, marketByPrice.Bids.BestTicks - s_rowDepth);
-        return (marketByPrice.Asks.BestTicks + s_rowDepth, marketByPrice.Bids.BestTicks - s_rowDepth);
+        int bestBidTicks = Math.Max(marketByPrice.Bids.IsEmpty ? int.MinValue : marketByPrice.Bids.BestTicks, impliedMarketByPrice.Bids.IsEmpty ? int.MinValue : impliedMarketByPrice.Bids.BestTicks);
+        int bestAskTicks = Math.Min(marketByPrice.Asks.IsEmpty ? int.MaxValue : marketByPrice.Asks.BestTicks, impliedMarketByPrice.Asks.IsEmpty ? int.MaxValue : impliedMarketByPrice.Asks.BestTicks);
+        bool hasBid = bestBidTicks != int.MinValue;
+        bool hasAsk = bestAskTicks != int.MaxValue;
+        if (!hasBid && !hasAsk)
+            return (0, 0);
+        return (hasBid ? bestBidTicks : bestAskTicks, hasAsk ? bestAskTicks : bestBidTicks);
     }
 
     public string? SaveStateJson() =>

@@ -14,6 +14,7 @@ namespace Widget;
 public sealed class RenderedLadderRow
 {
     public int Ticks { get; set; }
+    public bool IsImplied { get; private set; }   // implied volume, drawn dimmer and in italics
     public string MyBuyQty { get; set; } = "";
     public string MyBuyAhead { get; set; } = "";
     public string BidQty { get; set; } = "";
@@ -38,8 +39,15 @@ public sealed class RenderedLadderRow
     /// Smart update: compares new values against current values.
     /// Invalidates specific TextLayout caches ONLY if the string has changed.
     /// </summary>
-    public void Update(int ticks, string price, string bid, string ask, string myBuyQty, string myBuyAhead, string mySellQty, string mySellAhead, ulong buyOrderId, ulong sellOrderId)
+    public void Update(int ticks, string price, string bid, string ask, string myBuyQty, string myBuyAhead, string mySellQty, string mySellAhead, ulong buyOrderId, ulong sellOrderId, bool isImplied = false)
     {
+        // Why first: a row that turns implied, or back, draws all its text again, and ResetCache clears the order ids set below
+        if (IsImplied != isImplied)
+        {
+            IsImplied = isImplied;
+            ResetCache();
+        }
+
         // 1. Always update lightweight metadata (integers/ulongs are atomic/fast)
         Ticks = ticks;
         BuyOrderId = buyOrderId;
@@ -98,7 +106,7 @@ public sealed class LadderRightClickEventArgs : EventArgs
 
 public sealed class FastLadderControl : Control
 {
-    private const double RowHeight = 24.0;
+    public const double RowHeight = 24.0;
     private const double HeaderHeight = 0.0;
     private const double FontSize = 18.0;
     private const double CellPadding = 2.0;
@@ -107,6 +115,7 @@ public sealed class FastLadderControl : Control
     #region Typography
     private static readonly Typeface s_tfRegular = Typeface.Default;
     private static readonly Typeface s_tfBold = new Typeface(s_tfRegular.FontFamily, FontStyle.Normal, FontWeight.Bold);
+    private static readonly Typeface s_tfImplied = new Typeface(s_tfRegular.FontFamily, FontStyle.Italic, FontWeight.Normal);
     #endregion
 
     // Interaction Brushes
@@ -316,23 +325,23 @@ public sealed class FastLadderControl : Control
                 row.TlMySellAhead ??= CreateTextLayout(row.MySellAhead, _columns[4], mySellNumberWidth, TextAlignment.Right);
                 row.TlMySellQty ??= CreateTextLayout(row.MySellQty, _columns[4], mySellNumberWidth, TextAlignment.Left);
             }
-            row.TlBidQty ??= CreateTextLayout(row.BidQty, _columns[1]);
-            row.TlPrice ??= CreateTextLayout(row.Price, _columns[2]);
-            row.TlAskQty ??= CreateTextLayout(row.AskQty, _columns[3]);
+            row.TlBidQty ??= CreateTextLayout(row.BidQty, _columns[1], row.IsImplied);
+            row.TlPrice ??= CreateTextLayout(row.Price, _columns[2], row.IsImplied);
+            row.TlAskQty ??= CreateTextLayout(row.AskQty, _columns[3], row.IsImplied);
         }
         _requiresTextCacheRebuild = false;
     }
 
-    private TextLayout? CreateTextLayout(string text, ColumnDefinition colDef)
+    private TextLayout? CreateTextLayout(string text, ColumnDefinition colDef, bool isImplied)
     {
-        return CreateTextLayout(text, colDef, colDef.Width, colDef.TextAlignment);
+        return CreateTextLayout(text, colDef, colDef.Width, colDef.TextAlignment, isImplied);
     }
 
-    private TextLayout? CreateTextLayout(string text, ColumnDefinition colDef, double width, TextAlignment textAlignment)
+    private TextLayout? CreateTextLayout(string text, ColumnDefinition colDef, double width, TextAlignment textAlignment, bool isImplied = false)
     {
         if (string.IsNullOrEmpty(text)) return null;
         double constrainedWidth = Math.Max(0, width - 2 * CellPadding);
-        return new TextLayout(text, colDef.Typeface, FontSize, colDef.Foreground, textAlignment,
+        return new TextLayout(text, isImplied ? s_tfImplied : colDef.Typeface, FontSize, colDef.Foreground, textAlignment,
             maxWidth: constrainedWidth, maxHeight: RowHeight, textWrapping: TextWrapping.NoWrap);
     }
 
@@ -423,12 +432,12 @@ public sealed class FastLadderControl : Control
             if (isOrderTicks && _ladderMarks.OrderSide == Side.Buy)
                 context.FillRectangle(Palette.LadderBidOrderLightBlue, new Rect(xBid, currentY, _columns[1].Width, RowHeight));
             else if (!string.IsNullOrEmpty(row.BidQty))
-                context.FillRectangle(Palette.BidActiveBlue, new Rect(xBid, currentY, _columns[1].Width, RowHeight));
+                context.FillRectangle(row.IsImplied ? Palette.BidImpliedMidBlue : Palette.BidActiveBlue, new Rect(xBid, currentY, _columns[1].Width, RowHeight));
 
             if (isOrderTicks && _ladderMarks.OrderSide == Side.Sell)
                 context.FillRectangle(Palette.LadderAskOrderLightPurple, new Rect(xAsk, currentY, _columns[3].Width, RowHeight));
             else if (!string.IsNullOrEmpty(row.AskQty))
-                context.FillRectangle(Palette.AskActivePurple, new Rect(xAsk, currentY, _columns[3].Width, RowHeight));
+                context.FillRectangle(row.IsImplied ? Palette.AskImpliedMidPurple : Palette.AskActivePurple, new Rect(xAsk, currentY, _columns[3].Width, RowHeight));
 
             if (!IsCompactMode && !string.IsNullOrEmpty(row.MySellQty))
                 context.FillRectangle(Palette.WorkActiveWhite, new Rect(xMySell, currentY, _columns[4].Width, RowHeight));

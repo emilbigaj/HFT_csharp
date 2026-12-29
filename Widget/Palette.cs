@@ -33,10 +33,12 @@ public static class Palette
 
     public static readonly IBrush BidEmptyDarkBlue = new ImmutableSolidColorBrush(SolBase03);
     public static readonly IBrush BidActiveBlue = new ImmutableSolidColorBrush(SolBlue);
+    public static readonly IBrush BidImpliedMidBlue = new ImmutableSolidColorBrush(Color.Parse("#0F5273"));   // implied volume: between empty and active
     public static readonly IBrush BidTextCream = new ImmutableSolidColorBrush(SolBase3);
 
     public static readonly IBrush AskEmptyDarkPurple = new ImmutableSolidColorBrush(CustomAskEmpty);
     public static readonly IBrush AskActivePurple = new ImmutableSolidColorBrush(CustomAskActive);
+    public static readonly IBrush AskImpliedMidPurple = new ImmutableSolidColorBrush(Color.Parse("#702878"));
     public static readonly IBrush AskTextCream = new ImmutableSolidColorBrush(SolBase3);
 
     public static readonly ISolidColorBrush BuyOrder = GetRowBackground(BidActiveBlue, 0.2);
