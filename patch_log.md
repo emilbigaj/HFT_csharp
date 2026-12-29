@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — Core group 1 is Crypto; a strategy can turn a future down before it gets a row
+
+- `CMECoreGroup.Reserved` (1) is now `Crypto`: the user gave cores 4 to 6 to CME's crypto futures (segment 74, channel 326) on Production, and a strategy names its group by this enum. Same value; nothing used
+  the old name. A NewRelease server, which used cores 4 to 7, can no longer run beside Production.
+- `Strategy.GetFuture` and `GetFutureChain` take an optional `isWanted` (`FutureSelector`), asked of each candidate before any is onboarded. Why (the user, 2026-12-16): the live MNQ strategy had a position on the
+  expired December. MNQ, Second, Nikkei, the calendars and gold each ask for a contract still trading. Written 2026-12-16 and in every Staging since; committed now because Equity and Metals do not build without it.
+- C++: nothing for either (C# strategy library).
+- Tested: the FutureSelector on 1,999 fills of the second-month strategy, 658 of micro gold and the whole Equity program, 29 Nov to 1 Dec, the same on the library of 28 Dec and of today. The rename: it builds.
+
 ## 2026-12-29 — A spread's ladder shows its implied volume
 
 - **The ladder** (the user's): while the exchange matches implied prices in a spread, the volume its two legs' books make is shown price by price, on rows of its own

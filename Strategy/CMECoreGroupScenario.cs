@@ -14,7 +14,7 @@ namespace Strategy;
 public enum CMECoreGroup
 {
     OS = 0,
-    Reserved = 1,
+    Crypto = 1,
     SandP500 = 2,
     Equity = 3,
     Forex = 4,
