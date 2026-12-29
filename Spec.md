@@ -5806,7 +5806,8 @@ What records share is one struct they contain, never copied fields:
   its reason and writes no status record; its event goes in its own record. Without this rule, ZL's records would read
   Unknown for the whole session after each day's implied-matching-on.
 - `TickLimitUpdate.Ticks` is the limit in grid ticks, which the converter works out with the tick size in force when the
-  limit was set (price × `InverseTickSize`, rounded). `Side.Buy` is the upper limit (nothing buys above it), `Side.Sell` the
+  limit was set (price × `InverseTickSize`), rounded into the band: an upper limit down, a lower limit up, below zero too, since CME's limits are not always on the
+  tick (6CZ8 on New Release: 0.03125 on a 0.5 tick; found by ILink3, 2026-12-29). Files converted before that hold the nearest tick, at most one past the band. `Side.Buy` is the upper limit (nothing buys above it), `Side.Sell` the
   lower. Example: ES at tick size 0.25 with an upper limit of 7193.50 is written `Ticks` 28,774, `Side` Buy.
 
 **Status beyond open and closed.**

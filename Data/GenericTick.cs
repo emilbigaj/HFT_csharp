@@ -377,7 +377,7 @@ public struct UncrossingPriceUpdate
 public struct TickLimitUpdate
 {
     public StatisticHeader StatisticHeader;              // @0
-    public int Ticks;                                    // @48: the limit in grid ticks at the time (price × InverseTickSize, rounded)
+    public int Ticks;                                    // @48: the limit in grid ticks at the time, rounded into the band: an upper limit down, a lower limit up
     public Side Side;                                    // @52: Buy for the upper limit (nothing buys above it), Sell for the lower
     public override readonly string ToString() => Json.Serialize(this);
 }
