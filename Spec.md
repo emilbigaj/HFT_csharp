@@ -860,22 +860,14 @@ row in `StrategyPositionHeaders`) and the server's master for that instrument (`
 `ServerPositionHeaders`). `Context.CanAlgoTrade(strategyPositionId)` is the one check; the algo (`Position.CanAlgoTrade`
 in `Algo.Target`), the client's risk copy and the server's risk copy all use it, so a stopped algo sends nothing, and an
 order that races a stop is refused `AlgoIsStopped` at the server.
-- **A spread has no switch: its status is the strictest of its legs' (the user's, 2026-12-28).** Stopped is stricter than ReduceOnly, and
-  ReduceOnly than Live (`AlgoStatusExtensions.GetStricter`). Before, a spread's switch was its own, so stopping March left Mar/May trading March.
-  - Setting a spread (`Server.OnControlAlgoStatus`) sets each of its legs; every spread of the same book that trades one of them then follows. The
-    book is a strategy's own positions, or the server's for the master. Example: March, May and July are Live. Stop March: March, Mar/May and Mar/Jul
-    are Stopped, May, July and May/Jul trade on. Resume Mar/Jul: all are Live again.
-  - The row holds the result (`ServerContext.TrySetAlgoStatus`), so an order check still reads two bytes and knows nothing of legs. It is
-    worked out when a leg's switch turns and when the spread's position is made, under the row's lock, and goes on record only when it changed.
-  - A spread that is ReduceOnly must reduce every leg, also the one that is Live.
-  - A refused spread order stops the strategy on both legs (wanted: the user, 2026-12-28), so also its outrights in those months and its other spreads on them.
-  - A user's Stop or Reduce Only cancels the algo orders on the instrument named, for an outright also those on its spreads, and on every position
-    whose status changed. Stop All names every row, so a two-leg spread's order gets up to three cancels; the exchange's refusal of a late one
-    is discarded (`StateIsDone`).
-  - The Positions widget offers all three on a spread whatever its status: a stopped spread may have a leg that is Live.
-  - Tested 2026-12-28 with a server, two strategies and both workspaces' windows, on ZC March, May and July and their three spreads: all nine pairs of
-    statuses, clicks on a month and on a spread at both levels, an order racing a stop, a spread first traded with a leg stopped, a refused spread
-    order, Stop All. The mock's spread cycle makes the same 1,764 fills as before.
+- **An outright and a spread each have their own switches (the user's, 2026-12-29).** A mixed strategy runs separate algos on its outrights and its
+  spreads, and a failed order of one must not stop the others. So a refused spread order stops the spread alone, not its legs or its other spreads;
+  a refused March order stops March alone. For one day (P101, 2026-12-28) a spread's status was the strictest of its legs' and stopping it stopped them.
+  - Accepted: stopping March by hand leaves Mar/May trading March until it is stopped too. Stop All names every row and stops everything.
+  - The same for the server's master: March's stops March in every strategy, Mar/May's stops Mar/May.
+  - A spread's order asks its own two switches and never a leg's. Its position limits and its reduce-only room are still its legs'.
+  - **The one exception is a fill that cannot be right** (see "A fill after its order ended"): it makes the position wrong in each contract it trades, so
+    `Server.StopAlgosSharingLeg` stops every position of that book that shares a contract with it.
 - **Reduce only (2026-12-07).** A switch can also be `ReduceOnly` (2): the algo keeps trading, but an algo order is accepted only
   if, with every working lot on its side filled, the position it is checked against moves toward flat and no further: a buy's
   room is `max(-Position, 0) - WorstWorkingLongQuantity`, a sell's `max(Position, 0) + WorstWorkingShortQuantity`, per leg as
@@ -885,6 +877,9 @@ order that races a stop is refused `AlgoIsStopped` at the server.
     the server's is the firm's, so only the master makes the server refuse what would grow the firm's position. A strategy's
     own reduce-only is therefore checked by its client only, as its own risk limit is.
   - `TryTarget` clips an algo's orders to the room, so an algo quotes only the reducing side, down to flat, with no algo code.
+  - **On a spread it reads the legs' positions, never the spread's**, and every leg must move toward flat and not through it (the user's, 2026-12-29).
+    Example: March +1, May -5: selling 1 Mar/May gives 0 and -4 and is sent; selling 2 gives -1 and -3 and is cut to 1, as the second lot only turns March over.
+    March +3, May 0: selling 1 is refused, as it opens May. Lots already working count as filled.
     A refusal is `PositionNotReduced` (48), discarded like `AlgoIsStopped`: it never stops the algo.
     A new order is clipped with its real ids: `Algo.NewOrder` starts from `Position.NewOrderId`, because the clip finds the
     strategy's switch from the position. Until 2026-12-14 a new order went to the clip with
@@ -1225,15 +1220,13 @@ rule). The admin and listen threads inject a message instead, and that thread re
   order rows, and working a new spread's status out again. A user's position order was always right: the GUI sends it on the execution
   channel. A new position's rows are written by the admin thread before its count or id is out, so nobody else can reach them.
 - **Now.**
-  - `Server.ResetStrategyPositions` (listen thread) injects what a user's clicks send: a `ControlAlgoStatus` for each outright whose switch is on (a spread follows
-    its legs) and a cancelling `PositionOrderTarget` where one works. It does not wait. The core thread reads its clients' list, then the
+  - `Server.ResetStrategyPositions` (listen thread) injects what a user's clicks send: a `ControlAlgoStatus` for each position whose switch is on and a cancelling `PositionOrderTarget` where one works. It does not wait. The core thread reads its clients' list, then the
     injection queue, then the clients, so it has handled both before the new process's first order: an order sent at once is refused `AlgoIsStopped`.
     The new process may read the old switch for a moment. Why not refuse the connect until the reset is applied: a refused connect ends the strategy's start.
   - `Server.AllocatePositionRows` (admin thread) injects a `ControlPositionRows` (`ControlType` 204, never on a socket: a client that sends one is ignored) with the block of
     order rows. The strategy waits in `Client.AllocatePosition` until its row shows them, and says so every 3 s: a core thread that does not run keeps it there.
     At startup no core thread runs yet and the week's file can name a position twice, the second time with its rows, so
-    `LoadAllocatedPositions` reads the queue itself after each line; unread, it filled at 4,096 messages and the server's start hung. The same message, with no rows, has a new spread's
-    status worked out again when a click on a leg came between working it out and counting the spread (`IsAlgoStatusStale`; a fence on each side).
+    `LoadAllocatedPositions` reads the queue itself after each line; unread, it filled at 4,096 messages and the server's start hung.
   - The two rows an algo writes (`PositionOrderState`, `AlgoState`) are still reset by the listen thread: their writer is gone.
 - **A position with no core thread stops the server's start** (the user's, 2026-12-28: "the server should fail loudly and not start"). `Server.AllocatePositionRows`
   first checks (`ThrowIfNotServed`) that the instrument's CoreGroup has a thread, and that a spread's legs are in its own CoreGroup, as its fills and its switch
@@ -1784,13 +1777,15 @@ position 4 and reserved -4, on the server and in the strategy, which would have 
 - **The client** gets a second Done with that quantity. `Position.IsRiskEvent` keeps it from the client's `RiskLayer`: the first Done freed the slot.
   When the strategy uses the slot again already, the id no longer matches its target row and the state is ignored.
 - **The algo stops on the position (the user's, 2026-12-29).** No exchange that keeps its order can send such a fill: iLink delivers in sequence, and
-  a cancel's report comes after the fills made before it. So a late fill is booked, and then the algo is stopped on its position with its algo orders
-  there cancelled (`Server.OnLateFill`: `OnControlAlgoStatus` to Stopped), and `Server.Alert` is raised with the text: whatever let it happen may have
-  got more wrong. A spread's fill stops both legs; stopping an outright stops that strategy's spreads that trade it, as a click does. Other
-  contracts, other strategies and manual orders go on; a person resumes. Example: strategies 1 and 2 trade March corn; 1's buy of 4 is cancelled, then
-  its fill of 4 arrives: 1's March goes up by 4 and 1 stops on March and on its March/May spread; its May, its wheat and all of 2 trade on.
-- **A fill that is refused** (`ThrowFillRefused`: an order this server does not know, or one that is not its event's) stops the algo on the position the event's
-  order names, when there is one, and throws; the caller alerts. It injects the stop, because an unknown id can name a position of another CoreGroup's thread.
+  a cancel's report comes after the fills made before it. So a late fill is booked, and then the algo is stopped with its orders cancelled on every
+  position of the same strategy that trades one of the fill's contracts (`Server.StopAlgosSharingLeg`): the position may be wrong there, and each of them
+  works from it. A spread's fill stops the spread, its legs and the strategy's other spreads on them; a March fill stops March and its spreads.
+  `Server.Alert` is raised with the text. Other contracts, other strategies and manual orders go on; a person resumes. Example: strategies 1 and 2 trade
+  March corn; 1's buy of 4 is cancelled, then its fill of 4 arrives: 1's March goes up by 4 and 1 stops on March and on its March/May spread; its May,
+  its wheat and all of 2 trade on.
+- **A fill that is refused** (`ThrowFillRefused`: an order this server does not know, or one that is not its event's) stops the same positions, when the event's
+  order names one, and throws; the caller alerts. It injects a `ControlFillRefused` (`ControlType` 206, never on a socket), because an unknown id can name a
+  position of another CoreGroup's thread.
 - **A manual order of a server workspace** names the firm's position, so its late or refused fill turns the master switch: every strategy stops in that contract.
 - **`OnMissedFill`** sets it too: nothing is reserved for an order from before the server started. The client keeps its own check beside it
   (`Generation` against its first), because the mark says what the server had released, not what this client process ever reserved.
@@ -4905,10 +4900,10 @@ holds the very same structs, and one builder, `InstrumentDetails.NewInstrumentHe
   1 share. `PointValue` beside it is what a price move of 1.0 is worth on one contract.
 - `Currency` is what the contract is valued and paid in: a pair's quote, a linear perpetual's settlement, an inverse
   perpetual's base. Pairs name themselves by their `Root` ("BTC-USDT"); no separate base/quote fields repeat it.
-- `TickRuleType` is CME's variable tick rule (tag 6350), an enum named by CME's numbers (`Rule1` … `Rule18`: every value
+- `TickSizeRuleType` is CME's variable tick size rule (tag 6350), an enum named by CME's numbers (`Rule1` … `Rule18`: every value
   seen on 2025-11-24 and 2026-11-24; ES options are on rule 17, NQ options on 18; only options and spreads use one, every future
   is `None`). Databento's 255 is written as `None`. The rule's price
-  bands are one table per rule, shared by every instrument on it (see "Tick bands" below).
+  bands are one table per rule, shared by every instrument on it (see "Tick size rules" below).
 
 **Run time.** The row's second half, `InstrumentState`, holds what changes or is stamped: ids, CoreGroup, trading status and its
 time, `TickSize` and `InverseTickSize`, the three fees. `TickSize` is run time because it can change during a contract's
@@ -4936,9 +4931,9 @@ simulator's walk over them (`ApplySchedules`). Each thing a schedule carried wen
   The rule reproduced the catalog's old `IsFrontMonth` entries on all 322 futures of ZC, ES, SR3, CL and ZN (scratch,
   2026-12-13). Live, the C++ server takes CME's lead-month list (P47); the two can disagree in a contract's last days
   (accepted).
-- **Match rule and tick bands:** fixed catalog fields (below), no generic tick. Nothing replays a change of either: the match
+- **Match rule and tick size rules:** fixed catalog fields (below), no generic tick. Nothing replays a change of either: the match
   rule's settings come from one sheet (2026-12-07) and nothing reads them (the simulator allocates FIFO; live, CME matches),
-  and tick bands are options-only, which are not replayed. Tick bands did change once (rules 17 and 18, 2026-06-28); the
+  and tick size rules are options-only, which are not replayed. Tick size rules did change once (rules 17 and 18, 2026-06-28); the
   catalog holds the current tables.
 Old catalog files still load: the `Schedule` property is ignored on read.
 
@@ -5021,19 +5016,19 @@ and an index is never traded, so those two are exempt) and refuses an inverse pe
 **Instrument rows (2026-12-14, the user).** A row of `<server>/InstrumentHeaders` is one 256-byte `InstrumentHeader` in two
 halves: the first is what the catalog fixes, the second what the server allocates or the feed moves, so where a field sits says
 whether it can change. Before, a 128-byte common header (its own `Header`, the definition @4, then the run-time fields) sat
-inside a 256-byte overlay (`InstrumentHeader256`), the type's fields after it and the tick bands in the last 64 bytes.
+inside a 256-byte overlay (`InstrumentHeader256`), the type's fields after it and the tick size bands in the last 64 bytes.
 - **@0 `InstrumentDefinition`** (64 bytes): `Header<InstrumentType>` @0 moved into it, so the row's first byte is its real type
   (was `InstrumentType.Instrument`, 50, on every row); the catalog JSON still names it `"InstrumentType"`. `Currency` @4,
-  `TickRuleType` @5, `Exchange` @8, `Root` @16, `ProductGroupRoot` @24 (a `String8`, was a `String4`: CME's groups reach 8
+  `TickSizeRuleType` @5, `Exchange` @8, `Root` @16, `ProductGroupRoot` @24 (a `String8`, was a `String4`: CME's groups reach 8
   characters, e.g. SNVDA), `ExchangeInstrumentId` @32, `PointValue` @40, `Multiplier` @48, `DisplayFactor` @56.
 - **@64 the type's definition** (64 bytes each): `FutureDefinition` (`Contract` @16, `AssetClass` @25), `OptionDefinition`
   (`Contract` @16, `AssetClass` @27), `StockDefinition`, `PerpetualDefinition`; a spread has `LegCount` @64 and six legs @72-@119.
   A pair and an index have none.
-- **@128 `InstrumentState`** (72 bytes): `InstrumentHeaderId` @0, `InstrumentId` @4, `CoreGroupId` @8, `TradingStatus` @9,
-  `ProductGroupId` @10, `IsImpliedMatching` @11, `UpperTicksBound` @12, `LowerTicksBound` @16, `TradingStatusTimestamp` @20,
-  `TickSize` @28, `InverseTickSize` @36, fees @44, @53, @62 (row offsets add 128).
-- **@200 the type's state:** `FutureHeader.IsFrontMonth` @200, `OptionHeader.UnderlyingInstrumentHeaderId` @200,
-  `StockHeader.ShortSaleStatus` @200, `PerpetualHeader` funding rate, next funding, mark and index price @200-@231; the rest
+- **@128 `InstrumentState`** (80 bytes, 72 before 2026-12-29): `InstrumentHeaderId` @0, `InstrumentId` @4, `CoreGroupId` @8, `TradingStatus` @9,
+  `ProductGroupId` @10, `UpperTicksBound` @12, `LowerTicksBound` @16, `TradingStatusTimestamp` @20,
+  `TickSize` @28, `InverseTickSize` @36, fees @44, @53, @62, `IsImpliedMatching` @71, `TickBandWidth` @72 (row offsets add 128).
+- **@208 the type's state** (@200 before 2026-12-29): `FutureHeader.IsFrontMonth` @208, `OptionHeader.UnderlyingInstrumentHeaderId` @208,
+  `StockHeader.ShortSaleStatus` @208, `PerpetualHeader` funding rate, next funding, mark and index price @208-@239; the rest
   of the row is free.
 - **Access:** `row.Definition.X` and `row.State.X`, the same on every typed view (`row.AsFuture().Definition`,
   `.Future`, `.State`, `.IsFrontMonth`), so `instrument.Header.State.TickSize`. `ServerContext.OnInstrumentHeader` copies the
@@ -5042,29 +5037,30 @@ inside a 256-byte overlay (`InstrumentHeader256`), the type's fields after it an
 - Rows live only in shared memory, never on a wire or in a file, so no record format changed; every process reading them
   (C# and C++) must be rebuilt together.
 
-**Tick bands.** CME's variable tick rule says which step an order may trade on at a price: rule 1 on a 5 grid trades in 10s
+**Tick size rules** (named "tick rules" and "tick bands" until 2026-12-29, which now means the exchange's band around its reference: see "Tick limits"; the user's). The catalog
+files keep the key `"TickRuleType"` they were written with. CME's variable tick size rule says which step an order may trade on at a price: rule 1 on a 5 grid trades in 10s
 below −500, in 5s from −500 to 500, in 10s above 500. Bands can be negative and asymmetric, and CME changes them (rules 17
 and 18 went from two to four levels a side on 2026-06-28), so they are run time, not definition.
 - **One table per rule (2026-12-14, the user):** every instrument on a rule has the same bands (115,000 ES options share rule
-  17), so the row holds only `TickRuleType` and the bands live once, in the server's `<server>/TickBands` shared array: 256
-  rows of 64 bytes indexed by `TickRuleType`, created after `ExchangeRates`. `Context.GetTickBands(tickRuleType)` reads one.
+  17), so the row holds only `TickSizeRuleType` and the bands live once, in the server's `<server>/TickSizeBands` shared array: 256
+  rows of 64 bytes indexed by `TickSizeRuleType`, created after `ExchangeRates`. `Context.GetTickSizeBands(tickSizeRuleType)` reads one.
   Before, each row carried a copy in its last 64 bytes.
-- **Bands:** up to eight `TickBand { int FromTicks; int StepTicks }`, lowest first, in ticks of the rule's finest step (the
+- **Bands:** up to eight `TickSizeBand { int FromTicks; int StepTicks }`, lowest first, in ticks of the rule's finest step (the
   instrument's grid). A band applies from its price up, inclusive. An exclusive bound is the next grid price: CME's "P > 500"
   on a 5 grid is `FromTicks` 101. The lowest band starts at `int.MinValue`, and a slot with `StepTicks` 0 is unused. A rule
   with no file, and `None`, are a fixed grid.
-- **Source:** `<server>/TickRules/<rule>.tickrule`, one static JSON `TickRule { TickRuleType, TickBands }` per rule, loaded by
+- **Source:** `<server>/TickSizeRules/<rule>.ticksizerule`, one static JSON `TickSizeRule { TickSizeRuleType, TickSizeBands }` per rule, loaded by
   `ServerContext` in write mode at startup. The catalog record's `TickBands` array is gone (ignored on read). Only options
   have a rule, options are not replayed, and CME's tables have at most four bands a side, so no simulation server has a file
-  yet. `TickBands.FromBands` refuses more than eight bands, bands out of order and a step below one tick, loudly.
+  yet. `TickSizeBands.FromBands` refuses more than eight bands, bands out of order and a step below one tick, loudly.
 - **Grid:** a variable-tick instrument's grid (`TickSize`) is the rule's finest step, and its bands are counted in it, so
-  `Server.OnTickSizeUpdate` throws on a tick-size change for an instrument with a rule (`TickRuleType` not `None`) rather
+  `Server.OnTickSizeUpdate` throws on a tick-size change for an instrument with a rule (`TickSizeRuleType` not `None`) rather
   than leaving the bands on the wrong grid; the converter never writes one.
-- **Use:** `TickBands.GetStepTicks(priceTicks)` is the tradable step at a price: 1 on a fixed grid or below every band. It
+- **Use:** `TickSizeBands.GetStepTicks(priceTicks)` is the tradable step at a price: 1 on a fixed grid or below every band. It
   takes at most eight compares; BenchmarkDotNet over 1,024 prices measured 0.48 ns on a fixed grid and 1.6 ns on rule 1's
   three bands, with no allocation. `Instrument.GetStepTicks` had no caller and is deleted. Nothing refuses an off-step order
   yet; the exchange does.
-- **Widget:** the Instrument Headers widget's TickBands column shows the row's rule's bands in prices, "from:step"
+- **Widget:** the Instrument Headers widget's TickSizeBands column shows the row's rule's bands in prices, "from:step"
   ("-inf:10 -500:5 505:10").
 - **Verified** in a scratch program on a copy of the repo, 23 checks, all passed (2026-12-13, bands then in the row):
   - Layout: 8 and 64 bytes, every type's header at most 184, the bands at @192.
@@ -5077,7 +5073,7 @@ and 18 went from two to four levels a side on 2026-06-28), so they are run time,
 
 **Catalog file.** `{ "Symbol", "TickSize", "Definition": {...}, "Future" | "Option" | "Stock" | "Perpetual": {...},
 "Legs", "UnderlyingSymbol", "Description", "DatabentoSymbol", "Units", "MatchRule", the future's catalog-only
-dates }`; `Schedule` was removed on 2026-12-13 and `TickBands` on 2026-12-14 (now per rule, see "Tick bands"); both are
+dates }`; `Schedule` was removed on 2026-12-13 and `TickBands` on 2026-12-14 (now per rule, see "Tick size rules"); both are
 ignored on read. `Sessions` was removed on 2026-12-11: nothing read it, and trading hours reach us as `TradingStatusUpdate`
 records; a date-only catalog date is 00:00 UTC of that date. `Symbol` is written for a reader and ignored on read. The old format does not load:
 the catalog is rewritten from the raw downloads, with a one-to-one map of old to new names kept for the tick files and the
@@ -5740,7 +5736,7 @@ instrument's header.
 - 20 was `TradingStatus`, and `GenericTickType.TradingStatus` is 0. So a status record written before (byte 0 = 20, byte 2 = 0)
   already is a GenericTick TradingStatus: no file is rewritten and the C++ server's status messages do not change.
 - `GenericTickType` 1 to 26 are Databento's `StatType` numbers, so a converter casts. The one exception: Databento's upper (17)
-  and lower (18) price limits are one `PriceLimit` (17) whose `Side` says which, and 18 is never written.
+  and lower (18) price limits are one `TickLimit` (17) whose `Side` says which, and 18 is never written.
 - **Not kept (the user's decision, 2026-12-11):** 4/5 session low and high and 7/8 session highest bid and lowest offer
   (computed from our own book and trades; 8.8 billion of the 11.3 billion CME statistic rows, 97% of them options), 12
   NetChange and 13 Vwap (computable from trades), 19 BlockVolume, 21-23 the market-wide circuit breaker levels (a halt reaches
@@ -5765,7 +5761,7 @@ instrument's header.
 - These numbers are file and wire values: never renumber.
 
 **The records** (`Data/GenericTick.cs`). `Tick` is the 64-byte container; `tick.As<TRecord>()` reads it as its type's record.
-Every type has its own record, named after it: `SettlementUpdate`, `OpenInterestUpdate`, `PriceLimitUpdate` and so on, each
+Every type has its own record, named after it: `SettlementUpdate`, `OpenInterestUpdate`, `TickLimitUpdate` and so on, each
 holding everything its source gives (the user's decision, 2026-12-09: one record per type, nothing cut to fit a shared layout).
 What records share is one struct they contain, never copied fields:
 - **A statistic** starts with `StatisticHeader` (48 bytes): its `TickHeader` @0, `TradingDate` @32, `StatisticFlags` @40 and
@@ -5776,7 +5772,7 @@ What records share is one struct they contain, never copied fields:
 | `Price` @48, `Quantity` @56 | OpeningPrice, IndicativeOpeningPrice, ClosePrice, UncrossingPrice |
 | `Price` @48 | Settlement, FixingPrice |
 | `Quantity` @48 | ClearedVolume, OpenInterest |
-| `Ticks` @48 (int), `Side` @52 | PriceLimit |
+| `Ticks` @48 (int), `Side` @52 | TickLimit |
 
 - **A status** starts with its `TickHeader` @0, and its own fields start @32:
 
@@ -5809,7 +5805,7 @@ What records share is one struct they contain, never copied fields:
   an event (ZL: two a day per contract, implied matching on and off). So a row with action None keeps the last state and
   its reason and writes no status record; its event goes in its own record. Without this rule, ZL's records would read
   Unknown for the whole session after each day's implied-matching-on.
-- `PriceLimitUpdate.Ticks` is the limit in grid ticks, which the converter works out with the tick size in force when the
+- `TickLimitUpdate.Ticks` is the limit in grid ticks, which the converter works out with the tick size in force when the
   limit was set (price × `InverseTickSize`, rounded). `Side.Buy` is the upper limit (nothing buys above it), `Side.Sell` the
   lower. Example: ES at tick size 0.25 with an upper limit of 7193.50 is written `Ticks` 28,774, `Side` Buy.
 
@@ -5884,6 +5880,31 @@ What records share is one struct they contain, never copied fields:
   opens every file in a product folder and handles each record by its type.
 - Options: one file per contract, for every option product, but only for the days Databento serves free (decided 2026-12-09).
 
+**Tick limits (2026-12-29, the user's).** Named in ticks, not prices: a price is a double, ticks are an int (the user's rule). An exchange refuses a price by two rules, and a refusal stops the algo. So an order it would refuse is not sent
+(`RiskLayer.IsWithinTickLimits`, on a create and a replace; a reduce or a cancel always goes).
+- **The daily limits** (`UpperTicksBound`, `LowerTicksBound`, below): an order above the upper or below the lower is refused, on either side, by the client's
+  risk layer and by the server's, a manual order too.
+- **The moving band** (`InstrumentState.TickBandWidth` @72): CME takes a buy no higher than a reference price plus the band and a sell no lower than the
+  reference minus it. It sends the band (`MaxPriceVariation`, as the generic tick `TickBandWidth`, 104, `TickBandWidthUpdate { Ticks @32 }`) and never the
+  reference. `Instrument.IsWithinTickBand` estimates that by CME's published rule: the last trade, or the best bid when that is higher, or the best offer when
+  that is lower. Example, the order this was made for (Mar/May corn, New Release, 2026-12-29): last -10.75, band 2.50, so a buy at -4.75 is not sent; the
+  highest is -8.25, as CME's refusal said.
+  - **Why not the mid:** it is wrong exactly when the book is thin. March last at 439.00, 438.75 bid, 444.25 offered: the mid says 441.50, the rule 439.00.
+  - Only a strategy's client checks it, on its algo's orders: its own feed has the trades and the book at hand, and the server need not read another thread's.
+  - **Before the first trade** the process has seen (the user's, 2026-12-29) a buy is measured from the best bid and a sell from the best offer, or from the other when
+    that side is empty. CME's reference lies between the two, so this is the strict side: 438.75 bid, 444.25 offered, band 9.75: buys to 448.50, sells to 434.50.
+  - No band, a band of zero, or an empty book with no trade: not checked, and the exchange decides.
+  - **Residual:** it is an estimate. In 7 of the 11 refusals in our logs CME named a curve value (`CrvBnd`), which it does not publish. Where that differs from our
+    reference, CME can still refuse an order we send (which stops that algo), or we hold back one it would take.
+  - A backtest has no band: Databento's files carry none.
+- **What it does to the order:** `TryTarget` drops it, cancels a resting one that would have moved there, and the algo goes on. Strict `Target` sends it and the client's risk
+  layer refuses it loudly: `OutsideTickLimits` (61), not discarded, so the algo stops on that position and an alert is raised (see "Strict Target fails loudly").
+  A manual order gets the same reason, which the operator sees.
+  - **Residual:** a daily limit that moves in the microseconds between a `TryTarget` check and the server's stops that algo.
+- **On the desk:** Instrument Headers shows LowerPriceLimit, UpperPriceLimit and PriceBandWidth in prices, blank for none, and keeps the rows of instruments in use current
+  (its status column too, which stayed as it was when the instrument was allocated).
+- **Hot path:** three compares on the instrument's row, already read, and on the client two reads of its own book. No allocation.
+
 **The daily price band** is on every header, so a strategy, the risk layer and the simulator read it without the feed:
 - `InstrumentState.UpperTicksBound` @12 and `LowerTicksBound` @16 (row @140 and @144 since 2026-12-14; @68 and @72 before), in grid ticks.
 - `int.MaxValue` and `int.MinValue` mean no bound. `InstrumentState`'s field initializers set them, so a row built in C# starts
@@ -5893,9 +5914,9 @@ What records share is one struct they contain, never copied fields:
     built row starts with no band (checked on SR3 2023-11, 2026-12-13). Any other producer (the C++ server, a fixture) must
     do the same. No reader treats 0/0 as no band (raised by the C++ session, declined 2026-12-13): the wrong bounds must
     not be buildable, rather than be repaired by a second rule.
-- Only the server writes them. `Server.OnGenericTick` takes a `PriceLimitUpdate` and writes its `Ticks` to the side its `Side`
+- Only the server writes them. `Server.OnGenericTick` takes a `TickLimitUpdate` and writes its `Ticks` to the side its `Side`
   names, with `Volatile.Write`. A deleted limit makes that side unbounded. The write comes before the tick is published.
-- **An empty side is no bound** (the user, 2026-12-13). A source row with no price for a side writes a `PriceLimitUpdate`
+- **An empty side is no bound** (the user, 2026-12-13). A source row with no price for a side writes a `TickLimitUpdate`
   whose `Ticks` is `int.MaxValue` (upper) or `int.MinValue` (lower), never nothing. The data says so (Databento session,
   futures on 2026-12-10): the upper side was empty on 96% of limit rows and the lower on 48%; ES's upper empties at 14:30 UTC
   when CME's equity rule lifts the upside limit for regular hours and returns at 21:01; ZN, GC and 6E never have an upper

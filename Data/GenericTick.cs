@@ -8,7 +8,7 @@ namespace Data;
 
 // What a GenericTick holds, in TickHeader.GenericTickType (@2); its record is the struct named after it with "Update". 0 is
 // TradingStatus, so every status record written before GenericTick (TickType 20, byte 2 zero) reads as one. 1 to 26 are
-// Databento's StatType, so a converter casts, except that its upper (17) and lower (18) price limits are one PriceLimit; the
+// Databento's StatType, so a converter casts, except that its upper (17) and lower (18) price limits are one TickLimit; the
 // StatTypes not listed are not kept and their numbers are never reused. HFT's own types start at 100 (moved from 200 on
 // 2026-12-13, before any file or live message held one). A file and wire value: never renumber (see Spec.md "Generic ticks").
 [RegisterJson]
@@ -23,13 +23,14 @@ public enum GenericTickType : byte
     FixingPrice = 10,
     ClosePrice = 11,
     UncrossingPrice = 16,
-    PriceLimit = 17,                         // Databento's 17 and 18: PriceLimitUpdate.Side says which; 18 is never written
+    TickLimit = 17,                          // Databento's 17 and 18: TickLimitUpdate.Side says which; 18 is never written
     // Not kept (2026-12-11): 4, 5, 7, 8 (computed from our own book and trades), 12, 13, 19, 21-23, Databento's 10001 and 10002;
     // (2026-12-12): 14, 15, 20, 24-26, which no CME or stock data we hold carries (see Spec.md "Generic ticks")
     ImpliedMatchingStatus = 100,             // Databento's status trading_event 3 and 4
     ShortSaleStatus = 101,                   // Databento's status is_short_sell_restricted: Y AboveBestBidOnly, N Allowed, ~ Unknown
     TradingSessionChange = 102,              // Databento's status trading_event 2
     TickSize = 103,                          // Databento's definition min_price_increment, on a change and restated each day
+    TickBandWidth = 104,                     // CME's MaxPriceVariation (template 50, the definitions and the snapshot); live only
 }
 
 // An instrument's trading state: every state CME, the stock exchanges and options venues send, as they send it. What a state allows
@@ -249,6 +250,17 @@ public struct TickSizeUpdate
     public override readonly string ToString() => Json.Serialize(this);
 }
 
+/// How far past its own reference price the exchange takes an order: a buy no higher above it, a sell no lower below it. The server copies
+/// it to InstrumentState.TickBandWidth (see Spec.md "Tick limits"). 64 bytes; a file and wire record.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
+[RegisterJson]
+public struct TickBandWidthUpdate
+{
+    public TickHeader TickHeader;                        // @0
+    public int Ticks;                                    // @32: in grid ticks at the time, rounded down; int.MaxValue when the exchange sends none
+    public override readonly string ToString() => Json.Serialize(this);
+}
+
 /// The exchange began a new trading session, and its session statistics start again. 64 bytes; a file and wire record.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
@@ -358,11 +370,11 @@ public struct UncrossingPriceUpdate
     public override readonly string ToString() => Json.Serialize(this);
 }
 
-/// One side of the exchange's daily price band; the server copies it to InstrumentState.UpperTicksBound or LowerTicksBound,
+/// One side of the exchange's daily limits, in ticks; the server copies it to InstrumentState.UpperTicksBound or LowerTicksBound,
 /// and a deleted limit leaves that side unbounded. 64 bytes; a file and wire record.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
 [RegisterJson]
-public struct PriceLimitUpdate
+public struct TickLimitUpdate
 {
     public StatisticHeader StatisticHeader;              // @0
     public int Ticks;                                    // @48: the limit in grid ticks at the time (price × InverseTickSize, rounded)

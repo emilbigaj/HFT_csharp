@@ -4,6 +4,22 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-29 — A spread has its own algo status; prices the exchange would refuse are not sent; the limits on the desk
+
+- **Statuses.** An outright and a spread each have their own switches again: a refused order, a Stop, a Reduce Only or a Resume moves its own position's and no
+  other's. This undoes P101. Why (the user's): a mixed strategy runs separate algos on its outrights and spreads, and a failed order of one must not halt the others.
+  A fill that cannot be right still stops every position of the strategy that shares a contract with it. Accepted: March stopped by hand leaves Mar/May trading.
+- **Reduce only on a spread** reads its legs, as before: each must move toward flat and not through it.
+- **Prices.** An order outside the exchange's daily limits, or past its price band, is not sent: `TryTarget` drops it and the algo goes on; strict
+  `Target` is refused loudly (`OutsideTickLimits`, 61), which stops the algo, the same for both limits. A manual order outside the daily limits gets the same reason. Why: CME refused the test quoter's buy of Mar/May corn at -4.75, highest allowed -8.25, and that stopped it.
+  The band is new: generic tick `TickBandWidth` (104) into `InstrumentState.TickBandWidth`. CME's reference is not sent, so the client estimates it.
+- **Names:** `PriceLimit` (17) and `PriceLimitUpdate` are now `TickLimit` and `TickLimitUpdate`: they hold ticks, and price means a double (the user's). CME's tick-size tables say so in their names: `TickRuleType`, `TickRule`, `TickBand`, `TickBands` are
+  `TickSizeRuleType`, `TickSizeRule`, `TickSizeBand`, `TickSizeBands`, the shared array `TickSizeBands`, and the files `<server>/TickSizeRules/<rule>.ticksizerule` (none existed). Catalog files keep the key `"TickRuleType"`.
+- **Layout:** `InstrumentState` 72 -> 80 bytes, each type's own state @200 -> @208. Every process and desk package must be rebuilt together.
+- `Widget/InstrumentHeadersWidget`: LowerPriceLimit, UpperPriceLimit and PriceBandWidth columns (in prices), and the rows of instruments in use now stay current (their trading status was as at allocation).
+- C++: P113, P114, P115.
+- Tested: a server, two strategies and both workspaces' clients on ZC March, May, July and their spreads (64 checks: each switch alone, refusals, late and unknown fills, reduce only from ten pairs of legs, limits on both sides, the band by trade, bid and offer, `TryTarget` dropping the order and going on, `Target` refused and stopped, for both limits). Every test of P100 to P112, those that expected a spread to follow its legs changed. A recorded day in the simulator: the server's fills identical, 4,263 on the YM spread and 48,912 on YM and MYM, but for the order numbers, which count from the start time. The best-effort clip with a band set costs 4 to 15 ns more than before (9 at the median, on a busy PC: 27 against 36; 20.0 against 23.6 on a quiet one before the no-trade rule), no allocation. The two limit columns on a local Mirror and Workspace, a limit moving while shown; the PriceBandWidth column was added after and not yet seen on a desk.
+
 ## 2026-12-29 — A close is handled on the core thread; a refused increase gives its lots back
 
 - **A market's close:** the market-data thread reset the fills count and ended the message-efficiency day itself, in rows its CoreGroup's thread writes. Two writers at once could
@@ -25,7 +41,7 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
   earlier-week check now comes first, so that such a fill never stops the position that has its number now.
 - `Server.Alert` has no subscriber in C#, where the text is printed; CmeServer sends it to its alerts.
 - C++: P110. In the NewRelease build (the user, 2026-12-29: the run waits for it).
-- Tested: two strategies on March corn, one also on May, the spread and wheat, with a manual order (18 checks); 20,000 random orders, cancels, fills and late fills (1,724 late) against a model; every test of P100 to P109. An ordinary fill costs what it did: 253 ns against 267, a spread fill 535 against 551 (means of six rounds each), no allocation. A recorded day in the simulator: on the YM spread the same 4,263 fills; on YM and MYM about 48,600, none late, but main itself gives 48,568 to 48,912 from run to run (from 13:30:00 UTC on, cause not found; not new here).
+- Tested: two strategies on March corn, one also on May, the spread and wheat, with a manual order (18 checks); 20,000 random orders, cancels, fills and late fills (1,724 late) against a model; every test of P100 to P109. An ordinary fill costs what it did: 253 ns against 267, a spread fill 535 against 551 (means of six rounds each), no allocation. A recorded day in the simulator: on the YM spread the same 4,263 fills; on YM and MYM about 48,600, none late, but main itself gives 48,568 to 48,912 from run to run: the strategy's own files lose blocks of lines when Logging falls behind in a fast backtest (known, see Spec.md); the server's files are identical.
 
 ## 2026-12-28 — An error reading a server's file names the file
 

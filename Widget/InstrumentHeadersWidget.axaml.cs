@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -39,6 +40,9 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public double PointValue { get; private set; }
     public double InverseTickSize { get; private set; }
     public string TradingStatus { get; private set; } = "";
+    public decimal? LowerPriceLimit { get; private set; }   // the exchange's daily price limits now, in prices; null while a side has none
+    public decimal? UpperPriceLimit { get; private set; }
+    public decimal? PriceBandWidth { get; private set; }    // how far past its reference price the exchange takes an order; null when it sends none
     public double Multiplier { get; private set; }
 
     public string Contract { get; private set; } = "";             // a future's or option's contract month, its name's contract part
@@ -46,7 +50,7 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public string FirstPositionDate { get; private set; } = "";    // a physical future's first position day; blank when cash-settled
     public double? StrikePrice { get; private set; }
     public string OptionType { get; private set; } = "";
-    public string TickBands { get; private set; } = "";   // a variable tick rule's bands in prices, "from:step" lowest first: "-inf:10 -500:5 505:10"
+    public string TickSizeBands { get; private set; } = "";   // a variable tick size rule's bands in prices, "from:step" lowest first: "-inf:10 -500:5 505:10"
 
     // One display string per leg slot ("+ES Dec2025"); blank when the row has fewer legs.
     public string Leg0 { get; private set; } = "";
@@ -76,6 +80,10 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Allocated)));
     }
 
+    /// Whether the row already shows this header, byte for byte.
+    public bool IsShowing(in InstrumentHeader instrumentHeader) =>
+        MemoryMarshal.AsBytes(new ReadOnlySpan<InstrumentHeader>(in instrumentHeader)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<InstrumentHeader>(in _instrumentHeader)));
+
     /// Recomputes every cached value from the header and re-evaluates every binding.
     public void Update(in InstrumentHeader instrumentHeader)
     {
@@ -93,9 +101,12 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         PointValue = _instrumentHeader.Definition.PointValue;
         InverseTickSize = _instrumentHeader.State.InverseTickSize;
         TradingStatus = _instrumentHeader.State.TradingStatus.ToString();
+        LowerPriceLimit = _instrumentHeader.State.LowerTicksBound == int.MinValue ? null : _instrumentHeader.State.LowerTicksBound * TickSize;
+        UpperPriceLimit = _instrumentHeader.State.UpperTicksBound == int.MaxValue ? null : _instrumentHeader.State.UpperTicksBound * TickSize;
+        PriceBandWidth = _instrumentHeader.State.TickBandWidth == int.MaxValue ? null : _instrumentHeader.State.TickBandWidth * TickSize;
         Currency = _instrumentHeader.Definition.Currency.ToString();
         Multiplier = _instrumentHeader.Definition.Multiplier;
-        TickBands = NewTickBandsText(in ContextManager.ServerContext.GetTickBands(_instrumentHeader.Definition.TickRuleType).GetReadonlyRef(), _instrumentHeader.State.TickSize);
+        TickSizeBands = NewTickSizeBandsText(in ContextManager.ServerContext.GetTickSizeBands(_instrumentHeader.Definition.TickSizeRuleType).GetReadonlyRef(), _instrumentHeader.State.TickSize);
 
         Contract = ""; LastTradeDate = ""; FirstPositionDate = ""; StrikePrice = null; OptionType = "";
         Leg0 = ""; Leg1 = ""; Leg2 = ""; Leg3 = ""; Leg4 = ""; Leg5 = "";
@@ -130,15 +141,15 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     }
 
     // The bands as a person reads them, in prices; blank on a fixed grid
-    private static string NewTickBandsText(in Data.TickBands tickBands, double tickSize)
+    private static string NewTickSizeBandsText(in Data.TickSizeBands tickSizeBands, double tickSize)
     {
-        List<string> bandTexts = new List<string>(Data.TickBands.s_capacity);
-        foreach (ref readonly TickBand tickBand in tickBands.Bands)
+        List<string> bandTexts = new List<string>(Data.TickSizeBands.s_capacity);
+        foreach (ref readonly TickSizeBand tickSizeBand in tickSizeBands.Bands)
         {
-            if (tickBand.StepTicks == 0)
+            if (tickSizeBand.StepTicks == 0)
                 break;
-            string fromText = tickBand.FromTicks == int.MinValue ? "-inf" : (tickBand.FromTicks * tickSize).ToString("G");
-            bandTexts.Add($"{fromText}:{(tickBand.StepTicks * tickSize).ToString("G")}");
+            string fromText = tickSizeBand.FromTicks == int.MinValue ? "-inf" : (tickSizeBand.FromTicks * tickSize).ToString("G");
+            bandTexts.Add($"{fromText}:{(tickSizeBand.StepTicks * tickSize).ToString("G")}");
         }
         return string.Join(' ', bandTexts);
     }
@@ -152,14 +163,13 @@ public sealed class InstrumentHeadersWidgetState
     public List<ColumnRegexFilterState> Filters { get; set; } = new();
 }
 
-/// Lists every instrument header in the workspace's principal, regex-filterable per column, and re-reads a header when the server
-/// allocates its instrument. The right-click menu filters and toggles columns on a header, and allocates, opens order entry or
+/// Lists every instrument header in the workspace's principal, regex-filterable per column, and keeps the rows of the instruments the
+/// server has in use current: their ids, trading status and price limits. The right-click menu filters and toggles columns on a header, and allocates, opens order entry or
 /// opens a ladder on a row. UI thread and the refresh timer's thread; cold path.
 public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDisposable
 {
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
-    private int _previousInstrumentIdsCount;   // how many instruments the server had in use at the last pass; refresh timer thread only
     private readonly Dictionary<int, string> _allocatedByInstrumentId = new();   // each one's Allocated text at the last pass, once it was not empty; refresh timer thread only
 
     public string Title { get; private set; } = "Instrument Headers";
@@ -190,6 +200,9 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["Exchange"] = r => r.Exchange,
         ["Root"] = r => r.Root,
         ["TradingStatus"] = r => r.TradingStatus,
+        ["LowerPriceLimit"] = r => r.LowerPriceLimit?.ToString() ?? "",
+        ["UpperPriceLimit"] = r => r.UpperPriceLimit?.ToString() ?? "",
+        ["PriceBandWidth"] = r => r.PriceBandWidth?.ToString() ?? "",
         ["TickSize"] = r => r.TickSize.ToString(),
         ["TickValue"] = r => r.TickValue.ToString(),
         ["PointValue"] = r => r.PointValue.ToString(),
@@ -200,7 +213,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["FirstPositionDate"] = r => r.FirstPositionDate,
         ["StrikePrice"] = r => r.StrikePrice?.ToString() ?? "",
         ["OptionType"] = r => r.OptionType,
-        ["TickBands"] = r => r.TickBands,
+        ["TickSizeBands"] = r => r.TickSizeBands,
         ["Leg0"] = r => r.Leg0,
         ["Leg1"] = r => r.Leg1,
         ["Leg2"] = r => r.Leg2,
@@ -244,10 +257,9 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         _refreshTimer = new WidgetRefreshTimer(nameof(InstrumentHeadersWidget), 100, Refresh);
     }
 
-    /// Builds one row per instrument header in the principal, and records the server's allocated instruments as already read.
+    /// Builds one row per instrument header in the principal.
     private void LoadAllHeaders()
     {
-        _previousInstrumentIdsCount = ContextManager.ServerContext.ServerHeader.GetReadonlyRef().InstrumentIdsCount;
         foreach (InstrumentHeader instrumentHeader in _context.Primary.EnumerateInstrumentHeaders())
         {
             int instrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
@@ -257,25 +269,23 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         }
     }
 
-    /// Re-reads the header of each instrument the server allocated since the last pass and posts the row updates to the UI thread.
+    /// Re-reads the header of each instrument the server has in use and posts the rows that changed to the UI thread.
     private void Refresh()
     {
-        // Step 1: the newly allocated instruments. Why the server's: every instrument it allocated, not just the principal's, so a GUI's own allocation (on a remote desk too) shows here
+        // Step 1: the instruments in use. Why the server's: every instrument it allocated, not just the principal's, so a GUI's own allocation (on a remote desk too) shows here
         int instrumentIdsCount = ContextManager.ServerContext.ServerHeader.GetReadonlyRef().InstrumentIdsCount;
 
-        // Step 2: read each one's header here, apply it on the UI thread
+        // Step 2: each one's header, applied on the UI thread when it changed; one being written is left for the next pass
         List<Action> rowUpdates = new();
-        for (int instrumentId = _previousInstrumentIdsCount; instrumentId < instrumentIdsCount; instrumentId++)
+        for (int instrumentId = 0; instrumentId < instrumentIdsCount; instrumentId++)
         {
             // Why the catch: an instrument this principal cannot resolve must not stop the others updating
             try
             {
                 int instrumentHeaderId = _context.Primary.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-                if (_headersById.TryGetValue(instrumentHeaderId, out WidgetInstrumentHeader? widgetInstrumentHeader))
-                {
-                    InstrumentHeader instrumentHeader = _context.Primary.GetInstrumentHeader(instrumentHeaderId).Read();
+                bool isHeaderCopied = _context.Primary.GetInstrumentHeader(instrumentHeaderId).TryCopy(out InstrumentHeader instrumentHeader);
+                if (isHeaderCopied && _headersById.TryGetValue(instrumentHeaderId, out WidgetInstrumentHeader? widgetInstrumentHeader) && !widgetInstrumentHeader.IsShowing(in instrumentHeader))
                     rowUpdates.Add(() => widgetInstrumentHeader.Update(in instrumentHeader));
-                }
             }
             catch { }
         }
@@ -313,8 +323,6 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
                     _view?.Refresh();
             });
         }
-
-        _previousInstrumentIdsCount = instrumentIdsCount;
     }
 
     /// Fills the grid's right-click menu: filters and column toggles on a header; allocate, order entry and ladder on a row.

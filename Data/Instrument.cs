@@ -73,11 +73,11 @@ public enum ExerciseType : byte
     American = 1,
 }
 
-// CME's variable tick rule (tag 6350): which of CME's tick tables sets the grid by price. CME numbers them and gives no names,
+// CME's variable tick size rule (tag 6350): which of CME's tick tables sets the grid by price. CME numbers them and gives no names,
 // so the names are the numbers: every value seen on 2025-11-24 and 2026-11-24 (1-4, 13-18). Only options and spreads use one;
 // every future is None. Databento's "none", 255, is written as None. A wire value: never renumber.
 [RegisterJson]
-public enum TickRuleType : byte
+public enum TickSizeRuleType : byte
 {
     None = 0,
     Rule1 = 1,
@@ -101,7 +101,7 @@ public struct InstrumentDefinition()
 {
     [JsonIgnore] public Header<InstrumentType> Header = new Header<InstrumentType>(InstrumentType.Instrument);   // @0: the type; the file's "InstrumentType"
     public Currency Currency;               // @4: what the contract is valued and paid in: a pair's quote, an inverse perpetual's base; USD when unstamped
-    public TickRuleType TickRuleType;       // @5: CME's variable tick rule, whose bands the server's TickBands holds; None for a fixed grid
+    [JsonPropertyName("TickRuleType")] public TickSizeRuleType TickSizeRuleType;   // @5: CME's variable tick size rule, whose bands the server's TickSizeBands holds; None for a fixed grid. Why the name: the catalog files keep the key they were written with
     private byte _reserved0;                // @6
     private byte _reserved1;                // @7
     public String8 Exchange;                // @8: the MIC (XCME, XNYM), or a fixed code where there is none (EQUS, BINANCE)
@@ -123,11 +123,11 @@ public struct InstrumentDefinition()
     public readonly ForexSymbology NewForexSymbology() => new ForexSymbology(Exchange.ToString(), AssetPair.FromString(Root.ToString()));
 }
 
-/// What the server allocates or the feed moves on every row, @128: its ids, CoreGroup, trading status and price band, the price
+/// What the server allocates or the feed moves on every row, @128: its ids, CoreGroup, trading status and tick limits, the price
 /// grid now and the fees. A value that changes over a contract's life holds its current value here: the tick size from a TickSize
 /// generic tick (the catalog has the listing value); live, the C++ server sets it from CME. Each type's own run-time fields follow
-/// it @200 (see Spec.md "Instrument rows"). 72 bytes.
-[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 72)]
+/// it @208 (see Spec.md "Instrument rows"). 80 bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 80)]
 [RegisterJson]
 public struct InstrumentState()
 {
@@ -136,7 +136,7 @@ public struct InstrumentState()
     public byte CoreGroupId;                     // @8
     public TradingStatus TradingStatus;          // @9
     public short ProductGroupId;                 // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-    public int UpperTicksBound = int.MaxValue;   // @12: the exchange's daily price band now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
+    public int UpperTicksBound = int.MaxValue;   // @12: the exchange's daily upper limit now, in grid ticks: nothing trades above it; MaxValue none. Server only (see Spec.md "Generic ticks")
     public int LowerTicksBound = int.MinValue;   // @16: nothing trades below it; MinValue none. Server only
     public Timestamp TradingStatusTimestamp;     // @20: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
     public double TickSize;                      // @28: the price grid now: the catalog's listing value, moved by a TickSize generic tick (see Spec.md "No schedule")
@@ -144,7 +144,8 @@ public struct InstrumentState()
     public Fee ExchangeMakerFee;                 // @44: the exchange's fee when our order was the passive one. The server's Fees file
     public Fee ExchangeTakerFee;                 // @53: the exchange's fee when our order took liquidity
     public Fee ClearingFee;                      // @62: the clearing fee
-    public bool IsImpliedMatching;               // @71: the exchange makes implied prices in this book now; false until the feed says. Server only; ends the 72 bytes
+    public bool IsImpliedMatching;               // @71: the exchange makes implied prices in this book now; false until the feed says. Server only
+    public int TickBandWidth = int.MaxValue; // @72: how far past its reference the exchange takes an order, in grid ticks; MaxValue none. Server only (see Spec.md "Tick limits"). Four free bytes end the 80
 
     /// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
     public void SetTickSize(double tickSize)
@@ -218,46 +219,46 @@ public struct PerpetualDefinition()
         new PerpetualSymbology(definition.Exchange.ToString(), AssetPair.FromString(definition.Root.ToString()));
 }
 
-/// One band of a variable tick rule: from this price up (inclusive, in ticks of the instrument's grid) orders trade on this step.
+/// One band of a variable tick size rule: from this price up (inclusive, in ticks of the instrument's grid) orders trade on this step.
 /// An exclusive bound is the next grid price: CME's "P > 500" on a 5 grid is FromTicks 101. 8 bytes.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
-public struct TickBand
+public struct TickSizeBand
 {
     public int FromTicks;    // @0: int.MinValue for the lowest band
     public int StepTicks;    // @4: the tradable step in grid ticks; 0 marks an unused slot
 }
 
-/// One variable tick rule's bands as its file states them: <server>/TickRules/<rule>.tickrule, static JSON the server loads at
-/// startup (see Spec.md "Tick bands"). Cold path.
+/// One variable tick size rule's bands as its file states them: <server>/TickSizeRules/<rule>.ticksizerule, static JSON the server loads at
+/// startup (see Spec.md "Tick size rules"). Cold path.
 [RegisterJson]
-public sealed class TickRule
+public sealed class TickSizeRule
 {
-    public const int s_capacity = byte.MaxValue + 1;   // the server's TickBands rows: one per TickRuleType value
+    public const int s_capacity = byte.MaxValue + 1;   // the server's TickSizeBands rows: one per TickSizeRuleType value
 
-    public TickRuleType TickRuleType { get; set; }
-    public TickBand[] TickBands { get; set; } = [];   // lowest first, in grid ticks of the rule's finest step
+    public TickSizeRuleType TickSizeRuleType { get; set; }
+    public TickSizeBand[] TickSizeBands { get; set; } = [];   // lowest first, in grid ticks of the rule's finest step
 }
 
-/// The bands of a variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can mirror around zero (CME
+/// The bands of a variable tick size rule (CME tag 6350), lowest first: up to 8, since a rule's levels can mirror around zero (CME
 /// rules 17 and 18 have four levels a side from 2026-06-28). One per rule, shared by every instrument on it: the server's
-/// TickBands, indexed by TickRuleType (see Spec.md "Tick bands"). Empty for a fixed grid. Read on the hot path.
+/// TickSizeBands, indexed by TickSizeRuleType (see Spec.md "Tick size rules"). Empty for a fixed grid. Read on the hot path.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 64)]
-public struct TickBands
+public struct TickSizeBands
 {
     public const int s_capacity = 8;
 
-    private TickBand _band0;
-    private TickBand _band1;
-    private TickBand _band2;
-    private TickBand _band3;
-    private TickBand _band4;
-    private TickBand _band5;
-    private TickBand _band6;
-    private TickBand _band7;
+    private TickSizeBand _band0;
+    private TickSizeBand _band1;
+    private TickSizeBand _band2;
+    private TickSizeBand _band3;
+    private TickSizeBand _band4;
+    private TickSizeBand _band5;
+    private TickSizeBand _band6;
+    private TickSizeBand _band7;
 
     [UnscopedRef]
-    public readonly ReadOnlySpan<TickBand> Bands => MemoryMarshal.CreateReadOnlySpan(in _band0, s_capacity);   // every slot; the used ones end at the first StepTicks 0
+    public readonly ReadOnlySpan<TickSizeBand> Bands => MemoryMarshal.CreateReadOnlySpan(in _band0, s_capacity);   // every slot; the used ones end at the first StepTicks 0
 
     public readonly bool IsEmpty => _band0.StepTicks == 0;
 
@@ -267,37 +268,37 @@ public struct TickBands
     public readonly int GetStepTicks(int priceTicks)
     {
         int _stepTicks = 1;
-        foreach (ref readonly TickBand tickBand in Bands)
+        foreach (ref readonly TickSizeBand tickSizeBand in Bands)
         {
-            if (tickBand.StepTicks == 0 || priceTicks < tickBand.FromTicks)
+            if (tickSizeBand.StepTicks == 0 || priceTicks < tickSizeBand.FromTicks)
                 break;
-            _stepTicks = tickBand.StepTicks;
+            _stepTicks = tickSizeBand.StepTicks;
         }
         return _stepTicks;
     }
 
     /// The bands as a rule's file states them, checked: at most eight, ascending, every step at least one grid tick. Throws otherwise.
-    public static TickBands FromBands(TickBand[] tickBands)
+    public static TickSizeBands FromBands(TickSizeBand[] tickSizeBands)
     {
         // Step 1: the file's bands must fit and make sense
-        if (tickBands.Length > s_capacity)
-            throw new InvalidDataException($"TickBands.FromBands: {tickBands.Length} bands, must be {s_capacity} or fewer; widen TickBands");
-        for (int bandIndex = 0; bandIndex < tickBands.Length; bandIndex++)
+        if (tickSizeBands.Length > s_capacity)
+            throw new InvalidDataException($"TickSizeBands.FromBands: {tickSizeBands.Length} bands, must be {s_capacity} or fewer; widen TickSizeBands");
+        for (int bandIndex = 0; bandIndex < tickSizeBands.Length; bandIndex++)
         {
-            bool isAscending = bandIndex == 0 || tickBands[bandIndex].FromTicks > tickBands[bandIndex - 1].FromTicks;
-            if (!isAscending || tickBands[bandIndex].StepTicks < 1)
-                throw new InvalidDataException($"TickBands.FromBands: band {bandIndex} from {tickBands[bandIndex].FromTicks} step {tickBands[bandIndex].StepTicks}, must start above the band before it with a step of 1 or more ticks; correct the rule's .tickrule file");
+            bool isAscending = bandIndex == 0 || tickSizeBands[bandIndex].FromTicks > tickSizeBands[bandIndex - 1].FromTicks;
+            if (!isAscending || tickSizeBands[bandIndex].StepTicks < 1)
+                throw new InvalidDataException($"TickSizeBands.FromBands: band {bandIndex} from {tickSizeBands[bandIndex].FromTicks} step {tickSizeBands[bandIndex].StepTicks}, must start above the band before it with a step of 1 or more ticks; correct the rule's .ticksizerule file");
         }
 
         // Step 2: copy them in, the rest of the slots left empty
-        TickBands _result = default;
-        tickBands.CopyTo(MemoryMarshal.CreateSpan(ref _result._band0, s_capacity));
+        TickSizeBands _result = default;
+        tickSizeBands.CopyTo(MemoryMarshal.CreateSpan(ref _result._band0, s_capacity));
         return _result;
     }
 }
 
 /// One instrument's row in <server>/InstrumentHeaders, 256 bytes: its first half is what the catalog fixes (the definition @0,
-/// its type's own @64), its second what the server allocates or the feed moves (InstrumentState @128, its type's own @200), so a
+/// its type's own @64), its second what the server allocates or the feed moves (InstrumentState @128, its type's own @208), so a
 /// reader knows from where a field sits whether it can change (see Spec.md "Instrument rows"). Its type's fields are read through
 /// the As* views.
 // Why every member is readonly: rows are read through ref readonly, where a non-readonly call copies the row and its As* ref points into the dead copy
@@ -306,7 +307,7 @@ public struct TickBands
 public struct InstrumentHeader
 {
     [FieldOffset(0)] public InstrumentDefinition Definition;   // @0: the catalog's, copied whole when the row is built; @64-@127 the type's own
-    [FieldOffset(128)] public InstrumentState State;           // @128: @200-@255 the type's own
+    [FieldOffset(128)] public InstrumentState State;           // @128: @208-@255 the type's own
 
     /// The name its type's header writes; an Instrument has none.
     [JsonIgnore]
@@ -368,7 +369,7 @@ public struct InstrumentHeader
         && Unsafe.As<InstrumentHeader, FutureHeader>(ref Unsafe.AsRef(in this)).IsFrontMonth;
 }
 
-/// A future's row: 201 bytes of the 256.
+/// A future's row: 209 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct FutureHeader
@@ -376,12 +377,12 @@ public struct FutureHeader
     public InstrumentDefinition Definition;      // @0
     public FutureDefinition Future;              // @64: the catalog's
     public InstrumentState State;                // @128
-    public bool IsFrontMonth;                    // @200: live from CME's lead-month list; in a backtest from last-trade dates (ServerSimulator.SetFrontMonths)
+    public bool IsFrontMonth;                    // @208: live from CME's lead-month list; in a backtest from last-trade dates (ServerSimulator.SetFrontMonths)
 
     public readonly FutureSymbology Symbology => Future.NewSymbology(in Definition);
 }
 
-/// An option's row: 204 bytes of the 256.
+/// An option's row: 212 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct OptionHeader
@@ -389,12 +390,12 @@ public struct OptionHeader
     public InstrumentDefinition Definition;      // @0
     public OptionDefinition Option;              // @64: the catalog's
     public InstrumentState State;                // @128
-    public int UnderlyingInstrumentHeaderId;     // @200: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
+    public int UnderlyingInstrumentHeaderId;     // @208: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
 
     public readonly OptionSymbology Symbology => Option.NewSymbology(in Definition);
 }
 
-/// A stock's row: 201 bytes of the 256.
+/// A stock's row: 209 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct StockHeader
@@ -402,12 +403,12 @@ public struct StockHeader
     public InstrumentDefinition Definition;      // @0
     public StockDefinition Stock;                // @64: the catalog's
     public InstrumentState State;                // @128
-    public ShortSaleStatus ShortSaleStatus;      // @200: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
+    public ShortSaleStatus ShortSaleStatus;      // @208: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
 
     public readonly StockSymbology Symbology => Stock.NewSymbology(in Definition);
 }
 
-/// A perpetual swap's row: 232 bytes of the 256.
+/// A perpetual swap's row: 240 bytes of the 256.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
 public struct PerpetualHeader
@@ -415,10 +416,10 @@ public struct PerpetualHeader
     public InstrumentDefinition Definition;      // @0
     public PerpetualDefinition Perpetual;        // @64: the catalog's
     public InstrumentState State;                // @128
-    public double FundingRate;                   // @200: the current period's rate, from the feed
-    public Timestamp NextFundingTimestamp;       // @208: from the feed
-    public double MarkPrice;                     // @216: from the feed
-    public double IndexPrice;                    // @224: from the feed
+    public double FundingRate;                   // @208: the current period's rate, from the feed
+    public Timestamp NextFundingTimestamp;       // @216: from the feed
+    public double MarkPrice;                     // @224: from the feed
+    public double IndexPrice;                    // @232: from the feed
 
     public readonly PerpetualSymbology Symbology => Perpetual.NewSymbology(in Definition);
 }
@@ -435,7 +436,7 @@ public struct LegHeader
 // view fits in one cache line; ids not Instrument refs — the risk loops only need the id.
 public readonly record struct InstrumentLeg(int InstrumentId, int Weight);
 
-/// A spread's row: 200 bytes of the 256. Legs may be on other roots, in ratios, and up to six; the catalog names them, the
+/// A spread's row: 208 bytes of the 256. Legs may be on other roots, in ratios, and up to six; the catalog names them, the
 /// builder resolves them to rows, and they are the spread's own definition @64.
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 [RegisterJson]
@@ -554,9 +555,13 @@ public abstract class Instrument
     }
 
     public event TradeEvent? TradeChanged;
+    private int _lastTradeTicks = int.MinValue;   // the last price traded that this process's feed told of; MinValue before the first. Feed thread only
 
     public void OnTrade(in Trade trade, ReadOnlySpan<byte> bytes)
     {
+        ReadOnlySpan<Level> levels = trade.LevelsAsSpan(bytes);
+        if (!levels.IsEmpty)
+            _lastTradeTicks = levels[^1].Ticks;
         TradeChanged?.Invoke(in trade, bytes);
     }
 
@@ -591,6 +596,35 @@ public abstract class Instrument
             return true;
         }
         return TryGetQuote(in _marketByPrice, out quote);
+    }
+
+    /// Whether an order at these ticks is within the exchange's TickBandWidth of its reference, which is estimated by its own rule from this
+    /// process's feed: the last trade, or the best bid above it or the best offer below it. True with no band or an empty book and no
+    /// trade: the exchange decides (see Spec.md "Tick limits"). Feed thread only; hot path: no allocation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsWithinTickBand(int sign, int ticks)
+    {
+        // Step 1: is there a band, and anything to measure it from
+        int tickBandWidth = Header.State.TickBandWidth;
+        bool hasTrade = _lastTradeTicks != int.MinValue;
+        bool hasBid = _marketByPrice.BidsCount > 0;
+        bool hasAsk = _marketByPrice.AsksCount > 0;
+        bool hasReference = hasTrade || hasBid || hasAsk;
+        if (tickBandWidth == int.MaxValue || !hasReference)
+            return true;
+
+        // Step 2: the last trade; before the first, the touch on the order's own side, or the other side's when that is empty
+        int bestBidTicks = _marketByPrice.Bids.BestTicks;
+        int bestAskTicks = _marketByPrice.Asks.BestTicks;
+        bool isTouchBid = hasBid && (sign > 0 || !hasAsk);   // Why the own side: the exchange's reference is between the two, so this one is the strict one
+        int _referenceTicks = hasTrade ? _lastTradeTicks : isTouchBid ? bestBidTicks : bestAskTicks;
+
+        // Step 3: a higher bid lifts it, a lower offer drops it
+        if (hasBid)
+            _referenceTicks = Math.Max(bestBidTicks, _referenceTicks);
+        if (hasAsk)
+            _referenceTicks = Math.Min(bestAskTicks, _referenceTicks);
+        return sign * ((long)ticks - _referenceTicks) <= tickBandWidth;
     }
 
     // The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.

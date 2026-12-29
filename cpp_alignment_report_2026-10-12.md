@@ -2745,6 +2745,8 @@ The model and its reasons: Spec.md "Positions, orders and their ids". What must 
 
 ### P101. MUST PORT: a spread's algo status is the strictest of its legs' (C# `Provider/Server.cs`, `Provider/Context.cs`, `Execution/Order.cs`; Spec.md "Algo stop"; 2026-12-28)
 
+**Its status part is reversed by P113 (2026-12-29); the rest stays.**
+
 - **Rule:** Stopped, then ReduceOnly, then Live, the strictest first; not the enum's order (0, 2, 1), which stays. A spread has no switch of its own. It holds in each book apart:
   a strategy's positions, and the server's (the master).
 - **`GetStricter(a, b)`** beside `AlgoStatus`; **`Instrument::SharesLegWith(other)`**: true when a leg of one is a leg of the other, an outright being its own leg.
@@ -2874,6 +2876,43 @@ server had accepted the target and reserved it. Example: 2 working, an amend to 
 - `RiskLayer.OnOrderRejected(in orderRejected, bool isReserved = true)`: returns when `!isReserved` or the target is a cancel. The source is no longer looked at.
 - `Server.OnOrderRejected(ref orderRejected, message, bool isReserved = true)` passes it on. Only the server's own refusal in `OnOrderTarget` passes false; the client and the adapter use the default.
 - **Check:** an order of 2, on an outright and on a spread; the callback refuses an amend to 9, one to 1, and 40 more: the firm's row says 2 after each, on both legs; the next amend goes out.
+
+### P113. MUST MIRROR: a spread has its own algo status; reverses P101's status part (C# `Provider/Server.cs`, `Provider/Context.cs`, `Provider/Allocate.cs`, `Execution/Order.cs`; 2026-12-29)
+
+The user's: a failed order of a spread's algo must not halt the outright algos, nor the other way round. See Spec.md "Algo stop". P101's other parts stay (a position order's target is clipped to the legs' limits, the Risk Limits window lists outrights).
+
+- `Server.OnControlAlgoStatus(orderId, algoStatus, shouldCancelAlgoOrders)` sets that one row, records it if it changed, and cancels that position's algo orders when asked. No legs, no spreads on a leg.
+- Removed: `GetRowAlgoStatus`, `IsAlgoStatusStale`, `GetStricter`, `Server.SetAlgoStatus`, `OnControlPositionRows`' status part. `TrySetAlgoStatus` writes the status it is given. A new position starts at `AdmittedAlgoStatus`, a server's at Live, a spread's too.
+- `ControlPositionRows` is sent only when there are order rows to give. `ResetStrategyPositions` resets a spread's switch too.
+- `Server.StopAlgosSharingLeg(orderId)`: every position of the same book (`StrategyId`, and the same pool) that shares a contract with it is stopped, its algo orders cancelled. Called by `OnLateFill`, and by the CoreGroup thread for the new injected
+  `ControlFillRefused { Header @0 (ControlType 206), OrderId @4 }`, 12 bytes, which `ThrowFillRefused` now sends instead of a `ControlAlgoStatus`. Never on a socket: from a client it is ignored.
+- `ReduceOnly` reads the order's own two switches; its room stays per leg (`RiskRoom.Reduce`).
+- **Check:** resume Mar/May with both legs stopped: it alone is Live and may trade; a refused Mar/May order stops it alone; a refused May order May alone; a late Mar/May fill stops March, May, Mar/May and Mar/Jul, not July. Legs +1/-5 reduce only: sell 1 goes, sell 2 is refused.
+
+### P114. MUST MIRROR: tick limits and the moving band (C# `Data/GenericTick.cs`, `Data/Instrument.cs`, `Execution/Order.cs`, `Provider/Server.cs`, `Provider/RiskLayer.cs`; 2026-12-29)
+
+See Spec.md "Tick limits".
+
+- **Names: ticks, not price** (the user's: a price is a double, ticks an int). `GenericTickType.PriceLimit` (17) is now `TickLimit` and `PriceLimitUpdate` is `TickLimitUpdate`, values and layout unchanged. `UpperTicksBound` and `LowerTicksBound` keep their names.
+
+- **Layout, all together (L23):** `InstrumentState` is 80 bytes (was 72): `TickBandWidth` int32 @72 (row @200), `INT32_MAX` for none, a new row starts with that; 4 free bytes @76. Each type's own state moves from row @200 to @208:
+  `FutureHeader.IsFrontMonth` @208, `OptionHeader.UnderlyingInstrumentHeaderId` @208, `StockHeader.ShortSaleStatus` @208, `PerpetualHeader` `FundingRate` @208, `NextFundingTimestamp` @216, `MarkPrice` @224, `IndexPrice` @232. The row stays 256 bytes, so no size check catches a mismatch.
+- **`GenericTickType.TickBandWidth` = 104**, `TickBandWidthUpdate` (64 bytes): `TickHeader` @0, `Ticks` int32 @32, in grid ticks rounded down. Source: CME's `MaxPriceVariation` in the definitions, the snapshot (52) and the banding message (50); sent on a change. Absent: `INT32_MAX`.
+- `Server.OnGenericTick` stores it in `TickBandWidth` (volatile) before publishing; 0 or less is stored as `INT32_MAX`.
+- **`OrderRejectedReason.OutsideTickLimits` = 61**, not discarded: it stops the algo and alerts, as a strict `Target` must fail loudly; `TryTarget` checks first and never sends one.
+- `RiskLayer.ValidateOrder`, once the reasons so far are empty and before the rate limit: a create or a replace whose ticks are above `UpperTicksBound` or below `LowerTicksBound` is refused with `OutsideTickLimits`, an algo's and a manual order's alike. Reduce and Cancel are never checked.
+  The band is checked by a client's risk layer only, so the server needs no reference price.
+- **Client only (a C++ strategy, if there is one):** `Instrument.IsWithinTickBand(sign, ticks)`: reference = last trade's last level, raised to the best bid, then lowered to the best offer; `sign * (ticks - reference) <= TickBandWidth`; before the first trade the reference starts from the best bid for a buy and the best offer for a sell (the other when that side is empty); true with no band, or an empty book and no trade.
+- **Check:** limits 1890/1610: 1890 and 1610 are taken, 1891 and 1609 refused on both sides with `OutsideTickLimits`, which stops the algo; a manual 1891 the same reason, stopping nothing; a resting order above a lowered limit may shrink and be cancelled, not grow.
+
+### P115. MUST MIRROR: the tick-size tables say so in their names (C# `Data/Instrument.cs`, `Provider/Context.cs`; 2026-12-29)
+
+The user's: "tick band" now means the band around the exchange's reference (P114), and what sets the tick size says "tick size". Names only: no layout, value or behaviour changes.
+
+- `TickRuleType` -> `TickSizeRuleType`, `TickRule` -> `TickSizeRule`, `TickBand` -> `TickSizeBand`, `TickBands` -> `TickSizeBands`, `GetTickBands` -> `GetTickSizeBands`, `TickRulesDirectoryPath` -> `TickSizeRulesDirectoryPath`.
+- **Shared memory:** the array `<server>/TickBands` is now `<server>/TickSizeBands`, at the same place in the creation order. Both ends must agree, so it deploys with L23.
+- **Files:** `<server>/TickRules/<rule>.tickrule` is now `<server>/TickSizeRules/<rule>.ticksizerule`, its JSON keys `TickSizeRuleType` and `TickSizeBands`. None existed on 2026-12-29, on the box or the PC; the empty `TickRules` folders can be deleted.
+- **Unchanged on purpose:** the catalog record's JSON key stays `"TickRuleType"` (`InstrumentDefinition` @5), as every catalog file was written with it.
 
 ---
 
@@ -3308,6 +3347,7 @@ listed.
   - Each entry shrinks from 256 to 192 bytes and `Timestamp` and the reason sets move, so an old reader of a new region, or
     the reverse, misreads every row.
   - The Mirror's layout hash changes (the row size is in it), so old and new ends refuse each other.
+- **L23. TickBandWidth in the instrument rows, and the renamed `TickSizeBands` array (P114, P115): the CME server, every strategy, Logging, the Calendar publisher, every GUI, desk, phone and Mirror together.** `InstrumentState` grew to 80 bytes and the types' own state moved to @208, while the row stays 256: a process built before reads `IsFrontMonth` from the band's bytes and nothing complains. No file changes.
 - **L22. Position ids, order rows and product-group rings (P96, P97, P98): the CME server, every strategy, Logging, every GUI, desk, phone and Mirror
   together,** on a weekend, with nothing resting at CME (confirmed by a mass status) and every old shared-memory region removed. Order: stop
   everything; deploy; back up and append the open positions' last lines in the new form (P98); start the server; then the rest. Every table's

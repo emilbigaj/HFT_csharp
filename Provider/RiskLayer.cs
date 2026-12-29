@@ -354,11 +354,28 @@ public class RiskLayer
         workingRiskEntry.ReleaseLock();
     }
 
+    // Whether the exchange takes a create or a replace at these ticks: within its daily limits and, on a client's own algo order, its tick band,
+    // whose reference only that client's feed can estimate (see Spec.md "Tick limits"). Hot path: the header's row, already read, and the client's own book.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsWithinTickLimits(in OrderTarget orderTarget, Instrument instrument)
+    {
+        if (orderTarget.OrderTargetAction is OrderTargetAction.Cancel or OrderTargetAction.Reduce)
+            return true;
+        int ticks = orderTarget.OrderProfile.Ticks;
+        ref readonly InstrumentState instrumentState = ref instrument.Header.State;
+        bool isWithinDailyLimits = ticks <= instrumentState.UpperTicksBound && ticks >= instrumentState.LowerTicksBound;
+        return isWithinDailyLimits && (_isServer || instrument.IsWithinTickBand(orderTarget.OrderProfile.Sign, ticks));
+    }
+
     // Lowers a create or amend to the largest quantity within the limits, which ValidateOrder accepts here and on the server
     // whatever the server has read since; false when nothing workable fits.
     public bool TryClipToRiskLimit(ref OrderTarget orderTarget)
     {
         OrderId orderId = orderTarget.OrderHeader.OrderId;
+        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
+        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        if (!IsWithinTickLimits(in orderTarget, instrument))
+            return false;
         // An amend with 29 targets already in flight would be refused (TooManyActiveTargets): nothing fits until an ack frees one.
         if (orderTarget.OrderTargetAction != OrderTargetAction.Create && GetOrderRisk(orderId).IsFull)
             return false;
@@ -369,8 +386,6 @@ public class RiskLayer
         long absAllowedOrderQuantity = Math.Min(Math.Min(GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Position, isWithinLimit: true), GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Fills, isWithinLimit: true)), OrderRisk.MaxOrderQuantity);
         if (IsReduceOnly(in orderTarget))
             absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, GetAbsAllowedOrderQuantity(in orderTarget, RiskRoom.Reduce, isWithinLimit: true));
-        ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
-        Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
         ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
         for (int legIndex = 0; legIndex < legs.Length; legIndex++)
             absAllowedOrderQuantity = Math.Min(absAllowedOrderQuantity, absQuantityFilled + (long)_riskLimits.GetEntry(GetLegPositionId(in positionHeader, instrument, legIndex)).GetReadonlyRef().MaxOrderQuantity / Math.Abs(legs[legIndex].Weight));
@@ -485,6 +500,13 @@ public class RiskLayer
 
             ref readonly PositionHeader positionHeader = ref GetRiskPositionHeader(orderId);
             Instrument instrument = _context.GetInstrument(positionHeader.InstrumentId);
+
+            if (!IsWithinTickLimits(in orderTarget, instrument))
+            {
+                orderRejectedReasons.Set((int)OrderRejectedReason.OutsideTickLimits);
+                return false;
+            }
+
             if (_orderRejectedSource == OrderRejectedSource.Server)
             {
                 ref RollingRateLimit rollingRateLimit = ref _context.GetRateLimit(instrument.Header.State.CoreGroupId).GetRef();

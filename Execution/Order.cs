@@ -177,6 +177,7 @@ public enum OrderRejectedReason : byte
     MessageEfficiencyViolated  = 58,
     TooManyActiveOrders = 59,
     NotAuthorizedToTrade = 60,
+    OutsideTickLimits = 61,   // the exchange would refuse these ticks: outside its daily limits, or too far past its reference (see Spec.md "Tick limits")
 
     // ---- 60..69: System ----
     ExceptionThrownByRiskLayer = 63,
@@ -841,17 +842,6 @@ public enum AlgoStatus : byte   // explicit values: on the wire in ControlAlgoSt
     Stopped = 0,      // named Paused before 2026-12-07; records with that name still load (AlgoStatusJsonConverter)
     Live = 1,
     ReduceOnly = 2,   // the algo trades, but its RiskLayer refuses any order that could grow its position or turn it over (see Spec.md "Algo stop")
-}
-
-public static class AlgoStatusExtensions
-{
-    /// The stricter of two switches: Stopped, then ReduceOnly, then Live. Not the enum's order, which is the wire's.
-    public static AlgoStatus GetStricter(this AlgoStatus algoStatus, AlgoStatus otherAlgoStatus)
-    {
-        if (algoStatus == AlgoStatus.Stopped || otherAlgoStatus == AlgoStatus.Stopped)
-            return AlgoStatus.Stopped;
-        return algoStatus == AlgoStatus.ReduceOnly ? algoStatus : otherAlgoStatus;
-    }
 }
 
 // Why: position files and audit lines written before 2026-12-07 name a stopped switch "Paused"

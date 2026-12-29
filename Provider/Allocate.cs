@@ -26,6 +26,7 @@ public enum ControlType : byte
     RiskLimitRequest = 203,
     PositionRows = 204,   // never on a socket: the server's admin thread to a CoreGroup's (ControlPositionRows)
     SessionClosed = 205,  // never on a socket: the server's market-data thread to a CoreGroup's (ControlSessionClosed)
+    FillRefused = 206,    // never on a socket: whichever thread refused a fill to its position's CoreGroup's (ControlFillRefused)
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -112,7 +113,7 @@ public struct ControlPositionRows()
     public readonly Header<ControlType> Header = new(ControlType.PositionRows);
     public OrderId OrderId;            // a template: the position
     public int OrderRowStart = -1;     // its block of algo order rows
-    public int OrderRowCount = 0;      // 0: it has none coming, only its algo status is worked out again
+    public int OrderRowCount = 0;
 }
 
 // The server's market-data thread -> the instrument's CoreGroup thread, through its injection socket: the exchange closed it (see Spec.md "Generic ticks").
@@ -122,6 +123,14 @@ public struct ControlSessionClosed()
     public readonly Header<ControlType> Header = new(ControlType.SessionClosed);
     public int InstrumentId = -1;
     public Timestamp ExchangeTimestamp;   // of the close: it says which message-efficiency day ended
+}
+
+// The thread that refused a fill -> the CoreGroup thread of the position it names, through its injection socket: stop the algo there (see Spec.md "A fill after its order ended").
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct ControlFillRefused()
+{
+    public readonly Header<ControlType> Header = new(ControlType.FillRefused);
+    public OrderId OrderId;   // the refused fill's
 }
 
 // Client -> server request: config fields only. The server owns every limit row, its own positions' (the firm's limits) and each strategy's, and a client never sends one (see Spec.md).

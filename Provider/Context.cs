@@ -224,7 +224,7 @@ public abstract class Context
     public FileSystemPath CoreGroupsDirectoryPath { get; }
     public FileSystemPath ExchangeRatesDirectoryPath { get; }
     public FileSystemPath FeesDirectoryPath { get; }
-    public FileSystemPath TickRulesDirectoryPath { get; }
+    public FileSystemPath TickSizeRulesDirectoryPath { get; }
     public FileSystemPath AuditDirectoryPath { get; }
     public FileSystemPath SeriesDirectoryPath { get; }
     /// The file a series of this name and item type is written to, in the Series directory: "Profit ES Dec26.point".
@@ -276,7 +276,7 @@ public abstract class Context
     protected readonly SharedArray<CoreGroup> _coreGroups;
     protected readonly SharedArray<Duration> _latencies;   // per CoreGroup's link; below 0: disconnected
     protected readonly SharedArray<double> _exchangeRates;   // per Currency; dollars for one of its units, server-written at startup
-    protected readonly SharedArray<TickBands> _tickBands;     // per TickRuleType; a rule's bands, shared by every instrument on it, server-written at startup
+    protected readonly SharedArray<TickSizeBands> _tickSizeBands;     // per TickSizeRuleType; a rule's bands, shared by every instrument on it, server-written at startup
 
     protected readonly Instrument[] _instruments;
     protected readonly Position[] _positions;
@@ -311,8 +311,8 @@ public abstract class Context
         Directory.CreateDirectory(ExchangeRatesDirectoryPath);
         FeesDirectoryPath = Path.Combine(DirectoryPath, "Fees");
         Directory.CreateDirectory(FeesDirectoryPath);
-        TickRulesDirectoryPath = Path.Combine(DirectoryPath, "TickRules");
-        Directory.CreateDirectory(TickRulesDirectoryPath);
+        TickSizeRulesDirectoryPath = Path.Combine(DirectoryPath, "TickSizeRules");
+        Directory.CreateDirectory(TickSizeRulesDirectoryPath);
         AlertsDirectoryPath = Path.Combine(DirectoryPath, "Alerts");
         Directory.CreateDirectory(AlertsDirectoryPath);
         AuditDirectoryPath = GetAuditDirectoryPath(DirectoryPath);
@@ -377,8 +377,8 @@ public abstract class Context
         // Dollars for one unit of each currency, by Currency value. The server loads it at startup; the Mirror copies it to
         // every desk like any other array.
         _exchangeRates = NewSharedArray<double>(serverName / "ExchangeRates", Currencies.s_capacity, ServerAccess);
-        // One row per tick rule, by TickRuleType: every instrument on a rule reads its bands here (see Spec.md "Tick bands")
-        _tickBands = NewSharedArray<TickBands>(serverName / "TickBands", TickRule.s_capacity, ServerAccess);
+        // One row per tick size rule, by TickSizeRuleType: every instrument on a rule reads its bands here (see Spec.md "Tick size rules")
+        _tickSizeBands = NewSharedArray<TickSizeBands>(serverName / "TickSizeBands", TickSizeRule.s_capacity, ServerAccess);
 
         bool isServerContext = this is ServerContext;
         _positionHeaders = isServerContext ? _serverPositionHeaders : _strategyPositionHeaders;
@@ -598,7 +598,7 @@ public abstract class Context
     }
 
     // An algo may trade its position only while neither switch is Stopped: the position's own and the server's in the instrument, the
-    // master switch a server workspace turns; ReduceOnly trades; a spread's rows hold the strictest of its legs' (see Spec.md "Algo stop"). Hot path: two plain byte reads, no allocation.
+    // master switch a server workspace turns; ReduceOnly trades; a spread's switches are its own, apart from its legs' (see Spec.md "Algo stop"). Hot path: two plain byte reads, no allocation.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool CanAlgoTrade(int strategyPositionId)
     {
@@ -738,7 +738,7 @@ public abstract class Context
 
     // One per tick rule, server-written at startup: the bands every instrument on the rule trades on; empty for a fixed grid.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ref SharedArrayEntry<TickBands> GetTickBands(TickRuleType tickRuleType) => ref _tickBands.GetEntry((int)tickRuleType);
+    public ref SharedArrayEntry<TickSizeBands> GetTickSizeBands(TickSizeRuleType tickSizeRuleType) => ref _tickSizeBands.GetEntry((int)tickSizeRuleType);
 
     // Throws when no loaded CoreGroup has that name: a client asking for a group the server does not have is a setup error.
     public int GetCoreGroupId(String16 coreGroupName)
@@ -1195,11 +1195,11 @@ public sealed class ServerContext : Context
                 _exchangeRates.GetEntry((int)currency).Write(in usdRate);
             }
 
-            // Every tick rule that has a file, one static JSON TickRule each; a rule with none is a fixed grid (see Spec.md "Tick bands")
-            foreach (string tickRulePath in Directory.GetFiles(TickRulesDirectoryPath, "*.tickrule"))
+            // Every tick size rule that has a file, one static JSON TickSizeRule each; a rule with none is a fixed grid (see Spec.md "Tick size rules")
+            foreach (string tickSizeRulePath in Directory.GetFiles(TickSizeRulesDirectoryPath, "*.ticksizerule"))
             {
-                TickRule tickRule = Json.Deserialize<TickRule>(File.ReadAllText(tickRulePath), tickRulePath);
-                _tickBands.GetEntry((int)tickRule.TickRuleType).Write(TickBands.FromBands(tickRule.TickBands));
+                TickSizeRule tickSizeRule = Json.Deserialize<TickSizeRule>(File.ReadAllText(tickSizeRulePath), tickSizeRulePath);
+                _tickSizeBands.GetEntry((int)tickSizeRule.TickSizeRuleType).Write(TickSizeBands.FromBands(tickSizeRule.TickSizeBands));
             }
         }
     }
@@ -1550,30 +1550,6 @@ public sealed class ServerContext : Context
         return legPositionIds;
     }
 
-    // The status a position's row holds: this one for an outright; for a spread, which has no switch of its own, the strictest of its legs' in the same book.
-    private AlgoStatus GetRowAlgoStatus(in PositionHeader positionHeader, AlgoStatus outrightAlgoStatus)
-    {
-        Instrument instrument = GetInstrument(positionHeader.InstrumentId);
-        if (!instrument.IsLegged)
-            return outrightAlgoStatus;
-        bool isServerPosition = positionHeader.StrategyPositionId < 0;
-        AlgoStatus _algoStatus = AlgoStatus.Live;
-        for (int legIndex = 0; legIndex < instrument.Legs.Length; legIndex++)
-        {
-            int legPositionId = positionHeader.LegPositionIds[legIndex];
-            ref SharedArrayEntry<PositionHeader> legPositionEntry = ref isServerPosition ? ref GetServerPositionHeader(legPositionId) : ref GetStrategyPositionHeader(legPositionId);
-            _algoStatus = legPositionEntry.GetReadonlyRef().AlgoStatus.GetStricter(_algoStatus);
-        }
-        return _algoStatus;
-    }
-
-    // Whether a spread just handed out missed a click on one of its legs: the click looked for spreads before this one was counted. The admin thread asks its CoreGroup's to set it right.
-    public bool IsAlgoStatusStale(in PositionHeader positionHeader)
-    {
-        Interlocked.MemoryBarrier();   // Why: the count is written before the legs are read (Server.OnControlAlgoStatus has the other fence)
-        return GetRowAlgoStatus(in positionHeader, positionHeader.AlgoStatus) != positionHeader.AlgoStatus;
-    }
-
     // Gives a position its block of order rows, once. CoreGroup thread, the row's only writer. Why the start first: a reader that sees a count reads the rows it names
     public void SetOrderRows(in ControlPositionRows controlPositionRows)
     {
@@ -1585,13 +1561,12 @@ public sealed class ServerContext : Context
         positionEntry.ReleaseLock();
     }
 
-    // Writes a position's status, a spread's from its legs' whatever is asked; true when it changed. CoreGroup thread, the row's only writer.
-    public bool TrySetAlgoStatus(OrderId orderId, AlgoStatus outrightAlgoStatus)
+    // Writes a position's status; true when it changed. CoreGroup thread, the row's only writer.
+    public bool TrySetAlgoStatus(OrderId orderId, AlgoStatus algoStatus)
     {
         ref SharedArrayEntry<PositionHeader> positionEntry = ref GetPositionHeader(orderId);
         ref PositionHeader positionHeader = ref positionEntry.GetRef();
         positionEntry.AcquireLock();
-        AlgoStatus algoStatus = GetRowAlgoStatus(in positionHeader, outrightAlgoStatus);
         bool isChanged = positionHeader.AlgoStatus != algoStatus;
         if (isChanged)
         {
@@ -1626,7 +1601,7 @@ public sealed class ServerContext : Context
         positionHeader.OrderRowCount = 0;
         positionHeader.LegPositionIds = GetLegPositionIds(OrderIdAllocator.ServerStrategyId, instrumentId);
         // Why whatever the file says: the master switch is a kill switch, Live at every start until a server workspace stops it
-        positionHeader.AlgoStatus = GetRowAlgoStatus(in positionHeader, AlgoStatus.Live);
+        positionHeader.AlgoStatus = AlgoStatus.Live;
 
         // Step 3: its rows, then the count and the instrument's entry, so whoever finds the position finds them written
         _serverRiskLimits.GetEntry(newPositionId).Write(RiskLimit.FromFile(GetRiskLimitsFilePath(DirectoryPath, symbol).ToString(), instrumentId));
@@ -1681,7 +1656,7 @@ public sealed class ServerContext : Context
         positionHeader.OrderRowStart = AllocateOrderRows(in allocatePosition);
         positionHeader.OrderRowCount = (byte)allocatePosition.OrderRowCount;
         positionHeader.LegPositionIds = GetLegPositionIds(strategyId, instrumentId);
-        positionHeader.AlgoStatus = GetRowAlgoStatus(in positionHeader, AdmittedAlgoStatus);
+        positionHeader.AlgoStatus = AdmittedAlgoStatus;
 
         // Step 4: its rows, then the count, so whoever finds the position finds them written
         // Why the server seeds its exposure too: the row is then readable (a remote desk's Risk Limits) before the strategy first runs; the strategy reseeds it at its start

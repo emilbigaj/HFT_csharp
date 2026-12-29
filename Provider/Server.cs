@@ -220,7 +220,7 @@ public class Server : IDisposable
     private void ThrowFillRefused(in Fill fill, OrderId orderId)
     {
         if (_serverContext.IsPositionAllocated(orderId))
-            Inject(orderId, new ControlAlgoStatus() { OrderId = orderId, AlgoStatus = AlgoStatus.Stopped });   // Why not here: an unknown id may name a position of another CoreGroup's thread
+            Inject(orderId, new ControlFillRefused() { OrderId = orderId });   // Why not here: an unknown id may name a position of another CoreGroup's thread
         throw new InvalidOperationException($"Server.OnFill: fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fill.OrderHeader.OrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, in an event of order {orderId.ClientOrderId}, must be of that order, and it one this server holds or one made before it started on a position it restored; it is not booked and the algo is stopped on its position: correct the position by hand and find out why before resuming");
     }
 
@@ -326,8 +326,12 @@ public class Server : IDisposable
             }
             case (byte)ControlType.PositionRows when isInjected:   // Why only then: no client may move a position's order rows
             {
-                ref readonly ControlPositionRows controlPositionRows = ref MemoryMarshal.AsRef<ControlPositionRows>(rdst);
-                OnControlPositionRows(in controlPositionRows);
+                _serverContext.SetOrderRows(in MemoryMarshal.AsRef<ControlPositionRows>(rdst));
+                break;
+            }
+            case (byte)ControlType.FillRefused when isInjected:
+            {
+                StopAlgosSharingLeg(MemoryMarshal.AsRef<ControlFillRefused>(rdst).OrderId);
                 break;
             }
             case (byte)ControlType.SessionClosed when isInjected:
@@ -440,55 +444,33 @@ public class Server : IDisposable
     }
 
     // CoreGroup thread only (ReadExecution, Reject): the position row's writer alongside OnFill. A strategy position's switch is its
-    // own; a server position's (a server workspace's) is the master switch, which every algo on the instrument also needs Live. A spread has
-    // no switch: setting it sets its legs', and every spread of the book that trades one of them follows (see Spec.md "Algo stop").
+    // own; a server position's (a server workspace's) is the master switch, which every algo on the instrument also needs Live. A spread's
+    // is its own too, apart from its legs' (see Spec.md "Algo stop").
     public void OnControlAlgoStatus(OrderId orderId, AlgoStatus algoStatus, bool shouldCancelAlgoOrders = false)
     {
-        // Step 1: the outright's own switch, or each of the spread's legs'
+        // On record when it changed, as a fill's rows are
+        if (_serverContext.TrySetAlgoStatus(orderId, algoStatus))
+            WriteToRecord(orderId, in _serverContext.GetPositionHeader(orderId).GetRef());
+        if (shouldCancelAlgoOrders)
+            CancelAlgoOrders(orderId);
+    }
+
+    // A fill that cannot be right makes the position wrong in every contract it trades: the algo stops, its orders cancelled, on each position
+    // of the same book that trades one of them, a spread's legs and an outright's spreads included (see Spec.md "Algo stop"). CoreGroup thread only.
+    private void StopAlgosSharingLeg(OrderId orderId)
+    {
         ref readonly PositionHeader positionHeader = ref _serverContext.GetPositionHeader(orderId).GetReadonlyRef();
         Instrument instrument = _serverContext.GetInstrument(positionHeader.InstrumentId);
-        for (int legIndex = 0; legIndex < instrument.Legs.Length; legIndex++)
-        {
-            OrderId legOrderId = instrument.IsLegged ? orderId.NewLegOrderId(positionHeader.LegPositionIds[legIndex]) : orderId;
-            SetAlgoStatus(legOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged);
-        }
-
-        // Step 2: every spread of the same book that trades one of them, from its legs. Why the fence: a spread made meanwhile is either
-        // counted here or sees the legs just written (IsAlgoStatusStale has the other one)
-        Interlocked.MemoryBarrier();
         ref readonly ServerHeader serverHeader = ref _serverContext.ServerHeader.GetReadonlyRef();
         int positionsCount = orderId.IsServerPosition ? serverHeader.ServerPositionsCount : serverHeader.StrategyPositionsCount;
         for (int positionId = 0; positionId < positionsCount; positionId++)
         {
-            OrderId spreadOrderId = orderId with { PositionId = positionId };
-            ref readonly PositionHeader spreadPositionHeader = ref _serverContext.GetPositionHeader(spreadOrderId).GetReadonlyRef();
-            if (!spreadPositionHeader.IsAllocated || spreadPositionHeader.StrategyId != positionHeader.StrategyId)
-                continue;
-            Instrument spreadInstrument = _serverContext.GetInstrument(spreadPositionHeader.InstrumentId);
-            if (spreadInstrument.IsLegged && spreadInstrument.SharesLegWith(instrument))
-                SetAlgoStatus(spreadOrderId, algoStatus, shouldCancelAlgoOrders, isNamedByUser: !instrument.IsLegged || positionId == orderId.PositionId);
+            OrderId otherOrderId = orderId with { PositionId = positionId };
+            ref readonly PositionHeader otherPositionHeader = ref _serverContext.GetPositionHeader(otherOrderId).GetReadonlyRef();
+            bool isSameBook = otherPositionHeader.IsAllocated && otherPositionHeader.StrategyId == positionHeader.StrategyId;
+            if (isSameBook && _serverContext.GetInstrument(otherPositionHeader.InstrumentId).SharesLegWith(instrument))
+                OnControlAlgoStatus(otherOrderId, AlgoStatus.Stopped, shouldCancelAlgoOrders: true);
         }
-    }
-
-    // What the admin thread found missing on a position it had just handed out: its block of order rows, or, on a spread, a click on a leg
-    // that came before the spread could be found. CoreGroup thread only.
-    private void OnControlPositionRows(in ControlPositionRows controlPositionRows)
-    {
-        if (controlPositionRows.OrderRowCount > 0)
-            _serverContext.SetOrderRows(in controlPositionRows);
-        AlgoStatus algoStatus = _serverContext.GetPositionHeader(controlPositionRows.OrderId).GetReadonlyRef().AlgoStatus;
-        SetAlgoStatus(controlPositionRows.OrderId, algoStatus, shouldCancelAlgoOrders: false, isNamedByUser: false);   // an outright keeps its own, a spread takes its legs'
-    }
-
-    // One row's status, on record when it changed, as a fill's rows are. Its orders are cancelled when it changed or the user named it. Why not
-    // always: Stop All names every row, and each leg's orders would be cancelled again for every spread on it.
-    private void SetAlgoStatus(OrderId orderId, AlgoStatus algoStatus, bool shouldCancelAlgoOrders, bool isNamedByUser)
-    {
-        bool isChanged = _serverContext.TrySetAlgoStatus(orderId, algoStatus);
-        if (isChanged)
-            WriteToRecord(orderId, in _serverContext.GetPositionHeader(orderId).GetRef());
-        if (shouldCancelAlgoOrders && (isChanged || isNamedByUser))
-            CancelAlgoOrders(orderId);
     }
 
     // CoreGroup thread only: the position rows' writer, as OnFill. Moves part of one book's position into another as Transfer fills at
@@ -661,9 +643,8 @@ public class Server : IDisposable
                 continue;
             OrderId orderId = new() { PositionId = strategyPositionId };
 
-            // Step 2: its switch and its position order, if they are on; a spread has no switch: its legs' turn it
-            bool isSpread = _serverContext.GetInstrument(positionHeader.InstrumentId).IsLegged;
-            if (!isSpread && positionHeader.AlgoStatus != ServerContext.AdmittedAlgoStatus)
+            // Step 2: its switch and its position order, if they are on
+            if (positionHeader.AlgoStatus != ServerContext.AdmittedAlgoStatus)
                 Inject(orderId, new ControlAlgoStatus() { OrderId = orderId, AlgoStatus = ServerContext.AdmittedAlgoStatus });
             if (_serverContext.GetPositionOrderTarget(strategyPositionId).GetReadonlyRef().PositionOrderTargetStatus == OrderStateStatus.Active)
                 Inject(orderId, new PositionOrderTarget() { OrderHeader = new() { OrderId = orderId }, PositionOrderTargetStatus = OrderStateStatus.Done });
@@ -965,8 +946,8 @@ public class Server : IDisposable
         allocatePosition.ServerPositionId = positionHeader.ServerPositionId;
         allocatePosition.OrderRowStart = hasNewOrderRows ? _newOrderRowStart : positionHeader.OrderRowStart;
         allocatePosition.OrderRowCount = hasNewOrderRows ? allocatePosition.OrderRowCount : positionHeader.OrderRowCount;
-        if (hasNewOrderRows || _serverContext.IsAlgoStatusStale(in positionHeader))
-            Inject(allocatePosition.NewOrderId(), new ControlPositionRows() { OrderId = allocatePosition.NewOrderId(), OrderRowStart = _newOrderRowStart, OrderRowCount = hasNewOrderRows ? allocatePosition.OrderRowCount : 0 });
+        if (hasNewOrderRows)
+            Inject(allocatePosition.NewOrderId(), new ControlPositionRows() { OrderId = allocatePosition.NewOrderId(), OrderRowStart = _newOrderRowStart, OrderRowCount = allocatePosition.OrderRowCount });
         allocatePosition.InstrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
         allocatePosition.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
         allocatePosition.Symbol = instrumentHeader.Symbology.Symbol;
@@ -1083,12 +1064,12 @@ public class Server : IDisposable
             OnLateFill(in fills[0], existingOrderState.OrderStateReason);
     }
 
-    // A fill of an order that had ended: booked right, but no exchange that keeps its order can send one, so the algo stops on its position, a
-    // spread's on its legs, until the operator has looked (see Spec.md "A fill after its order ended"). CoreGroup thread; may allocate.
+    // A fill of an order that had ended: booked right, but no exchange that keeps its order can send one, so the algo stops on every
+    // position that trades its contracts until the operator has looked (see Spec.md "A fill after its order ended"). CoreGroup thread; may allocate.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void OnLateFill(in Fill fill, OrderStateReason orderStateReason)
     {
-        OnControlAlgoStatus(fill.OrderHeader.OrderId, AlgoStatus.Stopped, shouldCancelAlgoOrders: true);
+        StopAlgosSharingLeg(fill.OrderHeader.OrderId);
         string message = $"Server.OnLateFill: {_serverContext.GetInstrument(_serverContext.GetInstrumentId(fill.OrderHeader.OrderId)).Symbol} fill {fill.FillId} of {fill.Quantity} at {fill.Price}, order {fill.OrderHeader.OrderId.ClientOrderId}, traded {fill.OrderHeader.ExchangeTimestamp}, came after its order had ended ({orderStateReason}); it is booked and the algo is stopped on its position: find out why before resuming";
         Console.WriteLine(message);
         Alert?.Invoke(message);
@@ -1215,23 +1196,27 @@ public class Server : IDisposable
         _riskLayer.OnSessionClosed(controlSessionClosed.InstrumentId);
     }
 
-    // Moves one side of the price band; a deleted limit leaves that side unbounded
-    private static void OnPriceLimitUpdate(ref InstrumentState instrumentState, in PriceLimitUpdate priceLimitUpdate)
+    // Moves one side of the daily limits; a deleted limit leaves that side unbounded
+    private static void OnTickLimitUpdate(ref InstrumentState instrumentState, in TickLimitUpdate tickLimitUpdate)
     {
-        bool isUpperPriceLimit = priceLimitUpdate.Side == Side.Buy;
-        ref int ticksBound = ref isUpperPriceLimit ? ref instrumentState.UpperTicksBound : ref instrumentState.LowerTicksBound;
-        int unboundedTicks = isUpperPriceLimit ? int.MaxValue : int.MinValue;
-        Volatile.Write(ref ticksBound, priceLimitUpdate.StatisticHeader.IsDeleted ? unboundedTicks : priceLimitUpdate.Ticks);
+        bool isUpperTickLimit = tickLimitUpdate.Side == Side.Buy;
+        ref int ticksBound = ref isUpperTickLimit ? ref instrumentState.UpperTicksBound : ref instrumentState.LowerTicksBound;
+        int unboundedTicks = isUpperTickLimit ? int.MaxValue : int.MinValue;
+        Volatile.Write(ref ticksBound, tickLimitUpdate.StatisticHeader.IsDeleted ? unboundedTicks : tickLimitUpdate.Ticks);
     }
+
+    // Moves the width of the exchange's band around its reference; a source that gives zero has none (see Spec.md "Tick limits")
+    private static void OnTickBandWidthUpdate(ref InstrumentState instrumentState, in TickBandWidthUpdate tickBandWidthUpdate) =>
+        Volatile.Write(ref instrumentState.TickBandWidth, tickBandWidthUpdate.Ticks > 0 ? tickBandWidthUpdate.Ticks : int.MaxValue);
 
     // Moves the price grid when the tick says a new one; a day's restatement of the same grid changes nothing
     private static void OnTickSizeUpdate(ref InstrumentHeader instrumentHeader, in TickSizeUpdate tickSizeUpdate)
     {
         if (instrumentHeader.State.TickSize == tickSizeUpdate.TickSize)
             return;
-        // Why refused: a variable-tick instrument's grid is its rule's finest step and its rule's bands are counted in it (see Spec.md "Tick bands")
-        if (instrumentHeader.Definition.TickRuleType != TickRuleType.None)
-            throw new InvalidDataException($"Server.OnTickSizeUpdate: tick size {tickSizeUpdate.TickSize} for instrument {tickSizeUpdate.TickHeader.InstrumentId}, which is on tick rule {instrumentHeader.Definition.TickRuleType}, must not happen; the converter must not write one");
+        // Why refused: a variable-tick instrument's grid is its rule's finest step and its rule's bands are counted in it (see Spec.md "Tick size rules")
+        if (instrumentHeader.Definition.TickSizeRuleType != TickSizeRuleType.None)
+            throw new InvalidDataException($"Server.OnTickSizeUpdate: tick size {tickSizeUpdate.TickSize} for instrument {tickSizeUpdate.TickHeader.InstrumentId}, which is on tick size rule {instrumentHeader.Definition.TickSizeRuleType}, must not happen; the converter must not write one");
         instrumentHeader.State.SetTickSize(tickSizeUpdate.TickSize);
     }
 
@@ -1248,8 +1233,11 @@ public class Server : IDisposable
             case GenericTickType.TradingStatus:
                 OnTradingStatusUpdate(ref instrumentHeader.State, in tick.As<TradingStatusUpdate>());
                 break;
-            case GenericTickType.PriceLimit:
-                OnPriceLimitUpdate(ref instrumentHeader.State, in tick.As<PriceLimitUpdate>());
+            case GenericTickType.TickLimit:
+                OnTickLimitUpdate(ref instrumentHeader.State, in tick.As<TickLimitUpdate>());
+                break;
+            case GenericTickType.TickBandWidth:
+                OnTickBandWidthUpdate(ref instrumentHeader.State, in tick.As<TickBandWidthUpdate>());
                 break;
             case GenericTickType.ImpliedMatchingStatus:
                 Volatile.Write(ref instrumentHeader.State.IsImpliedMatching, tick.As<ImpliedMatchingStatusUpdate>().IsImpliedMatching);
