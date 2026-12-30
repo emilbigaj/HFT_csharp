@@ -4632,6 +4632,9 @@ volume on rows of its own (the user's).
   one takes its place. Only for legs of the spread's own product, as the band ("Tick limits").
 - **Units.** A leg's price counts times its weight and the ratio of the two `DisplayFactor`s: the calendars of ZQ, SR1, SR3, TBF3 and TI3 are quoted in basis points, their legs in percent.
 - **Between two of the spread's ticks** it trades at the worse one, a bid down and an offer up (euro, 9 of 9 recorded trades, 7 to 11 Dec 2026).
+- **Two buttons** (2026-12-30, the user's), both a link icon in the ladder's title bar. Blue, on by default, is the real implied volume: what the exchange is matching now. Orange, off by
+  default, is the illustrative: the same sum while the exchange is not matching it, so nobody can trade it. What comes through a spread is real while `IsImpliedMatching` is on both in the spread and in
+  the ladder's own instrument, else illustrative (`LadderWidget.IsShowingImplied`). Both kinds have the same dim rows. The buttons are saved with the layout; one saved before them opens with the defaults.
 - **An outright's ladder** (2026-12-30, the user's) shows what each calendar it is in makes with that calendar's other month
   (`Spread.AddImpliedMarketByPrice`), added up over the calendars listed on the server; no lot counts twice, since each has a
   different other month. Example, gold on 2026-11-05 at 16:18:05 UTC: Dec is bid 4,110.7 and Dec less Feb offered at -33.5, so Feb is

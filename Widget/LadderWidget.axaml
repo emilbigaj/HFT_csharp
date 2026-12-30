@@ -4,6 +4,19 @@
              xmlns:data="clr-namespace:Data;assembly=Data"
              x:Class="Widget.LadderWidget">
 
+	<UserControl.Resources>
+		<!-- The frame's title bar draws it, on the desk and on the phone -->
+		<StackPanel x:Key="TitleBarButtons" Orientation="Horizontal" Spacing="4">
+			<StackPanel.Styles>
+				<StyleInclude Source="avares://Widget/ButtonStyles.axaml"/>
+			</StackPanel.Styles>
+			<Button x:Name="RealImpliedButton" Classes="TitleBar" Padding="4" BorderThickness="1" ToolTip.Tip="Implied volume the exchange is matching now"
+					ToolTip.ShowDelay="1000" Click="OnRealImpliedClick"/>
+			<Button x:Name="IllustrativeImpliedButton" Classes="TitleBar" Padding="4" BorderThickness="1" ToolTip.Tip="Illustrative implied volume: the exchange is not matching it now, so it cannot be traded"
+					ToolTip.ShowDelay="1000" Click="OnIllustrativeImpliedClick"/>
+		</StackPanel>
+	</UserControl.Resources>
+
 	<UserControl.Styles>
 		<!-- Why: the Fluent ComboBox keeps a fixed 32 px column for its arrow and clips the symbol before it; the symbol may run to 18 px
 		     from the edge, the arrow 4 px from it -->

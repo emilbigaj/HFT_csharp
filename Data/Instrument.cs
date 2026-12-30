@@ -946,12 +946,12 @@ public sealed class Spread : Instrument
             bestAskTicks = Math.Min(CeilingToTicks(_impliedAskPrice), bestAskTicks);
     }
 
-    /// The book the exchange implies here from the legs' books: what an order would trade through them, price by price, each resting lot of a leg used once
-    /// (see Spec.md "Implied volume"). marketsByPrice are the legs' books, in the legs' order. Empty unless it matches implied prices here. Cold path (GUI).
+    /// The book the legs' books imply here: what an order would trade through them, price by price, each resting lot of a leg used once (see Spec.md
+    /// "Implied volume"). marketsByPrice are the legs' books, in the legs' order. Whether or not the exchange matches implied prices now; empty across products. Cold path (GUI).
     public MarketByPrice64 NewImpliedMarketByPrice(ReadOnlySpan<MarketByPrice64> marketsByPrice)
     {
         MarketByPrice64 _impliedMarketByPrice = new MarketByPrice64();
-        if (!HasImpliedPrices)
+        if (!_isOneProduct)
             return _impliedMarketByPrice;
         ImpliedPart[] impliedParts = new ImpliedPart[_legs.Length];
         for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
@@ -960,11 +960,11 @@ public sealed class Spread : Instrument
         return _impliedMarketByPrice;
     }
 
-    /// Adds to one month's implied book what the exchange makes there from this calendar and the other month: with March less May offered at 100 and May bid at
-    /// 440, March is bid at 540. marketsByPrice are this calendar's book and the other month's. Adds nothing unless it matches implied prices in both. Cold path (GUI).
+    /// Adds to one month's implied book what this calendar and the other month make there: with March less May offered at 100 and May bid at 440, March is bid at
+    /// 540. marketsByPrice are this calendar's book and the other month's. Whether or not the exchange matches implied prices now; nothing from a spread that is no calendar. Cold path (GUI).
     public void AddImpliedMarketByPrice(Instrument month, ReadOnlySpan<MarketByPrice64> marketsByPrice, ref MarketByPrice64 impliedMarketByPrice)
     {
-        if (!IsCalendar || !HasImpliedPrices || !month.Header.State.IsImpliedMatching)
+        if (!IsCalendar)
             return;
         int monthIndex = Array.IndexOf(LegInstruments, month);
         double monthPriceWeight = _legPriceWeights[monthIndex];

@@ -63,6 +63,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | C57 | The menus' icons are drawings; an IsFrontMonth column in Instrument Headers | NOTHING TO PORT (C# GUI) | none |
 | C58 | Strategies build against PRODUCTION in place of Staging (`Strategy.targets`) | NOTHING TO PORT (C# build files) | none |
 | C59 | Profit marked at the implied quote (`Position.ImpliedProfit`); implied volume on an outright's ladder; `Context.TryGetQuote` tries again while the row is being written | Only `Context.TryGetQuote`, ported on `position-ids`; the rest is C# strategy library, GUI and simulator | none |
+| C60 | A ladder button for real and one for illustrative implied volume | NOTHING TO PORT (C# GUI) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

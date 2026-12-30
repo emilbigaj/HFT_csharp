@@ -36,10 +36,12 @@ public sealed class LadderWidgetState
 {
     public int InstrumentId { get; set; }
     public bool ShowMyOrders { get; set; } = true;
+    public bool ShowRealImplied { get; set; } = true;
+    public bool ShowIllustrativeImplied { get; set; }
 }
 
 /// A price ladder on one instrument: the server's book with my working orders beside their prices, its implied volume on rows of its own
-/// (see Spec.md "Implied volume"), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
+/// (see Spec.md "Implied volume"; a title-bar button for the real, one for the illustrative), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
 /// cancel and amend on right-click. Rows are built on a timer thread into one of two row caches and applied on the UI thread. Cold path (GUI).
 public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 {
@@ -51,12 +53,18 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     private static readonly IBrush s_tradingStatusHaltedBrush = new ImmutableSolidColorBrush(Palette.CriticalRed);
     private static readonly IBrush s_tradingStatusClosedBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
 
+    // The two implied buttons' colours: what can be traded, and what cannot
+    private static readonly IBrush s_realImpliedBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x2C, 0x5F, 0x8A));
+    private static readonly IBrush s_illustrativeImpliedBrush = new ImmutableSolidColorBrush(Palette.CautionOrange);
+
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
 
     public Instrument Instrument { get; private set; } = null!;
     private readonly ObservableCollection<Instrument> _pickerInstruments = new();   // the header picker's items: the primary client's instruments
     private bool _isShowingMyOrders = true;
+    private bool _isShowingRealImplied = true;       // the implied volume the exchange is matching now
+    private bool _isShowingIllustrativeImplied;      // the implied volume it is not matching now
     private bool _isAutoScrollPending;   // re-center once the rows overflow the view, then clear
     private int _shownMiddleRowIndex;    // the row of the market's middle in the rows on screen; UI thread only
 
@@ -77,6 +85,8 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
     public string Title { get; private set; } = "Ladder";
 
+    public object? TitleBarContent => Resources["TitleBarButtons"];
+
     public double DefaultWidth => 275;
     public double DefaultHeight => 575;
 
@@ -92,6 +102,9 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         _context = context ?? throw new ArgumentNullException(nameof(context));
         InitializeComponent();
         _refreshTimer = new WidgetRefreshTimer(nameof(LadderWidget), 100, Refresh, isStarted: false);
+        RealImpliedButton.Content = WidgetMenus.NewEmojiIcon("🔗");
+        IllustrativeImpliedButton.Content = WidgetMenus.NewEmojiIcon("🔗");
+        ShowImpliedButtons();
         LadderControl.RightClick += OnLadderRightClick;
         InstrumentPicker.ItemsSource = _pickerInstruments;
         FillInstrumentPicker();
@@ -148,6 +161,33 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         MenuItem showMyOrdersMenuItem = new() { Header = "Show My Orders", ToggleType = MenuItemToggleType.CheckBox, IsChecked = _isShowingMyOrders };
         showMyOrdersMenuItem.Click += (_, _) => _isShowingMyOrders = !_isShowingMyOrders;
         yield return showMyOrdersMenuItem;
+    }
+
+    // Each button shows or hides its implied volume, from the next refresh on
+    private void OnRealImpliedClick(object? sender, RoutedEventArgs e)
+    {
+        _isShowingRealImplied = !_isShowingRealImplied;
+        ShowImpliedButtons();
+    }
+
+    private void OnIllustrativeImpliedClick(object? sender, RoutedEventArgs e)
+    {
+        _isShowingIllustrativeImplied = !_isShowingIllustrativeImplied;
+        ShowImpliedButtons();
+    }
+
+    private void ShowImpliedButtons()
+    {
+        ShowToggle(RealImpliedButton, s_realImpliedBrush, _isShowingRealImplied);
+        ShowToggle(IllustrativeImpliedButton, s_illustrativeImpliedBrush, _isShowingIllustrativeImplied);
+    }
+
+    /// Draws a title-bar button that is on or off: filled with its colour, or its colour's outline round a faded icon.
+    private static void ShowToggle(Button button, IBrush brush, bool isOn)
+    {
+        button.BorderBrush = brush;
+        button.Background = isOn ? brush : Brushes.Transparent;
+        ((Control)button.Content!).Opacity = isOn ? 1 : 0.35;
     }
 
     /// Opens the title bar's menu on a right-click on the header.
@@ -299,20 +339,27 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    /// The book the exchange implies here, from the server's books: a spread's from its legs, a month's from each calendar it is in and that one's other month.
+    /// The implied book the two buttons ask for, from the server's books: a spread's from its legs, a month's from each calendar it is in and that one's other month.
     private MarketByPrice64 ReadImpliedMarketByPrice()
     {
         // Step 1: a spread, from its legs
         if (Instrument is Spread spread)
-            return spread.NewImpliedMarketByPrice(ReadMarketsByPrice(spread.LegInstruments));
+            return IsShowingImplied(spread) ? spread.NewImpliedMarketByPrice(ReadMarketsByPrice(spread.LegInstruments)) : new MarketByPrice64();
 
         // Step 2: an outright. Why no lot counts twice: each of its calendars has a different other month
         MarketByPrice64 _impliedMarketByPrice = new();
         ContextManager.ServerContext.BuildInstruments();
         foreach (Spread calendar in Instrument.Spreads)
-            calendar.AddImpliedMarketByPrice(Instrument, ReadMarketsByPrice([calendar, calendar.GetOtherLeg(Instrument)]), ref _impliedMarketByPrice);
+        {
+            if (IsShowingImplied(calendar))
+                calendar.AddImpliedMarketByPrice(Instrument, ReadMarketsByPrice([calendar, calendar.GetOtherLeg(Instrument)]), ref _impliedMarketByPrice);
+        }
         return _impliedMarketByPrice;
     }
+
+    /// Whether what this spread makes here is shown: it is real while the exchange matches implied prices both in the spread and here, else illustrative.
+    private bool IsShowingImplied(Spread spread) =>
+        Instrument.Header.State.IsImpliedMatching && spread.Header.State.IsImpliedMatching ? _isShowingRealImplied : _isShowingIllustrativeImplied;
 
     /// These instruments' books on the server, in their order; one not written yet reads as empty, and implies nothing.
     private static MarketByPrice64[] ReadMarketsByPrice(Instrument[] instruments)
@@ -400,9 +447,9 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     }
 
     public string? SaveStateJson() =>
-        Instrument == null ? null : Json.Serialize(new LadderWidgetState { InstrumentId = Instrument.InstrumentId, ShowMyOrders = _isShowingMyOrders });
+        Instrument == null ? null : Json.Serialize(new LadderWidgetState { InstrumentId = Instrument.InstrumentId, ShowMyOrders = _isShowingMyOrders, ShowRealImplied = _isShowingRealImplied, ShowIllustrativeImplied = _isShowingIllustrativeImplied });
 
-    /// Restores the instrument and the Show My Orders toggle. Why the catch: a layout that no longer parses or names an instrument no longer allocated must not stop the widget opening
+    /// Restores the instrument, the Show My Orders toggle and the two implied buttons. Why the catch: a layout that no longer parses or names an instrument no longer allocated must not stop the widget opening
     public void LoadStateJson(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -414,6 +461,9 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             {
                 SetInstrument(ladderWidgetState.InstrumentId);
                 _isShowingMyOrders = ladderWidgetState.ShowMyOrders;
+                _isShowingRealImplied = ladderWidgetState.ShowRealImplied;
+                _isShowingIllustrativeImplied = ladderWidgetState.ShowIllustrativeImplied;
+                ShowImpliedButtons();
             }
         }
         catch { }

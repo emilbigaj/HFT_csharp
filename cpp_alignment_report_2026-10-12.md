@@ -3235,6 +3235,8 @@ listed.
   **Corrected the same day (HFT_cpp found it):** one change is in code C++ also has. `Context.TryGetQuote` reads the server's row again
   while it is being written, up to 1,000 tries (`ReadTopOfBook`), where it returned false at once. Ported with `IsOneToOne` on C++'s
   branch `position-ids` (its report, section 68). The CME server calls neither, so it needs no rebuild.
+- **C60. 2026-12-30, the ladder has a button for the real and one for the illustrative implied volume** (C# GUI only):
+  `LadderWidget`. `Spread.NewImpliedMarketByPrice` and `AddImpliedMarketByPrice` no longer look at `IsImpliedMatching`; the ladder does.
 
 ---
 

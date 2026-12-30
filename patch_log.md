@@ -4,6 +4,13 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — The ladder has a button for real implied volume and one for illustrative
+
+- Two link icons in the ladder's title bar (the user's): blue shows the implied volume the exchange is matching now, on by default, as the ladder did before; orange shows the volume it is not matching now, which
+  nobody can trade, off by default. Saved with the layout. The check of `IsImpliedMatching` moved from `Spread` to the ladder.
+- C++: nothing to port (C60, GUI only).
+- Tested: 13 checks of the real widget off-screen: each button with matching on, off and on for one calendar only, an outright and a spread, a layout saved and opened, and one saved before the buttons.
+
 ## 2026-12-30 — Profit marked at the implied quote; an outright's ladder shows its implied volume
 
 - **Implied quote** (the user's): `Instrument.TryGetImpliedQuote(out ImpliedQuote)`, the tightest bid and offer there is for an instrument through its own book or any chain of the calendars and outrights
