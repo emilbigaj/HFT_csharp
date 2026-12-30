@@ -2011,22 +2011,24 @@ for `Bitset8` against the 64-bit one truncated) found 0 differences.
 
 ## One build for every strategy (2026-12-21)
 
-The strategy codebases build against the Staging snapshot (`Staging\Staging\bin\<Configuration>\net10.0`), never HFT's
-source, so work in progress in HFT cannot break them until Staging is rebuilt. Their build settings used to be a 50-line
+The strategy codebases build against the PRODUCTION snapshot (`PRODUCTION\PRODUCTION\bin\<Configuration>\net10.0`), never HFT's
+source, so work in progress in HFT cannot break them until PRODUCTION is rebuilt. Their build settings used to be a 50-line
 `HFT.targets` copied into every codebase (15 identical copies, one more with an extra line). Now:
-- `HFT\Strategy.targets` (in git) is that build: framework, AOT, GC settings, the Staging references and copies, and
-  `Bitset.props`. `Build.csproj` copies it into `Build\bin`; `Staging\HFT.targets` copies it and `Bitset.props` into
-  Staging's bin folder, so it is part of the snapshot and always matches the DLLs beside it (`StagingBin` is its own folder).
+- `HFT\Strategy.targets` (in git) is that build: framework, AOT, GC settings, the snapshot's references and copies, and
+  `Bitset.props`. `Build.csproj` copies it into `Build\bin`; `PRODUCTION\HFT.targets` copies it and `Bitset.props` into
+  PRODUCTION's bin folder, so it is part of the snapshot and always matches the DLLs beside it (`ProductionBin` is its own folder).
 - Each strategy codebase's `HFT.targets` is three lines importing
-  `..\Staging\Staging\bin\$(Configuration)\net10.0\Strategy.targets`; a codebase's own extras go below the import. Its
+  `..\PRODUCTION\PRODUCTION\bin\$(Configuration)\net10.0\Strategy.targets`; a codebase's own extras go below the import. Its
   projects still import `..\HFT.targets`.
-- Why not import `HFT\HFT.targets` from a strategy: it changes with HFT's working tree before Staging is rebuilt (an alias
-  naming `Bitset<ulong>` against an old Staging `Tools.dll` that has no such type breaks every strategy), and it builds and
+- Why not import `HFT\HFT.targets` from a strategy: it changes with HFT's working tree before PRODUCTION is rebuilt (an alias
+  naming `Bitset<ulong>` against an old PRODUCTION `Tools.dll` that has no such type breaks every strategy), and it builds and
   runs HFT's Generator.
-- A change to `Strategy.targets` reaches strategies at the next Staging build, with the DLLs. Converted 2026-12-21: the 13
+- A change to `Strategy.targets` reaches strategies at the next PRODUCTION build, with the DLLs. Converted 2026-12-21: the 13
   PRODUCTION folders (backups `HFT.targets.backup-2026-12-21` beside each). Not converted: Bitcoin, QueueConveyor and
   Template (same old copy), and the codebases on their own build (Features and the Markout ones link `HFT\Build` live;
   MarketMaking, Adrian, ProxyTest, Databento).
+- `PRODUCTION` took Staging's place on 2026-12-30 (the user): it copies the library as Staging did and adds `PRODUCTION.dll`, the code the strategies
+  share. A library change reaches them after `Build`, then `PRODUCTION`, are built.
 - PRODUCTION_Second's extra `System.Threading.ThreadPool.ThreadTimeoutMs = -1` was dropped: the GC monitor no longer uses a
   pool timer (see "The GC monitor runs on the Clock thread").
 
@@ -3500,8 +3502,8 @@ output, `.vs` and the `.backup` copies. One repo per folder because different se
 - **Only ever to a private repo:** the script asks GitHub before each push (`gh repo view --json visibility`) and refuses anything but
   `PRIVATE`. A refused or failed push does not undo the deploy; it prints the command to push later. A failed build leaves a commit
   with no tag. `gh` must be on the PATH and signed in (`gh auth login`).
-- **What a tag does not hold:** the HFT build it was linked against (`Staging`), and for Grains and Livestock the `PRODUCTION_SpreadLadder` project
-  they reference.
+- **What a tag does not hold:** what it was built against in `PRODUCTION`: the HFT library, and `PRODUCTION.dll`, the code the strategies share, which is
+  in no repository (2026-12-30).
 - Verified 2026-12-28 on a clone with a local remote, the build, rsync and ssh faked: changed source, unchanged source (a tag only), a public
   repo (GitHub's own answer) and a signed-out `gh` (both refused, nothing pushed), a failed build (box not touched).
 

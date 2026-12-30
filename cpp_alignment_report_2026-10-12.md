@@ -3225,6 +3225,8 @@ listed.
 - **C57. 2026-12-30, the menus' icons are drawings, and Instrument Headers has an IsFrontMonth column** (C# GUI only):
   `Widget/EmojiIcons.axaml`, `WidgetMenus.NewEmojiIcon`, `InstrumentHeadersWidget`. The column reads the future header's
   existing `IsFrontMonth`; nothing on a wire or in shared memory changes.
+- **C58. 2026-12-30, strategies build against the PRODUCTION snapshot in place of Staging** (C# build files only): `Strategy.targets`'
+  properties `ProductionBin` and `ProductionNativeDlls`. No code, layout or wire change.
 
 ---
 

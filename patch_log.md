@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — Strategies build against PRODUCTION; Staging is gone
+
+- The user replaced the Staging snapshot by `PRODUCTION\PRODUCTION\bin\<Configuration>\net10.0`: the library as `Build` last built it, and `PRODUCTION.dll`, the code the strategies share. A library change
+  reaches them after `Build`, then `PRODUCTION`, are built. `Strategy.targets`' two properties are now `ProductionBin` and `ProductionNativeDlls`; comments and Spec.md follow.
+- Bitcoin, QueueConveyor, Template and the Crypto research projects still name the Staging folder themselves and do not build until they are pointed at PRODUCTION.
+- C++: nothing to port (C58). Build files only.
+- Tested: `Build` and `PRODUCTION` build, Debug and Release; the strategy codebases resolve the library from PRODUCTION.
+
 ## 2026-12-30 — Menu icons are drawings; an IsFrontMonth column in Instrument Headers
 
 - **Menu icons.** The phone showed none of the menus' emoji (found by the user): they were text in a named emoji font, and Android gives its emoji font no name to ask for it by. Each is now a drawing in

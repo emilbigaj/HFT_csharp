@@ -1,8 +1,8 @@
 <Project>
 
-	<!-- The build every strategy codebase shares. Build.csproj copies this file into the HFT build output and Staging copies
-	     it into its bin folder, so each strategy's HFT.targets imports it from the Staging snapshot it builds against and
-	     gets the settings that belong to those DLLs. Edit it here, never in Staging or a strategy. -->
+	<!-- The build every strategy codebase shares. Build.csproj copies this file into the HFT build output and PRODUCTION copies
+	     it into its bin folder, so each strategy's HFT.targets imports it from the PRODUCTION snapshot it builds against and
+	     gets the settings that belong to those DLLs. Edit it here, never in PRODUCTION or a strategy. -->
 
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
@@ -11,10 +11,10 @@
 		<LangVersion>preview</LangVersion>
 		<Nullable>enable</Nullable>
 		<IsAotCompatible>true</IsAotCompatible>
-		<!-- This file sits in the Staging bin folder it describes, next to the DLLs -->
-		<StagingBin>$(MSBuildThisFileDirectory.TrimEnd('\'))</StagingBin>
+		<!-- The folder this file sits in, next to the DLLs: PRODUCTION's bin folder, or Build's when PRODUCTION itself is built -->
+		<ProductionBin>$(MSBuildThisFileDirectory.TrimEnd('\'))</ProductionBin>
 		<!-- Native (non-.NET) libraries shipped by Avalonia: copy to output, never reference -->
-		<StagingNativeDlls>$(StagingBin)\av_libglesv2.dll;$(StagingBin)\libHarfBuzzSharp.dll;$(StagingBin)\libSkiaSharp.dll</StagingNativeDlls>
+		<ProductionNativeDlls>$(ProductionBin)\av_libglesv2.dll;$(ProductionBin)\libHarfBuzzSharp.dll;$(ProductionBin)\libSkiaSharp.dll</ProductionNativeDlls>
 	</PropertyGroup>
 
 	<!-- Deploy build: `dotnet publish <project> -c Release -r win-x64` produces the native exe.
@@ -40,12 +40,12 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<Reference Include="$(StagingBin)\*.dll" Exclude="$(StagingNativeDlls)" />
-		<None Include="$(StagingBin)\*.dll">
+		<Reference Include="$(ProductionBin)\*.dll" Exclude="$(ProductionNativeDlls)" />
+		<None Include="$(ProductionBin)\*.dll">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<Visible>false</Visible>
 		</None>
-		<None Include="$(StagingBin)\Logging.*" Exclude="$(StagingBin)\Logging.dll">
+		<None Include="$(ProductionBin)\Logging.*" Exclude="$(ProductionBin)\Logging.dll">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<Visible>false</Visible>
 		</None>
