@@ -3227,6 +3227,11 @@ listed.
   existing `IsFrontMonth`; nothing on a wire or in shared memory changes.
 - **C58. 2026-12-30, strategies build against the PRODUCTION snapshot in place of Staging** (C# build files only): `Strategy.targets`'
   properties `ProductionBin` and `ProductionNativeDlls`. No code, layout or wire change.
+- **C59. 2026-12-30, profit is marked at the implied quote, and an outright's ladder shows its implied volume** (C# strategy library
+  and GUI only): `Instrument.Spreads`, `Instrument.TryGetImpliedQuote`, `ImpliedQuote`, `Position.ImpliedProfit`,
+  `Spread.AddImpliedMarketByPrice`. They read the books and `IsImpliedMatching` as they are; nothing on a wire or in shared memory
+  changes. `LeggedHeader.IsOneToOne()` is the check C++'s `Client` already makes, given a name. The C# simulator books a spread fill's
+  legs at the implied quote; the CME server books the leg prices CME sends, as before.
 
 ---
 

@@ -469,6 +469,9 @@ public struct LeggedHeader
     [JsonIgnore]   // derived view over Leg0..Leg5 — the leg fields are the serialized payload
     public Span<LegHeader> Legs => MemoryMarshal.CreateSpan(ref Leg0, Math.Clamp(LegCount, 0, 6));
 
+    // Two legs, one bought for each one sold: the only shape a client may trade (see Spec.md "Spreads must be two-leg +1/-1 calendars"). Why a method: a property would go into the JSON.
+    public readonly bool IsOneToOne() => LegCount == 2 && Math.Abs(Leg0.Weight) == 1 && Leg0.Weight == -Leg1.Weight;
+
     // Legs reference sibling headers by id; the context hooks this.
     public static Func<int, InstrumentHeader>? GetLegHeader;
 
@@ -628,6 +631,36 @@ public abstract class Instrument
         bool isQuotable = Header.State.TradingStatus == TradingStatus.Open && marketByPrice.BidsCount > 0 && marketByPrice.AsksCount > 0;
         quote = isQuotable ? new Quote(marketByPrice.BestBid, marketByPrice.BestAsk, TickSize) : default;
         return isQuotable;
+    }
+
+    // The best level of each side of this book by itself: quantity 0 on an empty side, and on both while the instrument is not open.
+    public Quote GetTopOfBook(in MarketByPrice64 marketByPrice)
+    {
+        ref MarketByPrice64 book = ref Unsafe.AsRef(in marketByPrice);   // Why: the book's getters are not readonly, so each call through in would copy it whole
+        bool isOpen = Header.State.TradingStatus == TradingStatus.Open;
+        return new Quote(isOpen && book.BidsCount > 0 ? book.BestBid : default, isOpen && book.AsksCount > 0 ? book.BestAsk : default, TickSize);
+    }
+
+    // Every spread built in this process that this instrument is a leg of: a spread adds itself as it is built, which is when it is first
+    // subscribed. Replaced whole, never edited: a timer may be reading it.
+    public Spread[] Spreads { get; private set; } = [];
+    internal void AddSpread(Spread spread) => Spreads = [.. Spreads, spread];
+
+    private static readonly Func<Instrument, Quote> s_getOwnTopOfBook = instrument => instrument.GetTopOfBook(in instrument._marketByPrice);
+    private ImpliedNetwork? _impliedNetwork;   // the books its implied quote comes from: built when first asked for, and again once there are more spreads
+
+    /// The tightest bid and offer there is for this instrument in this process's own books: its own, or what any chain of the calendars and
+    /// outrights it is linked to makes, whichever is better, and whether or not the exchange matches implied prices now (see Spec.md "Implied
+    /// quote"). False when a side has neither. Feed thread, or a timer. No allocation but the first time, and the first after a new spread.
+    public bool TryGetImpliedQuote(out ImpliedQuote impliedQuote) => TryGetImpliedQuote(s_getOwnTopOfBook, out impliedQuote);
+
+    /// The same from the books getTopOfBook reads: a GUI's are the server's.
+    public bool TryGetImpliedQuote(Func<Instrument, Quote> getTopOfBook, out ImpliedQuote impliedQuote)
+    {
+        int spreadsCount = Spread.Count;   // Why read first: one added while the network is built makes it out of date again
+        if (_impliedNetwork is not ImpliedNetwork impliedNetwork || impliedNetwork.SpreadsCount != spreadsCount)
+            _impliedNetwork = impliedNetwork = new ImpliedNetwork(this, spreadsCount);
+        return impliedNetwork.TryGetQuote(getTopOfBook, out impliedQuote);
     }
 
     public Symbology Symbology { get; }
@@ -840,6 +873,11 @@ public sealed class Spread : Instrument
     public Instrument Long => LegInstruments[Array.FindIndex(_legs, leg => leg.Weight > 0)];    // a two-leg spread's bought leg
     public Instrument Short => LegInstruments[Array.FindIndex(_legs, leg => leg.Weight < 0)];   // its sold leg
 
+    public bool IsCalendar { get; }               // two months of one product, one for one: it is worth its long month less its short one
+
+    /// The other of a two-leg spread's legs.
+    public Instrument GetOtherLeg(Instrument legInstrument) => LegInstruments[0] == legInstrument ? LegInstruments[1] : LegInstruments[0];
+
     private readonly bool _isOneProduct;          // every leg is of the spread's own product: a calendar, a butterfly
     private readonly double[] _legPriceWeights;   // in the legs' order: what a leg's price adds to the spread's, its weight times the ratio of their price units: an interest-rate calendar is in basis points, its legs in percent
 
@@ -862,7 +900,17 @@ public sealed class Spread : Instrument
             _legPriceWeights[legIndex] = legHeaders[legIndex].Weight * Definition.DisplayFactor / legInstruments[legIndex].Definition.DisplayFactor;
         }
         _isOneProduct = Array.TrueForAll(legInstruments, legInstrument => legInstrument.Definition.Root == Definition.Root);
+        IsCalendar = _isOneProduct && leggedHeader.IsOneToOne();
+
+        // Step 2: its legs know it from here on, and then the count says so. Why last: a timer can read them at once
+        foreach (Instrument legInstrument in legInstruments)
+            legInstrument.AddSpread(this);
+        Interlocked.Increment(ref s_count);
     }
+
+    /// How many spreads this process has built.
+    internal static int Count => Volatile.Read(ref s_count);
+    private static int s_count;
 
     /// On each side the better of its own book's price and the one its legs' books imply, while the exchange matches implied prices here: its own book
     /// can be far wider than what trades.
@@ -899,65 +947,90 @@ public sealed class Spread : Instrument
     }
 
     /// The book the exchange implies here from the legs' books: what an order would trade through them, price by price, each resting lot of a leg used once
-    /// (see Spec.md "Implied volume"). marketsByPrice are the legs' books, in the legs' order. Empty unless it matches implied prices here. Cold path (GUI): no allocation.
+    /// (see Spec.md "Implied volume"). marketsByPrice are the legs' books, in the legs' order. Empty unless it matches implied prices here. Cold path (GUI).
     public MarketByPrice64 NewImpliedMarketByPrice(ReadOnlySpan<MarketByPrice64> marketsByPrice)
     {
         MarketByPrice64 _impliedMarketByPrice = new MarketByPrice64();
         if (!HasImpliedPrices)
             return _impliedMarketByPrice;
-        FillImpliedSide(marketsByPrice, ref _impliedMarketByPrice.Bids);
-        FillImpliedSide(marketsByPrice, ref _impliedMarketByPrice.Asks);
+        ImpliedPart[] impliedParts = new ImpliedPart[_legs.Length];
+        for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
+            impliedParts[legIndex] = new ImpliedPart(LegInstruments[legIndex], _legs[legIndex].Weight, _legPriceWeights[legIndex]);
+        AddImplied(this, impliedParts, marketsByPrice, ref _impliedMarketByPrice);
         return _impliedMarketByPrice;
     }
 
-    // One side of the implied book, best price first, until a leg's book runs out or the price leaves the side's window.
-    private void FillImpliedSide(ReadOnlySpan<MarketByPrice64> marketsByPrice, ref SideByPrice64 impliedSide)
+    /// Adds to one month's implied book what the exchange makes there from this calendar and the other month: with March less May offered at 100 and May bid at
+    /// 440, March is bid at 540. marketsByPrice are this calendar's book and the other month's. Adds nothing unless it matches implied prices in both. Cold path (GUI).
+    public void AddImpliedMarketByPrice(Instrument month, ReadOnlySpan<MarketByPrice64> marketsByPrice, ref MarketByPrice64 impliedMarketByPrice)
     {
-        // Step 1: where each leg stands: its best level, and later the lots left at the one it has reached
-        Span<Level> legLevels = stackalloc Level[_legs.Length];
-        Span<int> legLevelIndexes = stackalloc int[_legs.Length];
-        legLevelIndexes.Clear();
-        for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
+        if (!IsCalendar || !HasImpliedPrices || !month.Header.State.IsImpliedMatching)
+            return;
+        int monthIndex = Array.IndexOf(LegInstruments, month);
+        double monthPriceWeight = _legPriceWeights[monthIndex];
+        double otherMonthPriceWeight = _legPriceWeights[1 - monthIndex];
+        AddImplied(month, [new ImpliedPart(this, _legs[monthIndex].Weight, 1 / monthPriceWeight), new ImpliedPart(GetOtherLeg(month), 1, -otherMonthPriceWeight / monthPriceWeight)], marketsByPrice, ref impliedMarketByPrice);
+    }
+
+    // One of the instruments that together make another at an implied price: how many of it for one (negative: sold), and what its price adds, in the other's unit.
+    private readonly record struct ImpliedPart(Instrument Instrument, int Weight, double PriceWeight);
+
+    // Both sides of what the parts make of impliedInstrument, added to its implied book.
+    private static void AddImplied(Instrument impliedInstrument, ReadOnlySpan<ImpliedPart> impliedParts, ReadOnlySpan<MarketByPrice64> marketsByPrice, ref MarketByPrice64 impliedMarketByPrice)
+    {
+        AddImpliedSide(impliedInstrument, impliedParts, marketsByPrice, ref impliedMarketByPrice.Bids);
+        AddImpliedSide(impliedInstrument, impliedParts, marketsByPrice, ref impliedMarketByPrice.Asks);
+    }
+
+    // One side of it, best price first, until a part's book runs out or the price leaves the side's window.
+    private static void AddImpliedSide(Instrument impliedInstrument, ReadOnlySpan<ImpliedPart> impliedParts, ReadOnlySpan<MarketByPrice64> marketsByPrice, ref SideByPrice64 impliedSide)
+    {
+        // Step 1: where each part stands: its best level, and later the lots left at the one it has reached
+        Span<Level> partLevels = stackalloc Level[impliedParts.Length];
+        Span<int> partLevelIndexes = stackalloc int[impliedParts.Length];
+        partLevelIndexes.Clear();
+        for (int partIndex = 0; partIndex < impliedParts.Length; partIndex++)
         {
-            if (!TryGetLegLevel(impliedSide.Side, legIndex, in marketsByPrice[legIndex], levelIndex: 0, out legLevels[legIndex]))
+            if (!TryGetPartLevel(impliedSide.Side, impliedParts[partIndex].Weight, in marketsByPrice[partIndex], levelIndex: 0, out partLevels[partIndex]))
                 return;
         }
 
         while (true)
         {
-            // Step 2: how many spreads the lots there make, and their price
+            // Step 2: how many the lots there make, and their price
             int _quantity = int.MaxValue;
             double _price = 0;
-            for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
+            for (int partIndex = 0; partIndex < impliedParts.Length; partIndex++)
             {
-                _quantity = Math.Min(legLevels[legIndex].Quantity / Math.Abs(_legs[legIndex].Weight), _quantity);
-                _price += _legPriceWeights[legIndex] * LegInstruments[legIndex].TicksToPrice(legLevels[legIndex].Ticks);
+                ImpliedPart impliedPart = impliedParts[partIndex];
+                _quantity = Math.Min(partLevels[partIndex].Quantity / Math.Abs(impliedPart.Weight), _quantity);
+                _price += impliedPart.PriceWeight * impliedPart.Instrument.TicksToPrice(partLevels[partIndex].Ticks);
             }
 
             // Step 3: they join the implied lots at that price; between two ticks the exchange trades them at the worse one, a bid down and an offer up
-            int ticks = impliedSide.Side == Side.Buy ? FloorToTicks(_price) : CeilingToTicks(_price);
+            int ticks = impliedSide.Side == Side.Buy ? impliedInstrument.FloorToTicks(_price) : impliedInstrument.CeilingToTicks(_price);
             if (_quantity > 0 && !impliedSide.TrySetQuantity(ticks, impliedSide.GetQuantity(ticks) + _quantity, out _))
                 return;
 
-            // Step 4: a leg with too few lots left for another spread goes to its next level
-            for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
+            // Step 4: a part with too few lots left for another one goes to its next level
+            for (int partIndex = 0; partIndex < impliedParts.Length; partIndex++)
             {
-                int absWeight = Math.Abs(_legs[legIndex].Weight);
-                legLevels[legIndex].Quantity -= _quantity * absWeight;
-                bool isLevelUsedUp = legLevels[legIndex].Quantity < absWeight;
-                if (isLevelUsedUp && !TryGetLegLevel(impliedSide.Side, legIndex, in marketsByPrice[legIndex], ++legLevelIndexes[legIndex], out legLevels[legIndex]))
+                int absWeight = Math.Abs(impliedParts[partIndex].Weight);
+                partLevels[partIndex].Quantity -= _quantity * absWeight;
+                bool isLevelUsedUp = partLevels[partIndex].Quantity < absWeight;
+                if (isLevelUsedUp && !TryGetPartLevel(impliedSide.Side, impliedParts[partIndex].Weight, in marketsByPrice[partIndex], ++partLevelIndexes[partIndex], out partLevels[partIndex]))
                     return;
             }
         }
     }
 
-    // The level a leg trades at for this side of the spread: a bid here sells a bought leg to its bids and buys a sold leg from its offers. False past its last one.
-    private bool TryGetLegLevel(Side impliedSide, int legIndex, in MarketByPrice64 marketByPrice, int levelIndex, out Level legLevel)
+    // The level a part trades at for this side: an implied bid sells a bought part to its bids and buys a sold part from its offers. False past its last one.
+    private static bool TryGetPartLevel(Side impliedSide, int partWeight, in MarketByPrice64 marketByPrice, int levelIndex, out Level partLevel)
     {
-        bool isLegBought = _legs[legIndex].Weight > 0;
-        SideByPrice64 legSide = isLegBought == (impliedSide == Side.Buy) ? marketByPrice.Bids : marketByPrice.Asks;
-        bool hasLevel = levelIndex < legSide.Count;
-        legLevel = hasLevel ? legSide[levelIndex] : default;
+        bool isPartBought = partWeight > 0;
+        SideByPrice64 partSide = isPartBought == (impliedSide == Side.Buy) ? marketByPrice.Bids : marketByPrice.Asks;
+        bool hasLevel = levelIndex < partSide.Count;
+        partLevel = hasLevel ? partSide[levelIndex] : default;
         return hasLevel;
     }
 

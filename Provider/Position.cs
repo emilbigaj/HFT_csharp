@@ -82,6 +82,21 @@ public sealed class Position
         }
     }
 
+    // Profit marked at the tightest quote there is, through the spreads too, where Profit marks at the instrument's own book: a far month's can
+    // be empty while its spreads trade (see Spec.md "Implied quote"). What the profit series and the GUI show. Cold path: it reads every linked
+    // book. Why for a flat position too: the first pass then builds every network, none in the middle of trading.
+    public Profit ImpliedProfit
+    {
+        get
+        {
+            Profit profit = Profit;
+            if (!_context.TryGetImpliedQuote(Instrument.InstrumentId, out ImpliedQuote impliedQuote))
+                return profit;
+            double floating = Instrument.GetProfit(profit.AvgPrice, impliedQuote.MidPrice, profit.Quantity);
+            return profit with { Total = floating + profit.Realized, Floating = floating, MidPrice = impliedQuote.MidPrice };
+        }
+    }
+
     public event PositionHeaderHandler? PositionChanged;
     private PositionHeader _lastPositionHeader;
 

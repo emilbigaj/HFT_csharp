@@ -1459,6 +1459,7 @@ public class ServerSimulator
     private const int ServerCoreGroupId = 1; // the single trading CoreGroup all sim instruments use
 
     public ExchangeSimulator ExchangeSimulator { get; }
+    private readonly Func<Instrument, Quote> _getTopOfBook;   // reads the simulated exchange's own books, for an implied quote
 
     public ServerSimulator(FileSystemPath serverName, bool startLogginServer = false)
     {
@@ -1489,6 +1490,7 @@ public class ServerSimulator
         _server = new Server(in serverHeader);
 
         ExchangeSimulator = new ExchangeSimulator(this);
+        _getTopOfBook = instrument => instrument.GetTopOfBook(in ExchangeSimulator.GetInstrument(instrument.InstrumentId).MarketByPrice64);
 
         _marketData = new DelayChannel(ServerHeader.InstrumentIdsCapacity);
         _execution = new DelayChannel(ServerHeader.InstrumentIdsCapacity);
@@ -1625,21 +1627,25 @@ public class ServerSimulator
         {
             ReadOnlySpan<InstrumentLeg> legs = instrument.Legs;
 
-            // Anchor legs 1..N-1 at their own market mid (tick-aligned prices); derive leg 0 EXACTLY
+            // Anchor legs 1..N-1 at their market mid (tick-aligned prices), through the spreads too: a far
+            // month's own book can be empty (see Spec.md "Implied quote"). Derive leg 0 EXACTLY
             // so Σ wᵢ·legPriceᵢ reproduces the traded spread price. The derived price is often finer
             // than the leg's trading grid — that is why Fill carries a price, not ticks.
+            ServerContext.BuildInstruments();
             Span<double> legPrices = stackalloc double[legs.Length];
             double residual = instrument.TicksToPrice(ticks);
-            for (int i = 1; i < legs.Length; i++)
+            for (int legIndex = 1; legIndex < legs.Length; legIndex++)
             {
-                Instrument anchorLeg = ServerContext.GetInstrument(legs[i].InstrumentId);
-                legPrices[i] = anchorLeg.RoundPrice(ExchangeSimulator.GetInstrument(legs[i].InstrumentId).GetQuote().MidPrice);
-                residual -= legs[i].Weight * legPrices[i];
+                Instrument anchorLeg = ServerContext.GetInstrument(legs[legIndex].InstrumentId);
+                bool isQuoted = anchorLeg.TryGetImpliedQuote(_getTopOfBook, out ImpliedQuote impliedQuote);
+                double midPrice = isQuoted ? impliedQuote.MidPrice : ExchangeSimulator.GetInstrument(anchorLeg.InstrumentId).GetQuote().MidPrice;   // linked to nothing quoted: its own book, whatever it shows
+                legPrices[legIndex] = anchorLeg.RoundPrice(midPrice);
+                residual -= legs[legIndex].Weight * legPrices[legIndex];
             }
             legPrices[0] = residual / legs[0].Weight;
 
-            for (int i = 0; i < legs.Length; i++)
-                emplaceFill(ref fills[1 + i], orderId.NewLegOrderId(positionHeader.LegPositionIds[i]), legPrices[i], quantity * legs[i].Weight);
+            for (int legIndex = 0; legIndex < legs.Length; legIndex++)
+                emplaceFill(ref fills[1 + legIndex], orderId.NewLegOrderId(positionHeader.LegPositionIds[legIndex]), legPrices[legIndex], quantity * legs[legIndex].Weight);
         }
     }
 

@@ -452,7 +452,7 @@ public abstract class Client
         {
             LeggedHeader leggedHeader = Context.GetInstrumentHeader(instrumendHeaderId).GetReadonlyRef().AsLegged();
             // Only a two-leg +1/-1 calendar is modelled (Spread builds its risk legs that way); refused here so the request never reaches the server.
-            if (leggedHeader.LegCount != 2 || Math.Abs(leggedHeader.Legs[0].Weight) != 1 || leggedHeader.Legs[0].Weight != -leggedHeader.Legs[1].Weight)
+            if (!leggedHeader.IsOneToOne())
                 throw new NotImplementedException($"Spread {instrumendHeaderId}: only a two-leg +1/-1 calendar is supported");
             foreach (ref readonly LegHeader legHeader in leggedHeader.Legs)
                 GetInstrument(legHeader.InstrumentHeaderId);

@@ -228,7 +228,7 @@ position was found by client id × instrument id. The design's ten points were a
 - **Floating PnL sits beside PnL (ladder 2026-11-16, Positions 2026-11-17).** The ladder header's second row is three columns: `Pos:`,
   `PnL:` and `Flt:`. `PnL:` stays `Profit.Total` (floating plus realized); `Flt:` is `Profit.Floating`, the open position
   revalued at the mid, which is the figure a trader watches while a position is on and the one that moves with the book
-  the ladder is already showing. Both come from the single `Position.Profit` the refresh pass already reads, so no row,
+  the ladder is already showing. Both come from the single `Position.ImpliedProfit` (see "Implied quote") the refresh pass already reads, so no row,
   timer or thread is added, and both are written by `Widgets.ShowProfit`, which is where every profit figure on the
   screen gets its two decimals and its colour. The position column
   is narrowed to `4*` against the money columns' `5*`: a position is a handful of digits where either money figure may run
@@ -2169,15 +2169,19 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   the row's sequence bump); every other process reads it through its own `Context` (`GetMarketByPrice64`,
   `TryReadMarketByPrice64` for a whole copy): the GUI's ladders and Send Order, each strategy's starting snapshot, and the
   Mirror, which copies it to a remote desk. A GUI's (and the server's) positions mark P&L to it through
-  `Context.TryGetQuote(instrumentId)`, which reads the best bid and ask in place between two reads of the row's sequence,
-  copying nothing, and returns false rather than spin when the row is mid-write (the caller asks again next refresh).
+  `Context.TryGetImpliedQuote(instrumentId)` (see "Implied quote"), which reads each best bid and ask in place between two reads
+  of the row's sequence, copying nothing. A row being written is tried again, up to 1,000 times (tens of microseconds; a write
+  takes under one), never for ever: a writer that died mid-write leaves the row odd for good. Until 2026-12-30 one try was all, and
+  a busy book's open position showed `NaN` for that refresh: 0.4 to 0.5% of reads of GC Dec26 in a running backtest (33,000 to
+  40,000 writes a second), 0.02% of Feb27; since then none in 199,000 reads.
 - **A strategy's own book** is a plain `MarketByPrice64` field of each `Instrument` (`Instrument.MarketByPrice`). The
   process's feed (since 2026-12-03 one per process, see "One feed per process"; before, each Client) fills it on the feed
   thread: the server's book as the snapshot when the instrument is first subscribed, then every
   delta, update, snapshot and trade from the feed (a trade takes its lots off, see "A trade moves the book"). Only that thread reads it (the algo's quotes, `Position.TryGetQuote`, the
   queue estimate, and the strategy's own P&L), so it takes no sequence bumps. In a process with no feed (the server, a
   GUI) the field stays empty and nothing reads it.
-- **Which book a quote comes from** is the context's to decide (`Context.TryGetQuote`, which `Position.Profit` marks to):
+- **Which book a quote comes from** is the context's to decide (`Context.TryGetQuote`, which `Position.Profit` marks to, and
+  `Context.TryGetImpliedQuote`, which `Position.ImpliedProfit` marks to):
   a context open for writing, which only a strategy's own process has, gives its instrument's own book; any other (a GUI,
   the server) the server's. So a strategy never reads the server's book for P&L, and a GUI's P&L, on the box or a remote
   desk, is the server's.
@@ -2225,7 +2229,7 @@ under NativeAOT. The C++ server is a port of this type and needs the same change
   settlement that arrives during the seeding is therefore treated as having arrived before it, as one that arrived a
   moment earlier already was; the order gates read the instrument header's status, not the ring.
 - **The readers of the server's book.** The lock is now held for the ring write as well, so a reader that copies the row
-  (`Read`) waits a little longer and `Context.TryGetQuote` returns false a little more often.
+  (`Read`) waits a little longer, and so does a quote read in place.
 - **The older-than-the-book check stays** as it was: it still drops a message that is out of order for any other reason.
 
 ## One feed per process (2026-12-03)
@@ -4618,7 +4622,7 @@ trade was implied, and one aggressor's fill can be part outright and part implie
   - Not about implied: ZL matches by CME's Configurable algorithm (K), not first-in-first-out; the simulator's queues are
     first-in-first-out. Measured and parked as its own design.
 
-## Implied volume: a spread's ladder shows what its legs make (2026-12-29)
+## Implied volume: a ladder shows what the linked books make (2026-12-29)
 
 While the exchange matches implied prices in a spread (`InstrumentState.IsImpliedMatching`), an order there also trades through its legs' books. The ladder shows that
 volume on rows of its own (the user's).
@@ -4628,7 +4632,14 @@ volume on rows of its own (the user's).
   one takes its place. Only for legs of the spread's own product, as the band ("Tick limits").
 - **Units.** A leg's price counts times its weight and the ratio of the two `DisplayFactor`s: the calendars of ZQ, SR1, SR3, TBF3 and TI3 are quoted in basis points, their legs in percent.
 - **Between two of the spread's ticks** it trades at the worse one, a bid down and an offer up (euro, 9 of 9 recorded trades, 7 to 11 Dec 2026).
-- **Only the outrights.** CME also implies through other spreads. Of 1,405 implied trades in ten grain and livestock calendars (8 to 10 Dec 2026), 901 came from the
+- **An outright's ladder** (2026-12-30, the user's) shows what each calendar it is in makes with that calendar's other month
+  (`Spread.AddImpliedMarketByPrice`), added up over the calendars listed on the server; no lot counts twice, since each has a
+  different other month. Example, gold on 2026-11-05 at 16:18:05 UTC: Dec is bid 4,110.7 and Dec less Feb offered at -33.5, so Feb is
+  bid 4,144.2, where Feb's own book shows 4,143.2. CME does trade it: from 2 to 7 November 2026, 6,468 lots took a price in GC Feb27
+  through spreads and 3,153 took its own orders. Against the trades printed as implied in an outright on one day, from three of its
+  calendars: GC Feb27 839 of 861 had all their lots at the computed price and SI Mar27 801 of 811 (5 November), ZC May27 164 of 251
+  (9 December; the grains also trade through butterflies and condors, below).
+- **A spread's ladder: only its two outrights.** CME also implies through other spreads. Of 1,405 implied trades in ten grain and livestock calendars (8 to 10 Dec 2026), 901 came from the
   two outrights alone, 503 needed a butterfly or a condor and 1 is unclear; none came from other calendars, with or without outrights. The server lists futures and
   one-to-one calendars, so those other spreads are not there to read, and what is shown is the least there is: where a trade took a whole price, CME had exactly this at
   the best implied price 496 times of 596, and more the other 100 times.
@@ -4642,6 +4653,52 @@ volume on rows of its own (the user's).
   every ladder, an outright's too: it is now held on the middle of the bid and the offer, not on the offer, and my further orders no longer move it.
 - Worked out in the GUI at each refresh, from the books on the server or a remote desk's copy of them. The order window's small ladder shows the spread's own book only.
 - **Residual:** 64 of the spread's ticks a side, as in every book. The legs are read one after the other, so for one refresh a number can mix two moments.
+
+## Implied quote: the tightest price through the spreads (2026-12-30)
+
+The user's. A strategy that trades calendars holds months whose own books are nearly empty while the calendars are tight, so a
+profit marked at each month's own mid means nothing.
+
+- **What it is.** `Instrument.TryGetImpliedQuote(out ImpliedQuote)`: on each side the best there is, the instrument's own book or any
+  chain of calendars and outrights linked to it. Prices, never ticks, since a spread and its legs can tick differently; and the lots on
+  each side, the least that any book on the chain holds at its best price. It counts whether or not the exchange matches implied
+  prices now: it is a fair price, not one to be filled at.
+- **Example**, GC Feb27 at the time above: its own book is 4,143.2 bid and 4,146.4 offered. Dec is 4,110.7 / 4,111.0 and Dec less Feb
+  -33.6 / -33.5, so through Dec it is 4,144.2 / 4,144.6. The implied quote is 4,144.2 / 4,144.6.
+- **How.** Selling an outright turns its contract into cash; selling a calendar turns its long month into its short one. So each book
+  links two contracts, or a contract and cash, at a price: its bid one way, its offer the other. The bid is the most that selling the
+  instrument fetches along any chain, the offer the least that buying it costs. Each link is tried both ways until none makes a chain
+  better (`ImpliedNetwork.GetBestChain`). A chain never returns to a contract it has been at: books that disagree for a moment would
+  pay for going round and round. When they do, bid and offer can cross for that moment; the mid stays between them.
+- **Which spreads.** `Instrument.Spreads`: a spread adds itself to its legs' lists as it is built, which is when it is first subscribed.
+  A strategy's process so uses what it subscribed. A GUI builds every instrument listed on the server first
+  (`ServerContext.BuildInstruments`). Only calendars (`Spread.IsCalendar`: two months of one product, one for one): across products a
+  spread is not quoted as its legs' difference.
+- **Which books.** A strategy's own; a GUI's are the server's (`Context.TryGetImpliedQuote`). The two agreed on 32,818 quotes of 32,818.
+- **What marks to it.** `Position.ImpliedProfit`: the profit series, the Positions widget and the ladder's header. `Position.Profit`
+  still marks at the instrument's own book, because strategies read it for their own loss stops, one on its hot path.
+- **Cost.** Which book links what is worked out once (`ImpliedNetwork`, one per instrument asked) and again after a new spread; asking
+  reads the books and searches, and allocates nothing. The profit series asks for every position from its first pass, flat ones too, so
+  live no network is built in the middle of trading. Measured (.NET 10 JIT, a busy Threadripper): 0.07 us with no spreads; 0.6 to 1.1 us
+  with 10 months and 19 calendars (29 books, 232 comparisons); 4 us with 16 months and all 120 calendars between them; 21 us with every
+  gold month and calendar in the catalog, 36 and 626.
+- **Checked** against every path there is, tried one by one, on 6,000 small networks of gold months and calendars with random quotes and
+  empty sides. Books that agree: 48,896 quotes, all the same. Books that disagree by up to 1.0 each: 48,690 the same, 293 looser by at
+  most 1.80 (the best chain through a contradiction is not always found), none better than a path.
+- **Result**, on the metals calendars' backtest of 2 to 5 November 2026: 5,760 minutes, the book marked each minute three ways.
+  At each month's own book, as before: -796,917 to +564,236 dollars, up to 796,616 away from what the spreads made (each spread
+  marked at its own book), 573,042 in one minute at worst, and a held month without a mark in 5,668 minutes. At the implied quote: -921
+  to +74, never more than 122 away from what the spreads made, at worst 180 in one minute (the spreads' own worst 164), and without
+  marks only while the market was closed (240 minutes). GC Dec27's own book was 418.58 wide on average, its implied quote 0.70.
+- **A backtest's leg prices** (the user's choice, 2026-12-30). A simulated spread fill books its second leg at the middle of that month's
+  implied quote, rounded to its tick, and derives the first from the spread's price (`ServerSimulator.FromExchangeToNicToClient_Fill`). It
+  was that month's own mid, 0 when its book was empty: GC Feb28 was sold at 0.00 and Dec27 bought at -30.60, and GC Feb28's own profit
+  read -858,564 to -413,158 dollars; now -31,114 to -221. No order moves, and the root's, the group's and the book's totals are the same
+  to the cent, since a leg price only moves profit from one month to the other. Live, CME sends the leg prices.
+  Declined: CME's own rule, the month that traded last at that trade's price and the other derived (its page for silver calendars). The
+  prices CME assigns are in no recorded data: GC Dec26-Feb27 traded 1,343 times against its own orders on 3 November 2026 with no print
+  in either month at the same time.
+- **Not covered.** A month linked to nothing quoted has no implied quote and no mark, and a backtest books its leg at its own mid as before.
 
 ## Refused ticks: the book counts them (2026-12-07)
 
@@ -5171,9 +5228,9 @@ them, the first time a position is got, beside its markouts.
   Before, a spread was skipped and its legs were recorded only if the strategy got their positions itself; Equity's Spreads does
   not, so its `Profit` series stayed empty. Verified on that strategy, 1 to 6 October 2026: at each of 4,075 minutes a root equals
   its legs and the book equals every leg; realized 297.90 both by legs and by spreads; the same trades as before.
-  An open leg is marked at its own mid, and a far month's book can be off at a release or at the close (the book read 3,158.80
-  for the minute of 2026-10-01 14:00, between -2.45 and 21.30); what it reads at the close stays until the reopen. Realized
-  profit never depends on it, and the spread's own series, marked at the spread's book, did not move there.
+  Every position is marked at its implied quote (`Position.ImpliedProfit`, the same day; see "Implied quote"). Before, an open leg
+  was marked at its own mid, and a far month's book can be off at a release or at the close (the book read 3,158.80 for the minute
+  of 2026-10-01 14:00, between -2.45 and 21.30) or be empty all day.
 - The names belong to `Position` (`ProfitSeriesName`, `PositionSeriesName`, and the two words `Profit` and `Position`
   the root's and the book's use), and the file to `Context.GetSeriesFilePath<T>`, so the GUI, which cannot see the
   Strategy project, builds the same path (2026-12-14). The Positions widget's "Open Equity Curve", under "Open Ladder",

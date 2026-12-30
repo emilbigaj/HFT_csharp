@@ -50,14 +50,14 @@ public sealed class WidgetPosition : INotifyPropertyChanged
     public WidgetPosition(Position position)
     {
         _position = position;
-        _profit = _position.Profit;
+        _profit = _position.ImpliedProfit;
         _avgPriceFormat = $"N{position.Instrument.TickDecimals + 2}";
     }
 
     /// Takes the position's latest profit and tells the grid every column changed.
     public void Refresh()
     {
-        _profit = _position.Profit;
+        _profit = _position.ImpliedProfit;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(""));
     }
 }

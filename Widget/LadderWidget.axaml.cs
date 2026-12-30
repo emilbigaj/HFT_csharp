@@ -38,8 +38,8 @@ public sealed class LadderWidgetState
     public bool ShowMyOrders { get; set; } = true;
 }
 
-/// A price ladder on one instrument: the server's book with my working orders beside their prices, on a spread its implied volume on rows of
-/// its own (see Spec.md "Implied volume"), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
+/// A price ladder on one instrument: the server's book with my working orders beside their prices, its implied volume on rows of its own
+/// (see Spec.md "Implied volume"), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
 /// cancel and amend on right-click. Rows are built on a timer thread into one of two row caches and applied on the UI thread. Cold path (GUI).
 public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 {
@@ -226,7 +226,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             myOrderQuantities.Add(new OrderQuantity(orderState.OrderHeader.OrderId, orderState.WorkingQuantity, orderState.QuantityAhead));
         }
 
-        // Step 3: each price's rows, top to bottom, a spread's implied volume among them
+        // Step 3: each price's rows, top to bottom, the implied volume among them
         MarketByPrice64 impliedMarketByPrice = ReadImpliedMarketByPrice();
         int ticksPerWholeTick = Instrument is Spread spread ? spread.GetTicksPerWholeTick() : 1;
         (int bestBidTicks, int bestAskTicks) = GetBestTicks(in marketByPrice, in impliedMarketByPrice);
@@ -245,7 +245,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         TradingStatus tradingStatus = Instrument.Header.State.TradingStatus;
         IBrush tradingStatusBrush = GetTradingStatusBrush(tradingStatus);
         // Why it may have none: a workspace ladders an instrument its principal only reads
-        Profit profit = _context.Primary.HasPosition(Instrument.InstrumentId) ? _context.Primary.GetPosition(Instrument.InstrumentId).Profit : new Profit();
+        Profit profit = _context.Primary.HasPosition(Instrument.InstrumentId) ? _context.Primary.GetPosition(Instrument.InstrumentId).ImpliedProfit : new Profit();
         int positionQuantity = profit.Quantity;
         double profitTotal = profit.Total;
         double profitFloating = profit.Floating;
@@ -299,15 +299,28 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    /// The book the exchange implies in this spread, from its legs' books on the server; empty for an outright.
+    /// The book the exchange implies here, from the server's books: a spread's from its legs, a month's from each calendar it is in and that one's other month.
     private MarketByPrice64 ReadImpliedMarketByPrice()
     {
-        if (Instrument is not Spread spread)
-            return new MarketByPrice64();
-        MarketByPrice64[] legMarketsByPrice = new MarketByPrice64[spread.LegInstruments.Length];
-        for (int legIndex = 0; legIndex < legMarketsByPrice.Length; legIndex++)
-            ContextManager.ServerContext.TryReadMarketByPrice64(spread.LegInstruments[legIndex].InstrumentId, out legMarketsByPrice[legIndex]);   // one not written yet reads as empty, and implies nothing
-        return spread.NewImpliedMarketByPrice(legMarketsByPrice);
+        // Step 1: a spread, from its legs
+        if (Instrument is Spread spread)
+            return spread.NewImpliedMarketByPrice(ReadMarketsByPrice(spread.LegInstruments));
+
+        // Step 2: an outright. Why no lot counts twice: each of its calendars has a different other month
+        MarketByPrice64 _impliedMarketByPrice = new();
+        ContextManager.ServerContext.BuildInstruments();
+        foreach (Spread calendar in Instrument.Spreads)
+            calendar.AddImpliedMarketByPrice(Instrument, ReadMarketsByPrice([calendar, calendar.GetOtherLeg(Instrument)]), ref _impliedMarketByPrice);
+        return _impliedMarketByPrice;
+    }
+
+    /// These instruments' books on the server, in their order; one not written yet reads as empty, and implies nothing.
+    private static MarketByPrice64[] ReadMarketsByPrice(Instrument[] instruments)
+    {
+        MarketByPrice64[] marketsByPrice = new MarketByPrice64[instruments.Length];
+        for (int instrumentIndex = 0; instrumentIndex < instruments.Length; instrumentIndex++)
+            ContextManager.ServerContext.TryReadMarketByPrice64(instruments[instrumentIndex].InstrumentId, out marketsByPrice[instrumentIndex]);
+        return marketsByPrice;
     }
 
     /// Adds one price's rows. The price row holds the regular quantities and my first buy and sell. Behind it, sells upwards and buys downwards, come my

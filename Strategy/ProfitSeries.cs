@@ -123,7 +123,7 @@ public sealed class ProfitSeries
         GroupSeries[] groupSeriesArray = Volatile.Read(ref _groupSeries);
         foreach (ContractSeries contractSeries in Volatile.Read(ref _contractSeries))
         {
-            Profit profit = contractSeries.Position.Profit;
+            Profit profit = contractSeries.Position.ImpliedProfit;   // Why implied: a month held through spreads can have an empty book
             double profitChange = AppendIfChanged(contractSeries.ProfitSeries, timestamp, profit.Total);
             AppendIfChanged(contractSeries.PositionSeries, timestamp, profit.Quantity);
             if (contractSeries.Position.Instrument.IsLegged)

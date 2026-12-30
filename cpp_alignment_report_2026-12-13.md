@@ -62,6 +62,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | C56 | A spread's legs are added to the profit series with it (`ProfitSeries.Add`) | NOTHING TO PORT (C# strategy library) | none |
 | C57 | The menus' icons are drawings; an IsFrontMonth column in Instrument Headers | NOTHING TO PORT (C# GUI) | none |
 | C58 | Strategies build against PRODUCTION in place of Staging (`Strategy.targets`) | NOTHING TO PORT (C# build files) | none |
+| C59 | Profit marked at the implied quote (`Position.ImpliedProfit`); implied volume on an outright's ladder | NOTHING TO PORT (C# strategy library and GUI) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

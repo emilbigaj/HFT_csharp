@@ -785,21 +785,49 @@ public abstract class Context
 
     // The instrument's quote as this context sees it: in a strategy's own context (open for writing, the only one fed) its own
     // book; in any other (a GUI, the server) the server's book, read in place between two reads of the row's sequence (no copy).
-    // False while there is no quote, or the server's row is unwritten, mid-write or changes under the read.
-    // Why no spin: a writer that died mid-write leaves the row odd forever; a caller just asks again on its next refresh.
+    // False while there is no quote.
     public bool TryGetQuote(int instrumentId, out Quote quote)
     {
+        Instrument instrument = GetInstrument(instrumentId);
         if (ClientAccess == Access.Write)
-            return GetInstrument(instrumentId).TryGetQuote(out quote);
-        ref SharedArrayEntry<MarketByPrice64> marketByPriceEntry = ref GetMarketByPrice64(instrumentId);
-        ulong sequenceBefore = marketByPriceEntry.GetSeq();
-        quote = default;
-        if (sequenceBefore == 0UL || Protocol.IsWriteInProgress(sequenceBefore))
-            return false;
-        bool isQuotable = GetInstrument(instrumentId).TryGetQuote(in marketByPriceEntry.GetReadonlyRef(), out quote);
-        Thread.MemoryBarrier();   // Why: the field reads above must complete before the sequence is read again (as SharedArrayEntry.TryRead)
-        return isQuotable && marketByPriceEntry.GetSeq() == sequenceBefore;
+            return instrument.TryGetQuote(out quote);
+        quote = ReadTopOfBook(instrument);
+        return quote.Bid.Quantity > 0 && quote.Ask.Quantity > 0;
     }
+
+    // The instrument's tightest quote, through the spreads too (see Instrument.TryGetImpliedQuote), from the same books as TryGetQuote.
+    public bool TryGetImpliedQuote(int instrumentId, out ImpliedQuote impliedQuote)
+    {
+        Instrument instrument = GetInstrument(instrumentId);
+        if (ClientAccess == Access.Write)
+            return instrument.TryGetImpliedQuote(out impliedQuote);
+        ServerContext serverContext = this as ServerContext ?? ContextManager.ServerContext;   // Why the server's: a chain can pass through a spread this client does not read
+        serverContext.BuildInstruments();
+        return instrument.TryGetImpliedQuote(serverContext.ReadTopOfBook, out impliedQuote);
+    }
+
+    // The best level of each side of the instrument's book on the server; none while its row is unwritten, or still being written after
+    // s_maximumTopOfBookReads tries. Why not for ever: a writer that died mid-write leaves the row odd for good; a caller just asks again on its next refresh.
+    private Quote ReadTopOfBook(Instrument instrument)
+    {
+        ref SharedArrayEntry<MarketByPrice64> marketByPriceEntry = ref GetMarketByPrice64(instrument.InstrumentId);
+        for (int readIndex = 0; readIndex < s_maximumTopOfBookReads; readIndex++)
+        {
+            ulong sequenceBefore = marketByPriceEntry.GetSeq();
+            if (sequenceBefore == 0UL)
+                break;
+            if (!Protocol.IsWriteInProgress(sequenceBefore))
+            {
+                Quote topOfBook = instrument.GetTopOfBook(in marketByPriceEntry.GetReadonlyRef());
+                Thread.MemoryBarrier();   // Why: the field reads above must complete before the sequence is read again (as SharedArrayEntry.TryRead)
+                if (marketByPriceEntry.GetSeq() == sequenceBefore)
+                    return topOfBook;
+            }
+            X86BaseWrapper.Pause();
+        }
+        return default;
+    }
+    private const int s_maximumTopOfBookReads = 1_000;   // tens of microseconds: a write takes under one
 
     // Common shared memory accessors
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1287,6 +1315,21 @@ public sealed class ServerContext : Context
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override bool HasInstrument(int instrumentId) => (uint)instrumentId < (uint)ServerHeader.GetReadonlyRef().InstrumentIdsCount;
+
+    private int _builtInstrumentsCount;   // the instruments below it are built
+
+    /// Builds the instruments listed on the server since the last call, so that each outright knows every spread it is a leg of. A GUI's: a
+    /// strategy's process builds what it subscribes. Any thread: a race builds the same ones.
+    public void BuildInstruments()
+    {
+        // Why the row check: on a remote desk the count arrives before the rows
+        int instrumentIdsCount = ServerHeader.GetReadonlyRef().InstrumentIdsCount;
+        for (int instrumentId = _builtInstrumentsCount; instrumentId < instrumentIdsCount && !_instrumentHeaderIdByInstrumentId[instrumentId].IsEmpty(); instrumentId++)
+        {
+            GetInstrument(instrumentId);
+            _builtInstrumentsCount = instrumentId + 1;
+        }
+    }
 
     // --- Specific Server Expositions ---
     public ref readonly SharedArrayEntry<SocketHeader> GetSocketHeader(int clientId)

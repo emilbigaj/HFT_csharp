@@ -4,6 +4,24 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — Profit marked at the implied quote; an outright's ladder shows its implied volume
+
+- **Implied quote** (the user's): `Instrument.TryGetImpliedQuote(out ImpliedQuote)`, the tightest bid and offer there is for an instrument through its own book or any chain of the calendars and outrights
+  linked to it, in prices, with the lots; whether or not the exchange matches implied prices. `Instrument.Spreads` holds the spreads an instrument is a leg of: each adds itself when it is first subscribed.
+- **Profit.** `Position.ImpliedProfit` marks at it, and the profit series, the Positions widget and the ladder's header now show it. A strategy that trades spreads holds months whose own books are nearly
+  empty: marked at their own mids, the metals spreads' curve ran from +560,000 to -800,000 dollars in four days in which their spreads made between +100 and -877. `Position.Profit` is unchanged: strategies'
+  loss stops read it, one on its hot path.
+- **Ladder.** An outright's ladder shows, on the dim rows a spread's already had, what each calendar it is in makes with that calendar's other month (`Spread.AddImpliedMarketByPrice`), while the exchange
+  matches implied prices.
+- **NaN for a blink.** A GUI's quote read that met a write of the same row gave up until the next refresh and the profit showed `NaN` (0.4 to 0.5% of reads of a busy book in a backtest); it now tries again.
+- **A backtest's leg prices.** A simulated spread fill books its second leg at the middle of that month's implied quote, not of its own book, which gave 0.00 for an empty one: each month's profit, and the
+  split between realized and floating, are now right in a backtest; the totals were and are. CME's own rule (the last trade) was looked at and declined (the user).
+- The two-leg +1/-1 rule is `LeggedHeader.IsOneToOne()`, used by `Client.GetInstrument` and `Spread`.
+- C++: nothing to port (C59). No layout, wire or server change.
+- Tested: 48,896 implied quotes the same as the best of every path tried one by one; 32,818 the same in a GUI as in a strategy; a microsecond for 10 months and 19 calendars, no allocation. The metals
+  calendars' backtest of 2 to 5 November, marked both ways each minute: numbers in Spec.md "Implied quote". The outright's ladder against CME's own implied trades: gold 839 of 861, silver 801 of 811.
+  No order moves: the backtest's 55,871 order messages to 5 November 12:00 UTC are the same with the library before the change and after it.
+
 ## 2026-12-30 — Strategies build against PRODUCTION; Staging is gone
 
 - The user replaced the Staging snapshot by `PRODUCTION\PRODUCTION\bin\<Configuration>\net10.0`: the library as `Build` last built it, and `PRODUCTION.dll`, the code the strategies share. A library change
