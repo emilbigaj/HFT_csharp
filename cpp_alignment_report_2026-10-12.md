@@ -3237,6 +3237,13 @@ listed.
   branch `position-ids` (its report, section 68). The CME server calls neither, so it needs no rebuild.
 - **C60. 2026-12-30, the ladder has a button for the real and one for the illustrative implied volume** (C# GUI only):
   `LadderWidget`. `Spread.NewImpliedMarketByPrice` and `AddImpliedMarketByPrice` no longer look at `IsImpliedMatching`; the ladder does.
+- **C61. 2026-12-30, a backtest strategy can limit its fills per session** (C# strategy library only): `Strategy.SetRiskLimit` writes the
+  existing `RiskLimit.MaxFillsPerSession` in a simulation. No layout, wire or server change.
+- **C62. 2026-12-30, a new ladder is 548 high, so two stack in a maximized workspace** (C# GUI only): `LadderWidget.DefaultHeight`.
+- **C63. 2026-12-30, the risk limit window says whether it edits or requests** (C# GUI only): `RiskLimitsWidget.EditRiskLimit`.
+- **C64. 2026-12-30, a strategy workspace imports risk limits, and has no Requests tab** (C# GUI only): `RiskLimitsWidget.ImportRiskLimits` sends the
+  existing `ControlRiskLimit` per file. No layout, wire or server change.
+- **C65. 2026-12-30, one implied button on the ladder, and one to collapse the empty prices** (C# GUI only): `LadderWidget`, `WidgetContainer`. Replaces C60's two buttons.
 
 ---
 

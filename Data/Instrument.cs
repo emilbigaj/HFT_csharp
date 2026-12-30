@@ -1033,26 +1033,4 @@ public sealed class Spread : Instrument
         partLevel = hasLevel ? partSide[levelIndex] : default;
         return hasLevel;
     }
-
-    /// How many of this spread's ticks make one whole tick: the smallest step on its own price grid and on every leg's. 1 when they tick alike, 5 for a
-    /// spread in 0.1 on legs in 0.5. Cold path (GUI).
-    public int GetTicksPerWholeTick()
-    {
-        decimal tickSize = (decimal)TickSize;
-        decimal _wholeTickSize = tickSize;
-        for (int legIndex = 0; legIndex < _legs.Length; legIndex++)
-        {
-            decimal legTickSize = (decimal)(LegInstruments[legIndex].TickSize * _legPriceWeights[legIndex] / _legs[legIndex].Weight);   // in the spread's price unit
-            _wholeTickSize = _wholeTickSize / GetCommonStep(_wholeTickSize, legTickSize) * legTickSize;
-        }
-        return (int)(_wholeTickSize / tickSize);
-    }
-
-    // The largest step both steps are whole multiples of.
-    private static decimal GetCommonStep(decimal step, decimal otherStep)
-    {
-        while (otherStep != 0)
-            (step, otherStep) = (otherStep, step % otherStep);
-        return step;
-    }
 }

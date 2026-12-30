@@ -30,22 +30,40 @@ public record struct OrderQuantity(ulong OrderId, int Quantity, int Ahead)
     public static int CompareByAhead(OrderQuantity leftOrderQuantity, OrderQuantity rightOrderQuantity) => ((uint)leftOrderQuantity.Ahead).CompareTo((uint)rightOrderQuantity.Ahead);
 }
 
-/// A ladder's saved state. Files saved with the former Symbol key still load: unknown keys are ignored.
+/// Which implied volume a ladder shows. The title bar's link button steps through them in this order; saved by name in the layout.
+public enum LadderImpliedMode
+{
+    WhileMatching = 0,   // what the exchange is matching now, so it can be traded
+    Hidden = 1,
+    Always = 2,          // also what the exchange is not matching now, which nobody can trade
+}
+
+/// Which empty prices a ladder shows: a price with volume or an order of mine always has a row, an empty one only at these multiples of the
+/// tick size. The title bar's second button steps through them in this order; saved by name in the layout.
+public enum LadderCollapse
+{
+    EveryPrice = 1,
+    EveryFifth = 5,
+    EveryTenth = 10,
+    Full = 0,   // no empty price at all
+}
+
+/// A ladder's saved state. Files saved with former keys (Symbol, the two implied buttons') still load: unknown keys are ignored.
 [RegisterJson]
 public sealed class LadderWidgetState
 {
     public int InstrumentId { get; set; }
     public bool ShowMyOrders { get; set; } = true;
-    public bool ShowRealImplied { get; set; } = true;
-    public bool ShowIllustrativeImplied { get; set; }
+    public LadderImpliedMode ImpliedMode { get; set; } = LadderImpliedMode.WhileMatching;
+    public LadderCollapse Collapse { get; set; } = LadderCollapse.EveryPrice;
 }
 
 /// A price ladder on one instrument: the server's book with my working orders beside their prices, its implied volume on rows of its own
-/// (see Spec.md "Implied volume"; a title-bar button for the real, one for the illustrative), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
+/// (see Spec.md "Implied volume"; one title-bar button picks which, another collapses the empty prices), the instrument's trading status, my position, PnL and floating PnL in the header, and order entry,
 /// cancel and amend on right-click. Rows are built on a timer thread into one of two row caches and applied on the UI thread. Cold path (GUI).
 public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 {
-    private const int s_wholeTicksDepth = 64;   // whole ticks shown above the best ask and below the best bid
+    private const int s_shownTicksDepth = 64;   // prices with a row, empty or not, above the best ask and below the best bid
 
     // The trading status's traffic light, as the Message Efficiency widget keeps its own: these are text, so full strength rather than Lighten()ed
     private static readonly IBrush s_tradingStatusOpenBrush = new ImmutableSolidColorBrush(Palette.SafeGreen);
@@ -53,9 +71,14 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     private static readonly IBrush s_tradingStatusHaltedBrush = new ImmutableSolidColorBrush(Palette.CriticalRed);
     private static readonly IBrush s_tradingStatusClosedBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
 
-    // The two implied buttons' colours: what can be traded, and what cannot
-    private static readonly IBrush s_realImpliedBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x2C, 0x5F, 0x8A));
-    private static readonly IBrush s_illustrativeImpliedBrush = new ImmutableSolidColorBrush(Palette.CautionOrange);
+    // The link button's colours: only what can be traded, nothing, and also what cannot
+    private static readonly IBrush s_impliedWhileMatchingBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x1E, 0x88, 0xE5));
+    private static readonly IBrush s_impliedHiddenBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
+    private static readonly IBrush s_impliedAlwaysBrush = new ImmutableSolidColorBrush(Color.FromRgb(0xFB, 0x8C, 0x00));
+
+    // The other button's icons: evenly spaced rows, and arrows closing up
+    private static readonly Geometry s_everyPriceGeometry = Geometry.Parse("M2,2 H14 M2,6 H14 M2,10 H14 M2,14 H14");
+    private static readonly Geometry s_fullCollapseGeometry = Geometry.Parse("M2,6.5 H14 M2,9.5 H14 M8,0.5 V4 M5.5,2 L8,4.5 L10.5,2 M8,15.5 V12 M5.5,14 L8,11.5 L10.5,14");
 
     private readonly WorkspaceContext _context;
     private readonly WidgetRefreshTimer _refreshTimer;
@@ -63,8 +86,8 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     public Instrument Instrument { get; private set; } = null!;
     private readonly ObservableCollection<Instrument> _pickerInstruments = new();   // the header picker's items: the primary client's instruments
     private bool _isShowingMyOrders = true;
-    private bool _isShowingRealImplied = true;       // the implied volume the exchange is matching now
-    private bool _isShowingIllustrativeImplied;      // the implied volume it is not matching now
+    private LadderImpliedMode _impliedMode = LadderImpliedMode.WhileMatching;
+    private LadderCollapse _collapse = LadderCollapse.EveryPrice;
     private bool _isAutoScrollPending;   // re-center once the rows overflow the view, then clear
     private int _shownMiddleRowIndex;    // the row of the market's middle in the rows on screen; UI thread only
 
@@ -88,7 +111,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     public object? TitleBarContent => Resources["TitleBarButtons"];
 
     public double DefaultWidth => 275;
-    public double DefaultHeight => 575;
+    public double DefaultHeight => 548;   // two stacked fill a maximized workspace on a 1920x1200 monitor at 100%: 1097 under the menu
 
     public LadderWidget()
     {
@@ -102,9 +125,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         _context = context ?? throw new ArgumentNullException(nameof(context));
         InitializeComponent();
         _refreshTimer = new WidgetRefreshTimer(nameof(LadderWidget), 100, Refresh, isStarted: false);
-        RealImpliedButton.Content = WidgetMenus.NewEmojiIcon("🔗");
-        IllustrativeImpliedButton.Content = WidgetMenus.NewEmojiIcon("🔗");
-        ShowImpliedButtons();
+        ShowTitleBarButtons();
         LadderControl.RightClick += OnLadderRightClick;
         InstrumentPicker.ItemsSource = _pickerInstruments;
         FillInstrumentPicker();
@@ -151,6 +172,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         this.FindAncestorOfType<WidgetContainer>()?.ShowTitle();   // a desk's frame; none on the phone
         FillInstrumentPicker();
         InstrumentPicker.SelectedItem = Instrument;
+        ShowTitleBarButtons();   // the price step is this instrument's
         _isAutoScrollPending = true;
         _refreshTimer.Start();
     }
@@ -163,31 +185,55 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         yield return showMyOrdersMenuItem;
     }
 
-    // Each button shows or hides its implied volume, from the next refresh on
-    private void OnRealImpliedClick(object? sender, RoutedEventArgs e)
+    /// The next implied mode, from the next refresh on.
+    private void OnImpliedClick(object? sender, RoutedEventArgs e)
     {
-        _isShowingRealImplied = !_isShowingRealImplied;
-        ShowImpliedButtons();
+        _impliedMode = (LadderImpliedMode)(((int)_impliedMode + 1) % Enum.GetValues<LadderImpliedMode>().Length);
+        ShowTitleBarButtons();
     }
 
-    private void OnIllustrativeImpliedClick(object? sender, RoutedEventArgs e)
+    /// The next multiple of the tick size at which empty prices are shown, from the next refresh on.
+    private void OnCollapseClick(object? sender, RoutedEventArgs e)
     {
-        _isShowingIllustrativeImplied = !_isShowingIllustrativeImplied;
-        ShowImpliedButtons();
+        _collapse = _collapse switch
+        {
+            LadderCollapse.EveryPrice => LadderCollapse.EveryFifth,
+            LadderCollapse.EveryFifth => LadderCollapse.EveryTenth,
+            LadderCollapse.EveryTenth => LadderCollapse.Full,
+            _ => LadderCollapse.EveryPrice,
+        };
+        _isAutoScrollPending |= _collapse == LadderCollapse.EveryPrice;   // Why: fully collapsed rows can all fit, with no scroll to hold the middle by
+        ShowTitleBarButtons();
     }
 
-    private void ShowImpliedButtons()
+    /// Draws the two title-bar buttons as what the ladder shows now, and says it in their tooltips.
+    private void ShowTitleBarButtons()
     {
-        ShowToggle(RealImpliedButton, s_realImpliedBrush, _isShowingRealImplied);
-        ShowToggle(IllustrativeImpliedButton, s_illustrativeImpliedBrush, _isShowingIllustrativeImplied);
-    }
+        // Step 1: the link, white on its mode's colour, or a gray outline while the implied volume is hidden
+        (IBrush impliedBrush, string impliedToolTip) = _impliedMode switch
+        {
+            LadderImpliedMode.WhileMatching => (s_impliedWhileMatchingBrush, "Implied volume: only while the exchange is matching it"),
+            LadderImpliedMode.Always => (s_impliedAlwaysBrush, "Implied volume: always, also while the exchange is not matching it, when it cannot be traded"),
+            _ => (s_impliedHiddenBrush, "Implied volume: hidden"),
+        };
+        bool isImpliedHidden = _impliedMode == LadderImpliedMode.Hidden;
+        ImpliedButton.BorderBrush = impliedBrush;
+        ImpliedButton.Background = isImpliedHidden ? Brushes.Transparent : impliedBrush;
+        ImpliedIcon.Stroke = isImpliedHidden ? impliedBrush : Brushes.White;
+        ToolTip.SetTip(ImpliedButton, impliedToolTip);
 
-    /// Draws a title-bar button that is on or off: filled with its colour, or its colour's outline round a faded icon.
-    private static void ShowToggle(Button button, IBrush brush, bool isOn)
-    {
-        button.BorderBrush = brush;
-        button.Background = isOn ? brush : Brushes.Transparent;
-        ((Control)button.Content!).Opacity = isOn ? 1 : 0.35;
+        // Step 2: the prices, evenly spaced rows for every one, arrows closing up for no empty one, else the price step between the empty ones
+        bool isPriceStep = _collapse is LadderCollapse.EveryFifth or LadderCollapse.EveryTenth;
+        CollapseIcon.IsVisible = !isPriceStep;
+        CollapseIcon.Data = _collapse == LadderCollapse.Full ? s_fullCollapseGeometry : s_everyPriceGeometry;
+        CollapseText.IsVisible = isPriceStep;
+        CollapseText.Text = isPriceStep ? Instrument.TicksToPriceString((int)_collapse) : "";
+        ToolTip.SetTip(CollapseButton, _collapse switch
+        {
+            LadderCollapse.EveryPrice => "Prices: every one",
+            LadderCollapse.Full => "Prices: only those with a quantity",
+            _ => $"Prices: empty ones only every {CollapseText.Text} ({(int)_collapse} ticks)",
+        });
     }
 
     /// Opens the title bar's menu on a right-click on the header.
@@ -203,7 +249,8 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     /// Opens the right-click menu on a price: create an order there, and cancel or amend my active order in the clicked cell.
     private void OnLadderRightClick(object? sender, LadderRightClickEventArgs e)
     {
-        if (e.IsHeader || Instrument == null)
+        bool isPrice = !e.IsHeader && e.Row != null;   // not below the last row
+        if (!isPrice || Instrument == null)
             return;
 
         // Step 1: title and order entry at the clicked price
@@ -268,17 +315,17 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
 
         // Step 3: each price's rows, top to bottom, the implied volume among them
         MarketByPrice64 impliedMarketByPrice = ReadImpliedMarketByPrice();
-        int ticksPerWholeTick = Instrument is Spread spread ? spread.GetTicksPerWholeTick() : 1;
+        LadderCollapse collapse = _collapse;   // one read: a click can change it during the pass
         (int bestBidTicks, int bestAskTicks) = GetBestTicks(in marketByPrice, in impliedMarketByPrice);
         int middleTicks = (int)Math.Floor((bestBidTicks + bestAskTicks) / 2.0);
-        int depthTicks = s_wholeTicksDepth * ticksPerWholeTick;
+        int depthTicks = s_shownTicksDepth * (int)(collapse == LadderCollapse.Full ? LadderCollapse.EveryTenth : collapse);
         int _middleRowIndex = 0;
         _renderedLadderRows.Clear();
         for (int ticks = bestAskTicks + depthTicks; ticks >= bestBidTicks - depthTicks; ticks--)
         {
             if (ticks == middleTicks)
                 _middleRowIndex = _renderedLadderRows.Count;
-            AddPriceRows(writeCache, in marketByPrice, in impliedMarketByPrice, ticks, isWholeTick: ticks % ticksPerWholeTick == 0);
+            AddPriceRows(writeCache, in marketByPrice, in impliedMarketByPrice, ticks, isAlwaysShown: collapse != LadderCollapse.Full && ticks % (int)collapse == 0);
         }
 
         // Step 4: the exchange's status for the instrument, and my position, PnL and floating PnL on it, for the header
@@ -307,9 +354,14 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             LadderControl.IsCompactMode = !_isShowingMyOrders;
             LadderControl.UpdateRows(_renderedLadderRows);
 
-            // Why: rows come and go above the view (implied volume, my further orders), and each would push every price on screen down a row
-            LadderScroller.Offset += new Vector(0, (_middleRowIndex - _shownMiddleRowIndex) * FastLadderControl.RowHeight);
-            _shownMiddleRowIndex = _middleRowIndex;
+            // Why: rows come and go above the view (implied volume, empty prices), and each would push every price on screen down a row
+            if (_middleRowIndex != _shownMiddleRowIndex)
+            {
+                Vector heldOffset = LadderScroller.Offset + new Vector(0, (_middleRowIndex - _shownMiddleRowIndex) * FastLadderControl.RowHeight);
+                LadderScroller.UpdateLayout();   // Why: an offset is cut to the height last laid out, too short for the rows just added
+                LadderScroller.Offset = heldOffset;
+                _shownMiddleRowIndex = _middleRowIndex;
+            }
 
             if (_isAutoScrollPending)
                 Dispatcher.UIThread.Post(CenterLadder, DispatcherPriority.Input);
@@ -339,7 +391,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         }
     }
 
-    /// The implied book the two buttons ask for, from the server's books: a spread's from its legs, a month's from each calendar it is in and that one's other month.
+    /// The implied book the link button asks for, from the server's books: a spread's from its legs, a month's from each calendar it is in and that one's other month.
     private MarketByPrice64 ReadImpliedMarketByPrice()
     {
         // Step 1: a spread, from its legs
@@ -357,9 +409,12 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         return _impliedMarketByPrice;
     }
 
-    /// Whether what this spread makes here is shown: it is real while the exchange matches implied prices both in the spread and here, else illustrative.
-    private bool IsShowingImplied(Spread spread) =>
-        Instrument.Header.State.IsImpliedMatching && spread.Header.State.IsImpliedMatching ? _isShowingRealImplied : _isShowingIllustrativeImplied;
+    /// Whether what this spread makes here is shown: always, or while the exchange matches implied prices both in the spread and here.
+    private bool IsShowingImplied(Spread spread)
+    {
+        bool isMatching = Instrument.Header.State.IsImpliedMatching && spread.Header.State.IsImpliedMatching;
+        return _impliedMode == LadderImpliedMode.Always || (_impliedMode == LadderImpliedMode.WhileMatching && isMatching);
+    }
 
     /// These instruments' books on the server, in their order; one not written yet reads as empty, and implies nothing.
     private static MarketByPrice64[] ReadMarketsByPrice(Instrument[] instruments)
@@ -371,8 +426,8 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     }
 
     /// Adds one price's rows. The price row holds the regular quantities and my first buy and sell. Behind it, sells upwards and buys downwards, come my
-    /// further orders, then the implied volume. A price with implied volume only has no price row, and a tick between two whole ones with nothing on it no row.
-    private void AddPriceRows(List<RenderedLadderRow> writeCache, in MarketByPrice64 marketByPrice, in MarketByPrice64 impliedMarketByPrice, int ticks, bool isWholeTick)
+    /// further orders, then the implied volume. A price with implied volume only has no price row, and one with nothing on it a row only if it is always shown.
+    private void AddPriceRows(List<RenderedLadderRow> writeCache, in MarketByPrice64 marketByPrice, in MarketByPrice64 impliedMarketByPrice, int ticks, bool isAlwaysShown)
     {
         // Step 1: my orders at this price by side, fewest ahead first
         _buyOrderQuantities.Clear();
@@ -397,7 +452,7 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
         int impliedAskQuantity = impliedMarketByPrice.GetAskQuantity(ticks);
         bool hasRegular = bidQuantity > 0 || askQuantity > 0 || _buyOrderQuantities.Count > 0 || _sellOrderQuantities.Count > 0;
         bool hasImplied = impliedBidQuantity > 0 || impliedAskQuantity > 0;
-        if (!isWholeTick && !hasRegular && !hasImplied)
+        if (!isAlwaysShown && !hasRegular && !hasImplied)
             return;
         string priceText = Instrument.TicksToPriceString(ticks);
 
@@ -447,9 +502,9 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
     }
 
     public string? SaveStateJson() =>
-        Instrument == null ? null : Json.Serialize(new LadderWidgetState { InstrumentId = Instrument.InstrumentId, ShowMyOrders = _isShowingMyOrders, ShowRealImplied = _isShowingRealImplied, ShowIllustrativeImplied = _isShowingIllustrativeImplied });
+        Instrument == null ? null : Json.Serialize(new LadderWidgetState { InstrumentId = Instrument.InstrumentId, ShowMyOrders = _isShowingMyOrders, ImpliedMode = _impliedMode, Collapse = _collapse });
 
-    /// Restores the instrument, the Show My Orders toggle and the two implied buttons. Why the catch: a layout that no longer parses or names an instrument no longer allocated must not stop the widget opening
+    /// Restores the instrument, the Show My Orders toggle and the two title-bar buttons. Why the catch: a layout that no longer parses or names an instrument no longer allocated must not stop the widget opening
     public void LoadStateJson(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -461,9 +516,9 @@ public sealed partial class LadderWidget : UserControl, IWidget, IDisposable
             {
                 SetInstrument(ladderWidgetState.InstrumentId);
                 _isShowingMyOrders = ladderWidgetState.ShowMyOrders;
-                _isShowingRealImplied = ladderWidgetState.ShowRealImplied;
-                _isShowingIllustrativeImplied = ladderWidgetState.ShowIllustrativeImplied;
-                ShowImpliedButtons();
+                _impliedMode = ladderWidgetState.ImpliedMode;
+                _collapse = ladderWidgetState.Collapse;
+                ShowTitleBarButtons();
             }
         }
         catch { }

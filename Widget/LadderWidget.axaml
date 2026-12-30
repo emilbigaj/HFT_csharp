@@ -10,10 +10,21 @@
 			<StackPanel.Styles>
 				<StyleInclude Source="avares://Widget/ButtonStyles.axaml"/>
 			</StackPanel.Styles>
-			<Button x:Name="RealImpliedButton" Classes="TitleBar" Padding="4" BorderThickness="1" ToolTip.Tip="Implied volume the exchange is matching now"
-					ToolTip.ShowDelay="1000" Click="OnRealImpliedClick"/>
-			<Button x:Name="IllustrativeImpliedButton" Classes="TitleBar" Padding="4" BorderThickness="1" ToolTip.Tip="Illustrative implied volume: the exchange is not matching it now, so it cannot be traded"
-					ToolTip.ShowDelay="1000" Click="OnIllustrativeImpliedClick"/>
+			<!-- A chain link (Lucide icons, lucide.dev, ISC License). ShowTitleBarButtons sets both buttons' look and tooltip -->
+			<Button x:Name="ImpliedButton" Classes="TitleBar" BorderThickness="1" ToolTip.ShowDelay="1000" Click="OnImpliedClick">
+				<Viewbox Width="18" Height="18">
+					<Canvas Width="24" Height="24">
+						<Path x:Name="ImpliedIcon" StrokeThickness="2.4" StrokeLineCap="Round" StrokeJoin="Round"
+							  Data="M10,13 a5,5 0 0 0 7.54,0.54 l3,-3 a5,5 0 0 0 -7.07,-7.07 l-1.72,1.71 M14,11 a5,5 0 0 0 -7.54,-0.54 l-3,3 a5,5 0 0 0 7.07,7.07 l1.71,-1.71"/>
+					</Canvas>
+				</Viewbox>
+			</Button>
+			<Button x:Name="CollapseButton" Classes="TitleBar" Width="NaN" MinWidth="28" Padding="5,0" FontSize="12" FontWeight="Bold" BorderThickness="1" BorderBrush="#808080" Background="Transparent" ToolTip.ShowDelay="1000" Click="OnCollapseClick">
+				<Panel>
+					<Path x:Name="CollapseIcon" Width="16" Height="16" Stroke="#333333" StrokeThickness="1.4"/>
+					<TextBlock x:Name="CollapseText" Foreground="#333333" IsVisible="False"/>
+				</Panel>
+			</Button>
 		</StackPanel>
 	</UserControl.Resources>
 
@@ -77,7 +88,7 @@
                       HorizontalScrollBarVisibility="Disabled">
 			<local:FastLadderControl x:Name="LadderControl"
                                      HorizontalAlignment="Stretch"
-                                     VerticalAlignment="Top"/>
+                                     VerticalAlignment="Stretch"/>
 		</ScrollViewer>
 
 	</Grid>

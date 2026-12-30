@@ -22,4 +22,16 @@
 		<Setter Property="FontSize" Value="16"/>
 		<Setter Property="HorizontalContentAlignment" Value="Center"/>
 		<Setter Property="VerticalContentAlignment" Value="Center"/>
-	</Style></Styles>
+	</Style>
+	<!-- Why: the theme paints a button gray under the mouse, whatever its colour; these keep theirs, a shade darker, darker still while
+	     pressed. The shade is a shadow filling the button from inside, so one works on every colour -->
+	<Style Selector="Button.TitleBar:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.Green:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.Orange:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.Red:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+		<Setter Property="Background" Value="{CompiledBinding $parent[Button].Background}"/>
+		<Setter Property="BorderBrush" Value="{CompiledBinding $parent[Button].BorderBrush}"/>
+		<Setter Property="Foreground" Value="{CompiledBinding $parent[Button].Foreground}"/>
+		<Setter Property="BoxShadow" Value="inset 0 0 0 40 #30000000"/>
+	</Style>
+	<Style Selector="Button.TitleBar:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.Green:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.Orange:pressed /template/ ContentPresenter#PART_ContentPresenter, Button.Red:pressed /template/ ContentPresenter#PART_ContentPresenter">
+		<Setter Property="BoxShadow" Value="inset 0 0 0 40 #58000000"/>
+	</Style>
+</Styles>

@@ -21,29 +21,28 @@
                     Padding="10,0,0,0">
 				<Grid>
 					<Grid.ColumnDefinitions>
-						<ColumnDefinition Width="Auto"/>
 						<ColumnDefinition Width="*"/>
 						<ColumnDefinition Width="32"/>
 						<ColumnDefinition Width="32"/>
 					</Grid.ColumnDefinitions>
 
-					<TextBlock x:Name="TitleText"
-                               Grid.Column="0"
-                               VerticalAlignment="Center"
-                               FontWeight="SemiBold"
-                               FontSize="12"
-                               Foreground="#333333"
-                               TextTrimming="CharacterEllipsis"
-                               IsHitTestVisible="False"/>
-
-					<ContentPresenter Grid.Column="1"
-                                      Margin="16,0,0,0"
-                                      Content="{Binding $parent[local:WidgetContainer].Widget.TitleBarContent}"
-                                      VerticalAlignment="Center"
-                                      HorizontalAlignment="Left"/>
+					<!-- Why docked: the widget's own buttons follow the title, and the title is cut short when both do not fit -->
+					<DockPanel Grid.Column="0" HorizontalAlignment="Left">
+						<ContentPresenter DockPanel.Dock="Right"
+                                          Margin="16,0,0,0"
+                                          Content="{Binding $parent[local:WidgetContainer].Widget.TitleBarContent}"
+                                          VerticalAlignment="Center"/>
+						<TextBlock x:Name="TitleText"
+                                   VerticalAlignment="Center"
+                                   FontWeight="SemiBold"
+                                   FontSize="12"
+                                   Foreground="#333333"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsHitTestVisible="False"/>
+					</DockPanel>
 
 					<Button x:Name="MinimizeButton"
-                            Grid.Column="2"
+                            Grid.Column="1"
                             Width="32"
                             Height="32"
                             Content="—"
@@ -56,7 +55,7 @@
                             Padding="0,0,0,8"/>
 
 					<Button x:Name="CloseButton"
-                            Grid.Column="3"
+                            Grid.Column="2"
                             Width="32"
                             Height="32"
                             Content="✕"

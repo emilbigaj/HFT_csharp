@@ -90,9 +90,9 @@ public class Strategy
     }
 
     /// A backtest's limits on this strategy's own row for the instrument, so TryTarget clips to them: without it the row is
-    /// GetMaxLimits and nothing is clipped. Live it does nothing, the row being read from <strategy>/RiskLimits at allocation.
-    /// Call it after the instrument's position is got, whose allocation seeds the row. Startup.
-    public void SetRiskLimit(Instrument instrument, int maxOrderQuantity, int maxPositionQuantity)
+    /// GetMaxLimits and nothing is clipped. maxFillsPerSession counts lots, buys and sells together. Live it does nothing, the
+    /// row being read from <strategy>/RiskLimits at allocation. Call it after the instrument's position is got, whose allocation seeds the row. Startup.
+    public void SetRiskLimit(Instrument instrument, int maxOrderQuantity, int maxPositionQuantity, int maxFillsPerSession = int.MaxValue)
     {
         // Step 1: live limits are the operator's, never the strategy's (see Spec.md "A backtest strategy sets its own limits")
         if (Clock.Mode == ClockMode.Realtime)
@@ -103,6 +103,7 @@ public class Strategy
         RiskLimit riskLimit = riskLimitEntry.GetReadonlyRef();
         riskLimit.MaxOrderQuantity = maxOrderQuantity;
         riskLimit.MaxPositionQuantity = maxPositionQuantity;
+        riskLimit.MaxFillsPerSession = maxFillsPerSession;
         riskLimit.Timestamp = Clock.Now;
         riskLimitEntry.Write(in riskLimit);
     }

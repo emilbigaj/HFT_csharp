@@ -943,7 +943,7 @@ asks for 8, which passes its own check (8 <= 8), and the server refuses it (4 + 
   with no file, Max limits in a simulation and Min in realtime, as the firm's). A GUI client gets a row too; it is never
   read.
 - **A backtest strategy sets its own limits** (2026-12-14). With Max limits `TryTarget` clips nothing, so a strategy
-  that relies on the clip calls `Strategy.SetRiskLimit(instrument, maxOrderQuantity, maxPositionQuantity)` after it gets
+  that relies on the clip calls `Strategy.SetRiskLimit(instrument, maxOrderQuantity, maxPositionQuantity, maxFillsPerSession)` after it gets
   the instrument's position (the allocation seeds the row from the file, which would overwrite an earlier call). In a
   simulation it writes the strategy's own row in place, before the clock starts, with no record (a backtest leaves no
   `.risklimit` file behind); live it does nothing, the limits being the operator's files. The one exception to "only the
@@ -951,6 +951,10 @@ asks for 8, which passes its own check (8 <= 8), and the server refuses it (4 + 
   row, so the strategy's own clip never saw the limit; the firm's row stays Max in a backtest. Checked 2026-12-14 in a
   scratch backtest of `TemplateStrategy1` (ZC Mar27, 2026-11-02 to 11-04): a ladder of 3 under a limit of 1 traded 433
   lots and never held more than 1, with no reject.
+  `maxFillsPerSession` was added 2026-12-30 (the user's; left out, there is no fills limit). It stops a haywire algo, not a position: once
+  the lots are used up the algo cannot exit either until the next session, so set it well above a normal day. Checked 2026-12-30, the same
+  strategy and days under 3 lots: no limit 1,692, 1,686 and 2,081 lots a session; a limit of 50 exactly 50 in each, filled plus working never
+  above 50, and no order refused for a limit.
 - **Edits** carry `ControlRiskLimit.StrategyId`, the workspace's principal (`Context.StrategyId`): 0 edits the firm's row,
   any other id that strategy's. `Server.OnControlRiskLimit` writes it on the CoreGroup thread and puts it on record with
   `WriteToRecord`, as the master switch is: the firm's on the audit channel (Logging keeps `<server>/RiskLimits`), a
@@ -4437,10 +4441,10 @@ workspace. Until 2026-12-25 a strategy workspace could ask for its strategy's li
   on the 20 at 10:00:01.1 carries the 10:00:00 stamp and is ignored; the 50 stays waiting and shows on the next refresh.
 - The Risk Limits widget's row menu has "Request RiskLimit" under "Edit RiskLimit": the same dialog, the request built
   from its result by `ControlRiskLimit.NewRiskLimitRequest(instrumentId)`; it and Import Requests are in a server workspace
-  only. `OnControlRiskLimit` and an approval share
+  only. The dialog's title says which it is. `OnControlRiskLimit` and an approval share
   `SetRiskLimit(orderId, in RiskLimit)`, fed by `ControlRiskLimit.NewRiskLimit(instrumentId)` and by the waiting row.
 - The Risk Limits widget's Requests tab lists the firm's waiting requests on the rows its Limits tab lists, refreshed every
-  250 ms, in a server workspace; in a strategy workspace it is empty.
+  250 ms, in a server workspace; a strategy workspace has no such tab (2026-12-30): its limits are edited at once, never asked for.
   Each row shows only the limits asked for, with a white ✓ on green and ✗ on red (the limits now are on the Limits tab: the
   user found the two side by side "too confusing", 2026-12-17); ✓ All and ✗ All above the grid answer every
   row shown. The row buttons sit in a cell template, and their clicks bubble to one handler on the grid. While a request
@@ -4449,7 +4453,9 @@ workspace. Until 2026-12-25 a strategy workspace could ask for its strategy's li
   the file name is the symbol, matched to a Limits row, and its last line, as the server loads it, is the limits asked for.
   The pickers open in the principal's directory: a strategy workspace's strategy folder, a server workspace's server folder.
   The file's InstrumentId is not used (another server numbers its instruments its own way); a file whose symbol is no
-  row, or an empty file, is skipped without a word. Desk only: Android's pickers give no folder path. Until 2026-12-17 the requests were a
+  row, or an empty file, is skipped without a word. In a strategy workspace the same menu item is Import Risk Limits
+  (2026-12-30): the same files and rules, each file an edit of the strategy's own limits, applied at once with no question. A file saved before
+  2026-10-15 has no MaxFillsPerSession and sets 0, which refuses every algo order, as when the server loads it. Desk only: Android's pickers give no folder path. Until 2026-12-17 the requests were a
   widget of their own (Risk Limit Requests); the user merged the two, and one refresh pass now fills both tabs. A saved
   layout that names the old widget opens without it.
 - Accepted: a waiting request is not reloaded after a server restart; the strategy asks again. Every request and answer
@@ -4632,9 +4638,10 @@ volume on rows of its own (the user's).
   one takes its place. Only for legs of the spread's own product, as the band ("Tick limits").
 - **Units.** A leg's price counts times its weight and the ratio of the two `DisplayFactor`s: the calendars of ZQ, SR1, SR3, TBF3 and TI3 are quoted in basis points, their legs in percent.
 - **Between two of the spread's ticks** it trades at the worse one, a bid down and an offer up (euro, 9 of 9 recorded trades, 7 to 11 Dec 2026).
-- **Two buttons** (2026-12-30, the user's), both a link icon in the ladder's title bar. Blue, on by default, is the real implied volume: what the exchange is matching now. Orange, off by
-  default, is the illustrative: the same sum while the exchange is not matching it, so nobody can trade it. What comes through a spread is real while `IsImpliedMatching` is on both in the spread and in
-  the ladder's own instrument, else illustrative (`LadderWidget.IsShowingImplied`). Both kinds have the same dim rows. The buttons are saved with the layout; one saved before them opens with the defaults.
+- **The link button** (2026-12-30, the user's; it replaced two buttons made earlier that day) steps the ladder through three: the implied volume only while the exchange is matching it
+  (blue, the default), hidden (gray outline), and always (orange): also while the exchange is not matching it, when nobody can trade it. What comes through a spread is being matched while
+  `IsImpliedMatching` is on both in the spread and in the ladder's own instrument (`LadderWidget.IsShowingImplied`). The rows look the same either way. Saved with the layout; an older layout
+  opens with the default.
 - **An outright's ladder** (2026-12-30, the user's) shows what each calendar it is in makes with that calendar's other month
   (`Spread.AddImpliedMarketByPrice`), added up over the calendars listed on the server; no lot counts twice, since each has a
   different other month. Example, gold on 2026-11-05 at 16:18:05 UTC: Dec is bid 4,110.7 and Dec less Feb offered at -33.5, so Feb is
@@ -4649,9 +4656,11 @@ volume on rows of its own (the user's).
 - **The rows.** At one price, going away from the market: my first order with the regular volume, my further orders, then the implied volume, dimmer and in italics. A price
   with implied volume only has that row only. In a first in, first out market the implied lots do trade last (crude and natural gas, 4,155 of 4,171 prices); in
   grains and livestock (40% first in, first out, 60% pro rata) they share with the regular ones, and stand behind all the same.
-- **Whole ticks.** A spread can tick finer than its legs (palladium 0.1 on 0.5). A whole tick is the smallest step on its own grid and on every leg's
-  (`Spread.GetTicksPerWholeTick`), and always has a row; a tick between two of them has one only when something is there: implied or regular volume, or my order. The
-  calendars of 138 of the catalog's 293 products have such ticks.
+- **Collapsing the empty prices** (2026-12-31, the user's; it replaced hiding those between a spread's whole ticks). Every ladder has a second title-bar button that steps through every
+  price (the default), ×5, ×10 and fully collapsed, where no empty price has a row (`LadderCollapse`). It shows the step as a price, 25 or 50 for BTC in 5s, and a long title is cut short to make room for it
+  (`WidgetContainer`). At ×5 an empty price has a row only at a multiple of 5 ticks; a price with volume, implied volume or my order always has one.
+  64 of the shown steps a side, and all between the bid and the offer. Saved with the layout, by name. Example, BTC in 5s, bid 49,140 and offered at 49,235: 18 empty rows between them, 4 at ×5
+  (49,225, 49,200, 49,175, 49,150), 2 at ×10, none fully collapsed.
 - **The view stays on the market's middle.** Rows come and go above it, and each would push every price down a row, so `LadderWidget` moves the scroll by as many. For
   every ladder, an outright's too: it is now held on the middle of the bid and the offer, not on the offer, and my further orders no longer move it.
 - Worked out in the GUI at each refresh, from the books on the server or a remote desk's copy of them. The order window's small ladder shows the spread's own book only.

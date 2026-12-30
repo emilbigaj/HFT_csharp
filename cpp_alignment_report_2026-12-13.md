@@ -64,6 +64,11 @@ where the two reports differ, the 2026-10-12 item wins.
 | C58 | Strategies build against PRODUCTION in place of Staging (`Strategy.targets`) | NOTHING TO PORT (C# build files) | none |
 | C59 | Profit marked at the implied quote (`Position.ImpliedProfit`); implied volume on an outright's ladder; `Context.TryGetQuote` tries again while the row is being written | Only `Context.TryGetQuote`, ported on `position-ids`; the rest is C# strategy library, GUI and simulator | none |
 | C60 | A ladder button for real and one for illustrative implied volume | NOTHING TO PORT (C# GUI) | none |
+| C61 | A backtest strategy can limit its fills per session (`Strategy.SetRiskLimit`) | NOTHING TO PORT (C# strategy library) | none |
+| C62 | A new ladder is 548 high, so two stack in a maximized workspace | NOTHING TO PORT (C# GUI) | none |
+| C63 | The risk limit window says whether it edits or requests | NOTHING TO PORT (C# GUI) | none |
+| C64 | A strategy workspace imports risk limits, and has no Requests tab | NOTHING TO PORT (C# GUI) | none |
+| C65 | One implied button on the ladder, and one to collapse the empty prices (replaces C60) | NOTHING TO PORT (C# GUI) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

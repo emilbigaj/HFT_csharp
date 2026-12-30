@@ -105,11 +105,11 @@ public sealed class RiskLimitsWidgetState
 
 /// Lists the principal's risk limits for each instrument allocated in the workspace's principal in its Limits tab, and their waiting
 /// risk-limit requests in its Requests tab, refreshed every 250 ms: a server workspace's are the firm's, a strategy workspace's the
-/// strategy's own. The Requests tab shows a red "!" while a request waits and Limits is shown. The right-click menu toggles columns on a
-/// header, edits or requests the limits on a Limits row, and anywhere on Limits imports requests from .risklimit files matched to the
-/// rows by symbol. A request row's ✅ or ❌ answers it, the buttons above answer every row
-/// shown; the server clears an answered request, so it leaves the grid (see Spec.md "Risk limit requests"). UI thread and the refresh
-/// timer's thread; cold path.
+/// strategy's own. The Requests tab, a server workspace's only, shows a red "!" while a request waits and Limits is shown. The
+/// right-click menu toggles columns on a header, edits or requests the limits on a Limits row, and anywhere on Limits imports
+/// .risklimit files matched to the rows by symbol: requests in a server workspace, edits applied at once in a strategy workspace. A
+/// request row's ✅ or ❌ answers it, the buttons above answer every row shown; the server clears an answered request, so it leaves the
+/// grid (see Spec.md "Risk limit requests"). UI thread and the refresh timer's thread; cold path.
 public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
 {
     private readonly WorkspaceContext _context;
@@ -142,6 +142,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         DataContext = this;
         RiskLimitsGrid.ItemsSource = Rows;
         RiskLimitRequestsGrid.ItemsSource = RequestRows;
+        RequestsTabItem.IsVisible = IsServerWorkspace;
 
         // Why one position for both grids: only the shown tab's grid gets the pointer
         RiskLimitsGrid.PointerMoved += (_, pointerEventArgs) => _lastPointerPosition = pointerEventArgs.GetPosition(RiskLimitsGrid);
@@ -154,6 +155,9 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
 
     // Requests are for the firm's limits only: a strategy workspace edits its strategy's own at once (see Spec.md "Risk limit requests").
     private bool IsServerWorkspace => _context.Primary is ServerContext;
+
+    // The import's menu item and dialog title: what a picked file becomes here.
+    private string ImportName => IsServerWorkspace ? "Import Requests" : "Import Risk Limits";
 
     // The principal's own rows, as its RiskLayer checks them: the firm's limit against the firm's exposure, or a strategy's against its own.
     private RiskLimit GetRiskLimit(int instrumentId) => _context.Primary.GetRiskLimit(instrumentId).Read();
@@ -248,7 +252,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
     }
 
     /// Fills the shown grid's right-click menu: column toggles on a header, on a Limits row its edit and request, and anywhere
-    /// else on Limits the import of requests from .risklimit files.
+    /// else on Limits the import of .risklimit files.
     private void OnContextMenuOpened(object? sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu contextMenu)
@@ -275,21 +279,21 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             contextMenu.Items.Add(new Separator());
         }
 
-        // Step 3: anywhere on a server workspace's Limits, a request per picked .risklimit file
-        if (shownDataGrid == RiskLimitsGrid && IsServerWorkspace)
+        // Step 3: anywhere on Limits, a request or an edit per picked .risklimit file
+        if (shownDataGrid == RiskLimitsGrid)
         {
-            MenuItem importRequestsMenuItem = new() { Header = "Import Requests", Icon = WidgetMenus.NewEmojiIcon("📥") };
-            importRequestsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Files…", "📄", async () => await ImportRequests(isFolder: false)));
-            importRequestsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Folder…", "📁", async () => await ImportRequests(isFolder: true)));
-            contextMenu.Items.Add(importRequestsMenuItem);
+            MenuItem importRiskLimitsMenuItem = new() { Header = ImportName, Icon = WidgetMenus.NewEmojiIcon("📥") };
+            importRiskLimitsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Files…", "📄", async () => await ImportRiskLimits(isFolder: false)));
+            importRiskLimitsMenuItem.Items.Add(WidgetMenus.NewMenuItem("Folder…", "📁", async () => await ImportRiskLimits(isFolder: true)));
+            contextMenu.Items.Add(importRiskLimitsMenuItem);
         }
     }
 
     private static readonly FilePickerFileType[] s_riskLimitFileTypes = [new("Risk limit files") { Patterns = ["*.risklimit"] }];
 
     /// Requests the limits in each picked .risklimit file, or each one directly in the picked folder, whose file name is a Limits
-    /// row's symbol, and skips the rest (see Spec.md "Risk limit requests"); logs a failure.
-    private async Task ImportRequests(bool isFolder)
+    /// row's symbol, and skips the rest; a strategy workspace applies them at once instead (see Spec.md "Risk limit requests"). Logs a failure.
+    private async Task ImportRiskLimits(bool isFolder)
     {
         // Why the catch: a bad file must not take down the GUI; it is logged and the files after it are not sent
         try
@@ -299,7 +303,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                 return;
             List<string> riskLimitPaths = await PickRiskLimitPaths(window.StorageProvider, isFolder);
 
-            // Step 2: a request per file whose symbol is a row, with the limits on its last line, as the server loads it
+            // Step 2: a request or an edit per file whose symbol is a row, with the limits on its last line, as the server loads it
             foreach (string riskLimitPath in riskLimitPaths)
             {
                 bool isRow = TryGetRow(Path.GetFileNameWithoutExtension(riskLimitPath), out WidgetRiskLimit? widgetRiskLimit);
@@ -307,12 +311,12 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
                 if (!isRow || riskLimitLine == null)
                     continue;
                 RiskLimit riskLimit = Json.Deserialize<RiskLimit>(riskLimitLine);
-                SendRiskLimit(ControlRiskLimit.FromRiskLimit(in riskLimit, _context.NewOrderId(widgetRiskLimit!.InstrumentId)), widgetRiskLimit.InstrumentId, isRequest: true);
+                SendRiskLimit(ControlRiskLimit.FromRiskLimit(in riskLimit, _context.NewOrderId(widgetRiskLimit!.InstrumentId)), widgetRiskLimit.InstrumentId, isRequest: IsServerWorkspace);
             }
         }
         catch (Exception exception)
         {
-            Console.WriteLine($"RiskLimitsWidget.ImportRequests: {exception.Message}");
+            Console.WriteLine($"RiskLimitsWidget.ImportRiskLimits: {exception.Message}");
         }
     }
 
@@ -326,7 +330,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         {
             IReadOnlyList<IStorageFolder> storageFolders = await storageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
             {
-                Title = "Import Requests from Folder",
+                Title = $"{ImportName} from Folder",
                 SuggestedStartLocation = startStorageFolder,
             });
             foreach (IStorageFolder storageFolder in storageFolders)
@@ -335,7 +339,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
         }
         IReadOnlyList<IStorageFile> storageFiles = await storageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import Requests from Files",
+            Title = $"{ImportName} from Files",
             AllowMultiple = true,
             SuggestedStartLocation = startStorageFolder,
             FileTypeFilter = s_riskLimitFileTypes,
@@ -380,7 +384,7 @@ public sealed partial class RiskLimitsWidget : UserControl, IWidget, IDisposable
             if (TopLevel.GetTopLevel(this) is not Window window)
                 return;
             RiskLimit riskLimit = GetRiskLimit(widgetRiskLimit.InstrumentId);
-            RiskLimitEditDialog riskLimitEditDialog = new(widgetRiskLimit.ShortSymbol, riskLimit, _context.NewOrderId(widgetRiskLimit.InstrumentId));
+            RiskLimitEditDialog riskLimitEditDialog = new(widgetRiskLimit.ShortSymbol, riskLimit, _context.NewOrderId(widgetRiskLimit.InstrumentId)) { Title = isRequest ? "Request Risk Limit" : "Edit Risk Limit" };
             ControlRiskLimit? editedControlRiskLimit = await riskLimitEditDialog.ShowDialog<ControlRiskLimit?>(window);
             if (editedControlRiskLimit == null)
                 return;

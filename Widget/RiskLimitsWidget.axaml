@@ -62,8 +62,8 @@
 			</DataGrid>
 		</TabItem>
 
-		<!-- The "!" shows while a request waits and the Limits tab is shown (Refresh sets it) -->
-		<TabItem>
+		<!-- A server workspace's only. The "!" shows while a request waits and the Limits tab is shown (Refresh sets it) -->
+		<TabItem x:Name="RequestsTabItem">
 			<TabItem.Header>
 				<StackPanel Orientation="Horizontal" Spacing="4">
 					<TextBlock Text="Requests"/>

@@ -4,6 +4,38 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — One implied button on the ladder, and one to collapse the empty prices
+
+- The two buttons are one, a white chain link on its colour, that steps through three (the user's): implied volume only while the exchange matches it (blue, the default), hidden (gray outline), always (orange). `LadderImpliedMode`, saved in the layout.
+- Every ladder has a second button that steps through every price (the default), ×5, ×10 and fully collapsed: an empty price shows only at that multiple of the tick size, or not at all (`LadderCollapse`). The button shows the step as a price (BTC 25 and 50); a widget's title is cut short when its buttons leave no room. It replaces hiding a spread's empty prices between whole ticks, there since 2026-12-29; `Spread.GetTicksPerWholeTick` is deleted.
+- The coloured buttons (the title bars', and the green, orange and red ones) keep their colour under the mouse, a shade darker, where the theme painted them gray (`ButtonStyles.axaml`).
+- The scroll is held on the market's middle after the new rows are laid out: before, adding many rows at once cut it short.
+- C++: nothing to port (C65, GUI only).
+- Tested: checks of the real widget off-screen on the ETH Mar/Apr 2027 calendar and BTC Mar 2027: each mode with matching on, off and off for the spread alone, the four price settings, the middle staying in place, the buttons under a mouse, and layouts saved and older.
+
+## 2026-12-30 — A strategy workspace imports risk limits, and has no Requests tab
+
+- Risk Limits in a strategy workspace: right-click anywhere on Limits, Import Risk Limits, Files… or Folder… (the user's). It is the server workspace's Import Requests on the same files by the same rules, but each file edits the strategy's own limits at once. `ImportRequests` is now `ImportRiskLimits`.
+- The Requests tab shows in a server workspace only: requests are made for the firm's limits.
+- C++: nothing to port (C64, GUI only): the edits are the `ControlRiskLimit` the edit window already sends.
+- Tested: 29 checks of the real widget off-screen against a server in both workspaces: files, folder, a cancelled dialog, an empty file and an unknown symbol skipped, the grid, the file on disk, the other strategy and the firm untouched, and the server workspace's requests as before.
+
+## 2026-12-30 — The risk limit window says whether it edits or requests
+
+- Request RiskLimit opened a window titled Edit Risk Limit (the user found it); it sent a request all the same. `RiskLimitsWidget.EditRiskLimit`, which knows which was clicked, now sets the title.
+- C++: nothing to port (C63, GUI only).
+
+## 2026-12-30 — A new ladder is 548 high, so two stack in a maximized workspace
+
+- `LadderWidget.DefaultHeight` 575 to 548 (the user's). A maximized workspace on a 1920x1200 monitor at 100% has 1129 inside, 32 of it the menu, so 1097 for widgets; two ladders at 575 needed 1150 and the lower ran off the bottom. A saved layout keeps its own sizes.
+- C++: nothing to port (C62, GUI only).
+
+## 2026-12-30 — A backtest strategy can limit its fills per session
+
+- `Strategy.SetRiskLimit` takes `maxFillsPerSession` as well (the user's), the lots filled in a session, buys and sells together. Left out, there is no fills limit, as before; live it still does nothing.
+- C++: nothing to port (C61, strategy library only).
+- Tested: a scratch backtest of `TemplateStrategy1` (ZC Mar27, 2026-11-02 to 11-04): 1,686 to 2,081 lots a session with no limit, exactly 50 with a limit of 50, and it traded again after each close.
+
 ## 2026-12-30 — The ladder has a button for real implied volume and one for illustrative
 
 - Two link icons in the ladder's title bar (the user's): blue shows the implied volume the exchange is matching now, on by default, as the ladder did before; orange shows the volume it is not matching now, which
