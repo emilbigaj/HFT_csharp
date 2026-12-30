@@ -3232,6 +3232,9 @@ listed.
   `Spread.AddImpliedMarketByPrice`. They read the books and `IsImpliedMatching` as they are; nothing on a wire or in shared memory
   changes. `LeggedHeader.IsOneToOne()` is the check C++'s `Client` already makes, given a name. The C# simulator books a spread fill's
   legs at the implied quote; the CME server books the leg prices CME sends, as before.
+  **Corrected the same day (HFT_cpp found it):** one change is in code C++ also has. `Context.TryGetQuote` reads the server's row again
+  while it is being written, up to 1,000 tries (`ReadTopOfBook`), where it returned false at once. Ported with `IsOneToOne` on C++'s
+  branch `position-ids` (its report, section 68). The CME server calls neither, so it needs no rebuild.
 
 ---
 

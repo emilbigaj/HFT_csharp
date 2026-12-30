@@ -17,7 +17,7 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 - **A backtest's leg prices.** A simulated spread fill books its second leg at the middle of that month's implied quote, not of its own book, which gave 0.00 for an empty one: each month's profit, and the
   split between realized and floating, are now right in a backtest; the totals were and are. CME's own rule (the last trade) was looked at and declined (the user).
 - The two-leg +1/-1 rule is `LeggedHeader.IsOneToOne()`, used by `Client.GetInstrument` and `Spread`.
-- C++: nothing to port (C59). No layout, wire or server change.
+- C++: only the retry in `Context.TryGetQuote`, already ported on its branch `position-ids` (C59). No layout, wire or server change.
 - Tested: 48,896 implied quotes the same as the best of every path tried one by one; 32,818 the same in a GUI as in a strategy; a microsecond for 10 months and 19 calendars, no allocation. The metals
   calendars' backtest of 2 to 5 November, marked both ways each minute: numbers in Spec.md "Implied quote". The outright's ladder against CME's own implied trades: gold 839 of 861, silver 801 of 811.
   No order moves: the backtest's 55,871 order messages to 5 November 12:00 UTC are the same with the library before the change and after it.
