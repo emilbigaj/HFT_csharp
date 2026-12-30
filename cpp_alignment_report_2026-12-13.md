@@ -60,6 +60,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | C54 | Logging takes 8,192 links; a live series' ring is 64 KB; `ServerSocket.PollPids` asks about each process once a pass | NOTHING TO PORT (C# Logging; `PollPids` optional, the C++ server has 64 clients at most) | none |
 | C55 | A spread's ladder shows its implied volume (`Spread.NewImpliedMarketByPrice`) | NOTHING TO PORT (C# GUI) | none |
 | C56 | A spread's legs are added to the profit series with it (`ProfitSeries.Add`) | NOTHING TO PORT (C# strategy library) | none |
+| C57 | The menus' icons are drawings; an IsFrontMonth column in Instrument Headers | NOTHING TO PORT (C# GUI) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

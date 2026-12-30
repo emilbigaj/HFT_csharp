@@ -254,6 +254,13 @@ position was found by client id × instrument id. The design's ten points were a
   not, which the user saw as dead space ("remove that dead space") and which cut names short (Risk Limit Requests'
   "MaxOrderQua…"). The right gap equals the left (the user: "make the dead space equal on the left and the right, where the
   left is the good reference"); a sorted column's arrow takes its own width inside them.
+- **Menu icons (2026-12-30).** The menus' emoji (Create Order 📝, Open Ladder 🪜 and so on) are drawings, one per emoji, in
+  `Widget/EmojiIcons.axaml`; `WidgetMenus.NewEmojiIcon` looks one up by its emoji. Why: they were text in a named emoji font,
+  and the phone showed none of them, because Android gives its emoji font no name to ask for it by. A drawing needs no font, so
+  a desk and a phone show the same icon. The drawings are Microsoft's Fluent Emoji, flat style (MIT licence, named in the
+  file). An emoji with no drawing there shows no icon, so a new menu icon adds its drawing to the file.
+- **IsFrontMonth column (2026-12-30, the user).** The InstrumentHeaders grid shows, after Contract, whether a future is its
+  product's front month now (`FutureHeader.IsFrontMonth`); blank for any other type.
 - **Alerts widget (2026-12-09).** `AlertsWidget` lists today's alerts (by UTC date, the day `AlertWriter` files them under),
   newest first by alert time. It reads `Alerts/<yyyy-MM-dd>.alert` in two folders: the principal's, which holds its algo's
   alerts, and this GUI's own `<principal>_GUI<n>`, which holds the GUI's own (a server raises none). Every second it reads

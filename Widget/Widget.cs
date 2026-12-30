@@ -224,10 +224,10 @@ public static class DataGridRows
 /// Context-menu items the widgets share. UI thread, cold path.
 public static class WidgetMenus
 {
-    public static readonly FontFamily s_emojiFontFamily = new("Segoe UI Emoji, Noto Color Emoji");   // Why named: the desk's Inter has no emoji, and its fallback drew menu icons black
+    private static readonly EmojiIcons s_emojiIcons = new();   // Why drawings: a phone gives its emoji font no name to ask for it by
 
-    /// A menu item's colour emoji icon.
-    public static TextBlock NewEmojiIcon(string emoji) => new() { Text = emoji, FontFamily = s_emojiFontFamily };
+    /// A menu item's icon: the emoji's drawing in EmojiIcons.axaml, none for an emoji that has no drawing there.
+    public static Image NewEmojiIcon(string emoji) => new() { Source = (IImage?)s_emojiIcons[emoji] };
 
     /// An item with an icon, a colour emoji or a control, that runs onClick.
     public static MenuItem NewMenuItem(string header, object icon, Action onClick, bool isEnabled = true)

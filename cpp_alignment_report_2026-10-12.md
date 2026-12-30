@@ -3222,6 +3222,9 @@ listed.
   memory changes. What it corrected in `GetBestTicks` is in P114.
 - **C56. 2026-12-30, a spread's legs are added to the profit series with it** (C# strategy library only): `ProfitSeries.Add`. A
   strategy that got only a spread's position had an empty `Profit` series. The position rows and fills it reads are unchanged.
+- **C57. 2026-12-30, the menus' icons are drawings, and Instrument Headers has an IsFrontMonth column** (C# GUI only):
+  `Widget/EmojiIcons.axaml`, `WidgetMenus.NewEmojiIcon`, `InstrumentHeadersWidget`. The column reads the future header's
+  existing `IsFrontMonth`; nothing on a wire or in shared memory changes.
 
 ---
 

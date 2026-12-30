@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2026-12-30 — Menu icons are drawings; an IsFrontMonth column in Instrument Headers
+
+- **Menu icons.** The phone showed none of the menus' emoji (found by the user): they were text in a named emoji font, and Android gives its emoji font no name to ask for it by. Each is now a drawing in
+  `Widget/EmojiIcons.axaml` (Microsoft's Fluent Emoji, flat style, MIT licence), found by its emoji in `WidgetMenus.NewEmojiIcon`; no caller changed. On the desk they look as before, a little larger.
+- **IsFrontMonth.** The Instrument Headers grid says, after Contract, whether a future is its product's front month now; blank for any other type (the user).
+- C++: nothing to port (C57). No layout, wire or server change.
+- Tested: all 13 drawings in a natively compiled menu, off-screen; the Workspace and the phone app build. Not yet looked at on a phone.
+
 ## 2026-12-30 — A strategy that trades only spreads has its profit series
 
 - `ProfitSeries.Add`: a spread's legs are added with it, each position once, and the spread gets a profit and a position series of its own, which feed no root, group or book. Before, a spread was

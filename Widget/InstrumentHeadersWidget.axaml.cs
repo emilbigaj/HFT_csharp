@@ -46,6 +46,7 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
     public double Multiplier { get; private set; }
 
     public string Contract { get; private set; } = "";             // a future's or option's contract month, its name's contract part
+    public bool? IsFrontMonth { get; private set; }                 // a future's, now; null for any other type
     public string LastTradeDate { get; private set; } = "";        // when it stops trading, yyyy-MM-dd
     public string FirstPositionDate { get; private set; } = "";    // a physical future's first position day; blank when cash-settled
     public double? StrikePrice { get; private set; }
@@ -108,13 +109,14 @@ public sealed class WidgetInstrumentHeader : INotifyPropertyChanged
         Multiplier = _instrumentHeader.Definition.Multiplier;
         TickSizeBands = NewTickSizeBandsText(in ContextManager.ServerContext.GetTickSizeBands(_instrumentHeader.Definition.TickSizeRuleType).GetReadonlyRef(), _instrumentHeader.State.TickSize);
 
-        Contract = ""; LastTradeDate = ""; FirstPositionDate = ""; StrikePrice = null; OptionType = "";
+        Contract = ""; IsFrontMonth = null; LastTradeDate = ""; FirstPositionDate = ""; StrikePrice = null; OptionType = "";
         Leg0 = ""; Leg1 = ""; Leg2 = ""; Leg3 = ""; Leg4 = ""; Leg5 = "";
 
         if (instrumentType == Data.InstrumentType.Future)
         {
             ref readonly FutureDefinition future = ref _instrumentHeader.AsFuture().Future;
             Contract = future.Contract.ToString();
+            IsFrontMonth = _instrumentHeader.AsFuture().IsFrontMonth;
             LastTradeDate = future.LastTradeTimestamp.ToDateString();
             FirstPositionDate = future.FirstPositionTimestamp == Timestamp.MinValue ? "" : future.FirstPositionTimestamp.ToDateString();
         }
@@ -209,6 +211,7 @@ public sealed partial class InstrumentHeadersWidget : UserControl, IWidget, IDis
         ["InverseTickSize"] = r => r.InverseTickSize.ToString(),
         ["Multiplier"] = r => r.Multiplier.ToString(),
         ["Contract"] = r => r.Contract,
+        ["IsFrontMonth"] = r => r.IsFrontMonth?.ToString() ?? "",
         ["LastTradeDate"] = r => r.LastTradeDate,
         ["FirstPositionDate"] = r => r.FirstPositionDate,
         ["StrikePrice"] = r => r.StrikePrice?.ToString() ?? "",

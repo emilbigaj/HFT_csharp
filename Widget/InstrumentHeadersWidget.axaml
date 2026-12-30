@@ -59,6 +59,7 @@
 			<DataGridTextColumn Header="Multiplier" Binding="{Binding Multiplier}" SortMemberPath="Multiplier" IsVisible="True" />
 			<DataGridTextColumn Header="Currency" Binding="{Binding Currency}" SortMemberPath="Currency" IsVisible="True" />
 			<DataGridTextColumn Header="Contract" Binding="{Binding Contract}" SortMemberPath="Contract" IsVisible="True" />
+			<DataGridTextColumn Header="IsFrontMonth" Binding="{Binding IsFrontMonth}" SortMemberPath="IsFrontMonth" IsVisible="True" />
 			<DataGridTextColumn Header="LastTradeDate" Binding="{Binding LastTradeDate}" SortMemberPath="LastTradeDate" IsVisible="False" />
 			<DataGridTextColumn Header="FirstPositionDate" Binding="{Binding FirstPositionDate}" SortMemberPath="FirstPositionDate" IsVisible="False" />
 			<DataGridTextColumn Header="StrikePrice" Binding="{Binding StrikePrice}" SortMemberPath="StrikePrice" IsVisible="False" />
