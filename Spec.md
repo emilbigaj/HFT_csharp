@@ -3444,8 +3444,8 @@ relay: it dials a relay desk (see "Relay") exactly as a desk dials, and to the b
 
 ### Self-update (2026-12-22)
 
-A desk or phone updates itself to the build of the end it connects to, from that build's GitHub release of HFT_csharp
-(`https://github.com/emilbigaj/HFT_csharp/releases/download/build-<number>/<file>`, `AppBuild.ReleasesUrl`), so nobody
+A desk or phone updates itself to the build of the end it connects to, from that build's GitHub release of HFT_releases
+(`https://github.com/emilbigaj/HFT_releases/releases/download/build-<number>/<file>`, `AppBuild.ReleasesUrl`), so nobody
 copies a new `HFT.apk` or exes by hand. **The rule:** a Remote compares its own build number with the number in the other
 end's first packet (the box's Local Mirror for a desk and the relay; the relay for a phone). As new or newer: it runs as it
 is, so a test build connects to an older box. Older: it takes exactly the other end's build. A build of 0 on either end (not
@@ -3466,8 +3466,8 @@ otherwise strand every desk and phone that starts (user, 2026-12-22, after a fir
 - **Publishing: every box deploy is a release.** `Publish\CME\PublishAndDeploy.ps1` picks the number, builds the box with
   it (`/p:HftBuildNumber`), and only once the box has the build (rsync and snapshot done) runs
   `Publish\RiskDesk\Publish.ps1 -BuildNumber <number> -Release` on this PC. That builds the desk exes and the APK with the
-  same number and runs `gh release create build-<number>` with `HFT.apk`, `Mirror.exe` and `Workspace.exe`, tagged at
-  GitHub's `main`; the notes name the local commit and whether the tree had uncommitted changes, since a deploy may come
+  same number and runs `gh release create build-<number>` in each of the two repos below, with `HFT.apk`, `Mirror.exe` and
+  `Workspace.exe`, tagged at its `main`; the notes name the local commit and whether the tree had uncommitted changes, since a deploy may come
   before its commit is pushed. The box never talks to GitHub. A strategy solution deployed with the same script has no
   `Publish\RiskDesk` and releases nothing (its source goes to its private repo, see "Strategy source on GitHub"). A failed release does not undo the deploy: the script says so
   and prints the command to publish it again. It needs the GitHub CLI, signed in (`winget install GitHub.cli`,
@@ -3496,8 +3496,13 @@ otherwise strand every desk and phone that starts (user, 2026-12-22, after a fir
   APK carries its config, so the tap is all the owner does. Installing ends the app, and with it the phone GUI's session, so
   its working orders are cancelled as on any close. A failure is written to the console and the app runs on. Accepted
   residual: the APK of the build now installed stays in the cache until the next update or until Android clears the cache.
-- **A private repo** would need a read-only token in both updaters (GitHub serves a private release's files only to an
-  authenticated request); not built, since the repo is public.
+- **Two repos (2027-01-01).** GitHub serves a private repo's release files only to a signed-in request, and the updaters have
+  no login. So the builds come from a public repo that holds nothing else, `HFT_releases`, and the source repo, `HFT_csharp`,
+  can be made private (the user's). Builds up to 29977349 ask `HFT_csharp`, so every release goes to both until each desk and
+  phone has moved. One left behind after that gets a 404, runs as it is, and needs the new zip or APK by hand. A release that
+  reached one repo only is finished by running `Publish.ps1` again with its number. What the public can read out of a
+  build: `Mirror.exe` and `Workspace.exe` are native code; `HFT.apk` carries the shared libraries as .NET code, which can be
+  decompiled, and the phone's config (accepted by the user).
 
 ### Strategy source on GitHub (2026-12-28)
 

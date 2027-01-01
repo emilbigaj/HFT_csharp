@@ -3,8 +3,8 @@
 # and default layouts) and the short guide beside them, into Staging\BigajRiskDesk_<template> beside this script, each zipped to
 # Staging\BigajRiskDesk_<template>.zip (see Spec.md "Risk desk package"), and the phone app every phone installs, Staging\HFT.apk (see
 # Spec.md "The phone"). Every build carries one build number: -BuildNumber (the box deploy passes the box's), else Unix time in minutes.
-# Sends nothing anywhere, unless -Release: then the APK and the two exes become GitHub release build-<number>, which older desks and
-# phones update to (see Spec.md "Self-update"). Run from anywhere: .\Publish\RiskDesk\Publish.ps1 [-BuildNumber <number>] [-Release]
+# Sends nothing anywhere, unless -Release: then the APK and the two exes become release build-<number> in two GitHub repos, which older
+# desks and phones update to (see Spec.md "Self-update"). Run from anywhere: .\Publish\RiskDesk\Publish.ps1 [-BuildNumber <number>] [-Release]
 param ([long]$BuildNumber = [Math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() / 60), [switch]$Release)
 $ErrorActionPreference = 'Stop'
 $solutionDirectory = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -65,12 +65,21 @@ if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: dotnet publish Phone failed with 
 Copy-Item (Join-Path $phonePublishDirectory 'com.bigaj.hft-Signed.apk') $apkPath -Force
 Write-Host "Publish.ps1: $apkPath, build $BuildNumber"
 
-# Step 9 (-Release only): the APK and the two exes as release build-<number>, tagged at GitHub's main; the notes name the commit built
-# here, since a deploy may run before its commit is pushed
+# Step 9 (-Release only): the APK and the two exes as release build-<number>, tagged at each repo's main; the notes name the commit built
+# here, since a deploy may run before its commit is pushed. Why two repos: builds up to 29977349 still ask HFT_csharp, so the build that moves
+# them to HFT_releases has to be there too. One that has the release is passed over, so a run that failed halfway can be repeated
 if ($Release) {
     $commitHash = git -C $solutionDirectory rev-parse HEAD
     $uncommittedNote = if (git -C $solutionDirectory status --porcelain) { ' plus uncommitted changes' } else { '' }
-    gh release create "build-$BuildNumber" $apkPath (Join-Path $buildDirectory 'Mirror.exe') (Join-Path $buildDirectory 'Workspace.exe') --repo emilbigaj/HFT_csharp --target main --title "Build $BuildNumber" --notes "Built from local commit $commitHash$uncommittedNote."
-    if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: gh release create failed with exit code $LASTEXITCODE; see the output above (needs the GitHub CLI, signed in: winget install GitHub.cli, then gh auth login)" }
-    Write-Host "Publish.ps1: released build $BuildNumber"
+    foreach ($repositoryName in 'HFT_releases', 'HFT_csharp') {
+        $releaseTags = gh release list --repo "emilbigaj/$repositoryName" --limit 1000 --json tagName --jq '.[].tagName'
+        if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: gh release list of $repositoryName failed with exit code $LASTEXITCODE; see the output above (needs the GitHub CLI, signed in: winget install GitHub.cli, then gh auth login)" }
+        if ($releaseTags -contains "build-$BuildNumber") {
+            Write-Host "Publish.ps1: $repositoryName already has build $BuildNumber"
+            continue
+        }
+        gh release create "build-$BuildNumber" $apkPath (Join-Path $buildDirectory 'Mirror.exe') (Join-Path $buildDirectory 'Workspace.exe') --repo "emilbigaj/$repositoryName" --target main --title "Build $BuildNumber" --notes "Built from local commit $commitHash$uncommittedNote."
+        if ($LASTEXITCODE -ne 0) { throw "Publish.ps1: gh release create in $repositoryName failed with exit code $LASTEXITCODE; see the output above" }
+        Write-Host "Publish.ps1: released build $BuildNumber in $repositoryName"
+    }
 }

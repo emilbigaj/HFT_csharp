@@ -109,8 +109,8 @@ if ($LASTEXITCODE -ne 0)
 	exit
 }
 
-# 7. On GitHub, only once the box has the build: HFT's exes and app as the public release build-<number>, for desks and phones (the box never
-# talks to GitHub); a strategy's source to its own private repo, tagged build-<number>
+# 7. On GitHub, only once the box has the build: HFT's exes and app as release build-<number> in HFT_releases and HFT_csharp, for desks and phones (the
+# box never talks to GitHub); a strategy's source to its own private repo, tagged build-<number>
 if (Test-Path $deskPublishScript)
 {
 	Write-Host "`n[4/4] Publishing build $buildNumber for desks and phones..." -ForegroundColor Yellow

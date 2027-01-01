@@ -12,7 +12,7 @@ namespace Tools;
 /// runs as it is, so a test build can connect to an older box (see Spec.md "Self-update"). Cold path.
 public static class AppBuild
 {
-    public static string ReleasesUrl { get; set; } = "https://github.com/emilbigaj/HFT_csharp/releases/download";   // + /build-<number>/<file>
+    public static string ReleasesUrl { get; set; } = "https://github.com/emilbigaj/HFT_releases/releases/download";   // + /build-<number>/<file>; public, builds only, so the source repo can be private
     public static long Number { get; } = ReadNumber();
 
     /// The build that a Remote on this build must take before running against an end on otherBuildNumber: that build when this one

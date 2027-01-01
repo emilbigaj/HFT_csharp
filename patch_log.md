@@ -4,6 +4,12 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2027-01-01 — Desks and phones update from HFT_releases
+
+- `AppBuild.ReleasesUrl` points to the new public repo `HFT_releases`, which holds builds only, so the source repo `HFT_csharp` can be made private (the user's). `Publish.ps1 -Release` makes the release in both, because builds up to 29977349 still ask `HFT_csharp`; a repo that already has it is passed over, so a run that failed halfway can be repeated.
+- `HFT_csharp` stays public until the relay, every desk and every phone runs a build with this change. One left behind needs the new zip or APK by hand.
+- C++: nothing to port.
+
 ## 2027-01-01 — Broken tick data is refused, not replayed
 
 - A tick file may not go back in time, hold an order message that does not fit the book, or leave the book crossed while the market is open (the user's: fix the data at its cause, check it with the simulator's own book, and fail loudly). The writer refuses to write the first; the reader and the simulator refuse all three, naming the contract or file, the time and what to do.
