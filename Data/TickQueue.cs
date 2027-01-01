@@ -1,6 +1,7 @@
 ﻿//BEGIN_FILE HFT/Data/TickQueue.cs
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -36,11 +37,18 @@ namespace Data
                 Thread.Sleep(1);
         }
 
-        /// Tops the ring up and sleeps while it is full; returns at the end of the file or once Stop is called.
+        /// Tops the ring up and sleeps while it is full; returns at the end of the file, once Stop is called, or where the file is broken.
         private void FillUntilEndOfStream(TickQueue tickQueue)
         {
-            while (!_isStopping && tickQueue.TryFill())   // Why sleep: a full ring needs nothing until the clock thread reads (see Spec.md "Backtest file reading and merge")
-                Thread.Sleep(1);
+            try
+            {
+                while (!_isStopping && tickQueue.TryFill())   // Why sleep: a full ring needs nothing until the clock thread reads (see Spec.md "Backtest file reading and merge")
+                    Thread.Sleep(1);
+            }
+            catch (Exception exception)
+            {
+                tickQueue.Fail(exception);   // Why handed on: this thread reads ahead, and the run has to end where the file is broken (see Spec.md "Broken tick data")
+            }
             Interlocked.Decrement(ref _threadsCount);
         }
     }
@@ -231,9 +239,27 @@ namespace Data
         public bool EndOfStream
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return _endOfStream; }
+            get { return Volatile.Read(ref _endOfStream); }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             private set { Volatile.Write(ref _endOfStream, value); }
+        }
+
+        private volatile Exception? _exception;   // what stopped the file's reading; set by the worker before EndOfStream, null again once the consumer was told
+
+        /// Ends the queue where its file cannot be read on: the consumer still gets every event before that, then this exception, once.
+        internal void Fail(Exception exception)
+        {
+            _exception = exception;
+            EndOfStream = true;
+        }
+
+        // Tells the consumer, once, what stopped the file's reading
+        private void ThrowIfFailed()
+        {
+            Exception? exception = _exception;
+            _exception = null;
+            if (exception != null)
+                ExceptionDispatchInfo.Throw(exception);
         }
 
         private int _bytesRead = 0;
@@ -278,25 +304,19 @@ namespace Data
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryPeek(out ReadOnlySpan<byte> dst)
         {
-            if (IsEmpty && EndOfStream)
-            {
-                dst = default;
-                return false;
-            }
             SpinWait spinner = default;
             while (true)
             {
-                bool isEmpty = IsEmpty;
+                bool isEndOfStream = EndOfStream;   // Why before IsEmpty: read after it, an event written just before the end would be missed
+                if (!IsEmpty)
+                    break;
 
-                if (isEmpty && EndOfStream)
+                if (isEndOfStream)
                 {
+                    ThrowIfFailed();
                     dst = default;
                     return false;
                 }
-
-                if (!isEmpty)
-                    break;
-
 
                 if (spinner.Count > 20)
                     Thread.Yield();
@@ -338,6 +358,7 @@ namespace Data
                 SpinWait spinner = default;
                 while (IsEmpty)
                 {
+                    ThrowIfFailed();   // Why: a file can break between this wrap and the event behind it
                     if (spinner.Count > 20)
                         Thread.Yield();
                     spinner.SpinOnce();

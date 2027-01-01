@@ -76,6 +76,8 @@ public class Scenario
         // Why after the strategies: their constructors build the clients, and the first one's workspace shows its folder's alerts
         AlertManager = new AlertManager(Clients[0].Context);
         Clock.Exception += AlertManager.OnException;
+        if (Clock.Mode == ClockMode.Simulation)
+            Clock.Exception += Console.WriteLine;   // Why: a backtest is watched on its console, and what ended it has to show there
 
 
         if (Clock.Mode == ClockMode.Realtime)

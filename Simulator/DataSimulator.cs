@@ -213,7 +213,6 @@ public class DataSimulator
             // Why a copy, dequeued before it is processed: each file queue's front is then the event behind this one, which the engine's stamps look at (see spec.txt)
             Span<byte> src = _eventBuffer.AsSpan(0, head.Length);
             head.CopyTo(src);
-            _tickMerge.Dequeue();
             ref readonly TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(src);
 
             if (tickHeader.ExchangeTimestamp.Date > _date)
@@ -224,6 +223,7 @@ public class DataSimulator
 
             try
             {
+                _tickMerge.Dequeue();   // Why inside: it looks at the event behind this one, and throws when the file is broken there (see Spec.md "Broken tick data")
                 if (tickHeader.TickType == TickType.GenericTick)
                 {
                     Tick tick = MemoryMarshal.AsRef<Tick>(src);
@@ -256,6 +256,7 @@ public class DataSimulator
             {
                 // Why end the run: a message that failed part-way leaves the book damaged, and a retry would apply it twice; nothing after it can be trusted (see spec.txt)
                 Clock.Stop();
+                Environment.ExitCode = 1;   // a script that runs backtests sees that this one did not get to its end
                 throw;
             }
         }

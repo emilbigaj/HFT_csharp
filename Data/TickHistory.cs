@@ -48,6 +48,9 @@ public struct TickHistoryHeader
     }
 }
 
+/// How a tick file ended: where its footer stood and every byte from there on. TickHistory.RestoreEnd puts the file back to it.
+public readonly record struct TickHistoryEnd(long FooterPosition, byte[] FooterBytes);
+
 [RegisterJson]
 public class TickHistorySearch
 {
@@ -200,9 +203,10 @@ public class TickHistoryWriter : IDisposable
             if (TickHistory.TickType == TickType.MarketByPrice)
             {
                 LimitedStream limitedStream = new LimitedStream(_fileStream, _fileStream.Length - _fileStream.Position);
-                DecompressionStream decompressionStream = new DecompressionStream(limitedStream, TickHistory.Decompressor);
+                using Decompressor decompressor = TickHistory.NewDecompressor();
+                DecompressionStream decompressionStream = new DecompressionStream(limitedStream, decompressor);
                 Span<byte> header = stackalloc byte[64];
-                int bytesNeeded = TickHistory.MoveNext(_fileStream, ref limitedStream, ref decompressionStream, ref _tomorrow, header, out TickType tickType);
+                int bytesNeeded = TickHistory.MoveNext(_fileStream, decompressor, ref limitedStream, ref decompressionStream, ref _tomorrow, header, out TickType tickType);
                 Span<byte> dst = stackalloc byte[bytesNeeded];
                 header[..Math.Min(header.Length, dst.Length)].CopyTo(dst);
                 ref MarketByPrice mbp = ref MemoryMarshal.AsRef<MarketByPrice>(dst);
@@ -216,9 +220,10 @@ public class TickHistoryWriter : IDisposable
             else if (TickHistory.TickType == TickType.MarketByOrder)
             {
                 LimitedStream limitedStream = new LimitedStream(_fileStream, _fileStream.Length - _fileStream.Position);
-                DecompressionStream decompressionStream = new DecompressionStream(limitedStream, TickHistory.Decompressor);
+                using Decompressor decompressor = TickHistory.NewDecompressor();
+                DecompressionStream decompressionStream = new DecompressionStream(limitedStream, decompressor);
                 Span<byte> header = stackalloc byte[64];
-                int bytesNeeded = TickHistory.MoveNext(_fileStream, ref limitedStream, ref decompressionStream, ref _tomorrow, header, out TickType tickType);
+                int bytesNeeded = TickHistory.MoveNext(_fileStream, decompressor, ref limitedStream, ref decompressionStream, ref _tomorrow, header, out TickType tickType);
                 byte[] rented = _byteArrayPool.Rent(bytesNeeded);   // MBO snapshots are MBs: rent, not stackalloc
                 Span<byte> dst = rented.AsSpan(0, bytesNeeded);
                 header[..Math.Min(header.Length, dst.Length)].CopyTo(dst);
@@ -339,6 +344,10 @@ public class TickHistoryWriter : IDisposable
 
     private void EnsureHeader(Timestamp timestamp)
     {
+        // Why here: every write passes it before its first byte, so a broken file is never made (see Spec.md "Broken tick data")
+        if (timestamp < _tomorrow.ExchangeTimestamp)
+            throw new InvalidDataException($"TickHistoryWriter.EnsureHeader: {TickHistory.FilePath}: the next message is at {timestamp}, must not be earlier than the last one at {_tomorrow.ExchangeTimestamp}; the source has to write its messages in time order");
+
         if (_fileStream.Position == 0)
         {
             _today = new TickHistoryHeader
@@ -427,6 +436,7 @@ public class TickHistoryReader : IDisposable
     private FileStream _fileStream;
     private LimitedStream _limitedStream;
 
+    private readonly Decompressor _decompressor;   // this reader's own: it holds its place inside the block
     private DecompressionStream _decompressionStream;
     public Timestamp Begin { get; }
     public Timestamp End { get; }
@@ -448,7 +458,8 @@ public class TickHistoryReader : IDisposable
         _fileStream = new FileStream(TickHistory.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, FileOptions.SequentialScan);
         TickHistory.Navigate(_fileStream, ref _today, Begin);
         _limitedStream = new LimitedStream(_fileStream, _today.Length);
-        _decompressionStream = new DecompressionStream(_limitedStream, TickHistory.Decompressor);
+        _decompressor = TickHistory.NewDecompressor();
+        _decompressionStream = new DecompressionStream(_limitedStream, _decompressor);
     }
 
     private object _lock = new object();
@@ -463,6 +474,7 @@ public class TickHistoryReader : IDisposable
                 _limitedStream?.Dispose();
                 _fileStream?.Dispose();
                 _decompressionStream?.Dispose();
+                _decompressor?.Dispose();
             }
         }
     }
@@ -475,7 +487,7 @@ public class TickHistoryReader : IDisposable
             return 0;
         }
 
-        int bytes = TickHistory.MoveNext(_fileStream, ref _limitedStream, ref _decompressionStream, ref _today, dst, out tickType);
+        int bytes = TickHistory.MoveNext(_fileStream, _decompressor, ref _limitedStream, ref _decompressionStream, ref _today, dst, out tickType);
 
         if (_today.ExchangeTimestamp >= End)
             return 0;
@@ -500,29 +512,10 @@ public class TickHistoryReader : IDisposable
 public class TickHistory
 {
     public static readonly int SizeOfHeader = Unsafe.SizeOf<TickHistoryHeader>();
-    private Decompressor? _decompressor = null;
-    public Decompressor Decompressor
-    {
-        get
-        {
-            if (Dictionary == null)
-                InitCompressors(DictionaryPath);
-            return _decompressor!;
-        }
-    }
-
-    private Compressor? _compressor = null;
-    public Compressor Compressor
-    {
-        get
-        {
-            if (Dictionary == null)
-                InitCompressors(DictionaryPath);
-            return _compressor!;
-        }
-        
-    }
-    private byte[]? Dictionary { get; set; } = null;
+    private byte[]? _dictionary;       // the folder's zstd dictionary; read once
+    private byte[] Dictionary => _dictionary ??= File.ReadAllBytes(DictionaryPath);
+    private Compressor? _compressor;
+    public Compressor Compressor => _compressor ??= NewCompressor();
 
     public FileSystemPath DirectoryPath { get; init; } = @"Z:\TickHistory";
     public FileSystemPath DictionaryPath => Path.Combine(DirectoryPath, "TickHistory.zd");
@@ -542,11 +535,7 @@ public class TickHistory
         Format = format;
     }
 
-    public void Dispose()
-    {
-        Compressor?.Dispose();
-        Decompressor?.Dispose();
-    }
+    public void Dispose() => _compressor?.Dispose();
 
     public static TickHistory FromFilePath(FileSystemPath filePath)
     {
@@ -573,16 +562,19 @@ public class TickHistory
         return tickHistory;
     }
 
-    private void InitCompressors(string filePath)
+    private Compressor NewCompressor()
     {
-        if (Dictionary == null)
-        {
-            Dictionary = File.ReadAllBytes(filePath);
-            _decompressor = new Decompressor();
-            _decompressor.LoadDictionary(Dictionary);
-            _compressor = new Compressor();
-            _compressor.LoadDictionary(Dictionary);
-        }
+        Compressor compressor = new Compressor();
+        compressor.LoadDictionary(Dictionary);
+        return compressor;
+    }
+
+    // Why one for each reader: it holds the place inside a block, so sharing one breaks the next reader when another is closed half-way or reads beside it
+    internal Decompressor NewDecompressor()
+    {
+        Decompressor decompressor = new Decompressor();
+        decompressor.LoadDictionary(Dictionary);
+        return decompressor;
     }
 
     internal static void RestoreTickHeader(ref TickHistoryHeader day, ref TickHeader tick)
@@ -821,7 +813,7 @@ public class TickHistory
         */
     }
 
-    internal int MoveNext(FileStream fileStream, ref LimitedStream limitedStream, ref DecompressionStream decompressionStream, ref TickHistoryHeader today, Span<byte> dst, out TickType tickType)
+    internal int MoveNext(FileStream fileStream, Decompressor decompressor, ref LimitedStream limitedStream, ref DecompressionStream decompressionStream, ref TickHistoryHeader today, Span<byte> dst, out TickType tickType)
     {
         if (dst.Length < 64)
             throw new ArgumentException("dst must be at least 64 bytes");
@@ -842,11 +834,16 @@ public class TickHistory
                 return 0;
             }
             limitedStream = new LimitedStream(fileStream, today.Length);
-            decompressionStream = new DecompressionStream(limitedStream, Decompressor);
+            decompressionStream = new DecompressionStream(limitedStream, decompressor);
             bytesRead = ReadExact(decompressionStream, dst.Slice(0, sizeOfTickHeader));
         }
         ref TickHeader tickHeader = ref MemoryMarshal.AsRef<TickHeader>(dst);
         tickType = tickHeader.TickType;
+        // Why here: a file stores each time as the step from the one before, so a step below zero is a message out of order, whatever its type
+        long stepNanoseconds = tickHeader.ExchangeTimestamp.NanosSinceEpoch;
+        if (stepNanoseconds < 0)
+            throw new InvalidDataException($"TickHistory.MoveNext: {FilePath}: a message at {today.ExchangeTimestamp.AddNanoseconds(stepNanoseconds)} follows one at {today.ExchangeTimestamp}, must not be earlier; the file is broken, build it again from the raw data");
+
         // Every Tick-shaped (64-byte) record shares one decode path.
         if (tickHeader.TickType == TickType.GenericTick)
         {
@@ -952,7 +949,43 @@ public class TickHistory
             return footer;
         }
     }
-    
+
+    /// How the file ends now, taken before a writer opens it, so RestoreEnd can take out what that writer adds; no bytes when there is no
+    /// file yet. Cold path.
+    public TickHistoryEnd GetEnd()
+    {
+        if (!File.Exists(FilePath))
+            return new TickHistoryEnd(0, []);
+        long footerPosition = Footer.Position;
+        using FileStream fileStream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        byte[] footerBytes = new byte[fileStream.Length - footerPosition];
+        fileStream.Position = footerPosition;
+        fileStream.ReadExactly(footerBytes);
+        return new TickHistoryEnd(footerPosition, footerBytes);
+    }
+
+    /// Puts the file back to this end, byte for byte, taking out everything written since; a file that did not exist then is deleted. Its
+    /// writer must be closed first. Cold path.
+    public void RestoreEnd(in TickHistoryEnd tickHistoryEnd)
+    {
+        // Step 1: a file that is new since has nothing to go back to
+        if (tickHistoryEnd.FooterBytes.Length == 0)
+        {
+            File.Delete(FilePath);
+            return;
+        }
+
+        // Step 2: the footer over what was written on it, then the cut. Why in this order: killed between the two, the file already ends there
+        using (FileStream fileStream = new FileStream(FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            fileStream.Position = tickHistoryEnd.FooterPosition;
+            fileStream.Write(tickHistoryEnd.FooterBytes);
+            fileStream.SetLength(fileStream.Position);
+        }
+
+        // Step 3: the creation time says the last message's time, as the writer's close leaves it
+        File.SetCreationTimeUtc(FilePath, Footer.ExchangeTimestamp.ToDateTime);
+    }
 
     public static byte[] ToDict(System.Collections.Generic.IEnumerable<byte[]> samples)
     {

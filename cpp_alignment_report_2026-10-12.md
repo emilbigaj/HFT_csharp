@@ -3244,6 +3244,8 @@ listed.
 - **C64. 2026-12-30, a strategy workspace imports risk limits, and has no Requests tab** (C# GUI only): `RiskLimitsWidget.ImportRiskLimits` sends the
   existing `ControlRiskLimit` per file. No layout, wire or server change.
 - **C65. 2026-12-30, one implied button on the ladder, and one to collapse the empty prices** (C# GUI only): `LadderWidget`, `WidgetContainer`. Replaces C60's two buttons.
+- **C66. 2027-01-01, broken tick data is refused, not replayed** (C# backtests and the Databento converter only): `TickHistoryWriter`, `TickHistory`,
+  `TickQueue`, the new `RecordedMarket` and `TickHistoryCheck`, and the simulator. No layout, wire or server change; tick files exist in C# only.
 
 ---
 

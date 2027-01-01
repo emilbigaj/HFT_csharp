@@ -43,8 +43,7 @@ public class InstrumentSimulator
     public int _bidMask = 0;
     public int _askMask = 0;
     private MarketByPrice64 _marketByPrice64 = new MarketByPrice64();
-    private readonly MarketByPriceFromOrders _marketByPriceFromOrders = new MarketByPriceFromOrders();   // the recorded MBO's full depth
-    private MarketByPrice64 _recordedMarketByPrice64 = new MarketByPrice64();   // the recorded market alone, without our orders: the window the converter keeps and refills
+    private readonly RecordedMarket _recordedMarket;   // the market as the MBO files tell it, without our orders; throws where they are broken (see Spec.md "Broken tick data")
     private readonly ArrayList<Level> _changedBids = new ArrayList<Level>(64);   // the levels the recorded message wrote, last total per price; one message at a time
     private readonly ArrayList<Level> _changedAsks = new ArrayList<Level>(64);
     private Timestamp _exchangeEventTimestamp;   // the exchange time of the recorded event being applied: every message with it is one aggressor's doing
@@ -68,8 +67,8 @@ public class InstrumentSimulator
     // Ahead-blob seeding: full-depth totals when MBO data drives this instrument (the side has levels), the windowed book otherwise
     internal int GetMarketQuantity(Side side, int ticks)
     {
-        if (_marketByPriceFromOrders.HasLevels(side))
-            return _marketByPriceFromOrders.GetQuantity(side, ticks);
+        if (_recordedMarket.HasLevels(side))
+            return _recordedMarket.GetQuantity(side, ticks);
         return side == Side.Buy ? _marketByPrice64.GetBidQuantity(ticks) : _marketByPrice64.GetAskQuantity(ticks);
     }
 
@@ -81,6 +80,7 @@ public class InstrumentSimulator
         InstrumentDetails = instrumentDetails;
         InstrumentId = instrumentId;
         _instrument = exchangeSimulator.ServerSimulator.ServerContext.GetInstrument(instrumentId);
+        _recordedMarket = new RecordedMarket(instrumentDetails.Symbology.Symbol);
         _minClientOrderId = new ulong[ExchangeSimulator.ServerSimulator.ServerHeader.ClientIds.Length];
         Buys = new OrderManager(this, Side.Buy);
         Sells = new OrderManager(this, Side.Sell);
@@ -108,6 +108,7 @@ public class InstrumentSimulator
     public void OnRecordedTradingStatus(ref TradingStatusUpdate tradingStatusUpdate)
     {
         _hasRecordedTradingStatus = true;
+        _recordedMarket.OnTradingStatus(in tradingStatusUpdate);
         // Why the check: each day restates the status in effect at 00:00 UTC, which is usually no change
         if (!tradingStatusUpdate.IsSameStatus(in _tradingStatusUpdate))
             OnTradingStatus(ref tradingStatusUpdate);
@@ -190,13 +191,14 @@ public class InstrumentSimulator
         if (mbo.TickHeader.TickType == TickType.MarketByOrderSnapshot)
         {
             // the converter rebuilds the recorded book silently; its snapshot diffs through the MBP path instead
-            _marketByPriceFromOrders.Apply(src, ref _recordedMarketByPrice64);
-            ThrowIfRecordedFeedNotValid(in mbo.TickHeader);
+            NoPriceLevelChanged noPriceLevelChanged = default;
+            _recordedMarket.Apply(src, ref noPriceLevelChanged);
 
-            int size = MarketByPrice.SizeOf(_recordedMarketByPrice64.BidsCount, _recordedMarketByPrice64.AsksCount);
+            ref MarketByPrice64 recordedMarketByPrice64 = ref _recordedMarket.MarketByPrice64;
+            int size = MarketByPrice.SizeOf(recordedMarketByPrice64.BidsCount, recordedMarketByPrice64.AsksCount);
             byte[] rented = ExchangeSimulator.ByteArrayPool.Rent(size);
             Span<byte> snapshotSpan = rented;
-            ref MarketByPrice snapshot = ref _recordedMarketByPrice64.CopyToSnapshot(InstrumentId, ref snapshotSpan);
+            ref MarketByPrice snapshot = ref recordedMarketByPrice64.CopyToSnapshot(InstrumentId, ref snapshotSpan);
             OnMarketByPrice(in snapshot, snapshotSpan);
             ExchangeSimulator.ByteArrayPool.Return(rented);
         }
@@ -228,8 +230,7 @@ public class InstrumentSimulator
             _changedBids.Clear();
             _changedAsks.Clear();
             ChangedLevelsCollector changedLevelsCollector = new ChangedLevelsCollector(this);
-            _marketByPriceFromOrders.Apply(src, ref _recordedMarketByPrice64, ref changedLevelsCollector);
-            ThrowIfRecordedFeedNotValid(in mbo.TickHeader);
+            _recordedMarket.Apply(src, ref changedLevelsCollector);
             OnChangedLevels(in mbo.TickHeader);
         }
         _inOnMarketByOrder = false;
@@ -247,13 +248,6 @@ public class InstrumentSimulator
         Span<Level> asks = update.AsksAsSpan(span);
         for (int levelIndex = 0; levelIndex < _changedAsks.Count; levelIndex++) asks[levelIndex] = _changedAsks[levelIndex];
         OnMarketByPrice(in update, span);
-    }
-
-    // A recorded MBO feed the converter cannot apply is a corrupt tick file: fail loudly, naming it, as the old aggregation did
-    private void ThrowIfRecordedFeedNotValid(in TickHeader header)
-    {
-        if (!_marketByPriceFromOrders.IsValid)
-            throw new InvalidOperationException($"InstrumentSimulator.OnMarketByOrder: instrument {InstrumentId}, MBO message at {header.ExchangeTimestamp} cannot be applied (a level went negative, an unknown action or more far prices than the list holds); if the far prices are real, widen PriceLevelsByTicks.s_defaultWidth, otherwise the tick file is corrupt, rebuild it from the raw download");
     }
 
     // Pass 1 of an MBO update: one kind of print, in stream order within the array, then the trade the client is told of. A print that

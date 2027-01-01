@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2027-01-01 — Broken tick data is refused, not replayed
+
+- A tick file may not go back in time, hold an order message that does not fit the book, or leave the book crossed while the market is open (the user's: fix the data at its cause, check it with the simulator's own book, and fail loudly). The writer refuses to write the first; the reader and the simulator refuse all three, naming the contract or file, the time and what to do.
+- `Data.RecordedMarket` holds the last two rules. The simulator plays every recorded order message through it, and the new `TickHistoryCheck.ThrowIfBroken` plays a written file through it; the Databento converter runs that on each day it writes.
+- A backtest that meets a broken file replays everything before it, then stops: alert, console, exit code 1. Before, a fault on a file's reading thread killed the process, and one on the clock thread showed only in the alert file.
+- `TickHistory.GetEnd` and `RestoreEnd` take a written day back, byte for byte, so a day that fails the check no longer means rebuilding the product.
+- Found on the way: `TickQueue.TryPeek` read "empty" before "end of file", so an event written just before the end could be missed. The two are now read the other way round.
+- Each `TickHistoryReader` has its own decompressor (found by the Databento session). They shared the one of their `TickHistory`, so a reader opened after another was closed half-way, or beside another, failed with "Data corruption detected" on a sound file. Backtests were not affected: they open each file once.
+- Breaks: a backtest over a file made before the converter had its new rules stops at the first bad night (about a third of the contracts, nearly all on 2026-07-30). PRODUCTION is not rebuilt until the rebuilt files are in place.
+- C++: nothing to port (C66).
+- Tested in scratch: the writer refuses for each kind of file (20 checks); 4,473 file queues broken at random points, 891,049 messages, none lost, none hung; 269 written files taken back byte for byte and the day written again the same; 243 files from both libraries identical; the check on 927 random contracts, 902 sound, 23 with a late order at midnight, 2 crossed by dead orders (2025-11-28), no false alarm; Nikkei stops at 2026-07-30 00:00 on today's files and runs through on rebuilt ones (487 fills); fills unchanged on ordinary days (Nikkei 454, soybeans 10,070); no slower.
+
 ## 2026-12-30 — One implied button on the ladder, and one to collapse the empty prices
 
 - The two buttons are one, a white chain link on its colour, that steps through three (the user's): implied volume only while the exchange matches it (blue, the default), hidden (gray outline), always (orange). `LadderImpliedMode`, saved in the layout.

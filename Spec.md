@@ -3742,6 +3742,59 @@ id 0. `SetHeaders` restores `_nextPriorityId` from the footer, so the resume rol
 and snapshot from the same base: byte identity holds only while that restore sits directly after the
 footer `Navigate`.
 
+## Broken tick data (2027-01-01)
+
+A tick file that is wrong is fixed where it is made and refused where it is read; nothing steps around it quietly (the
+user's). A good file never breaks three rules:
+
+1. **Exchange time never goes back.** `TickHistoryWriter.EnsureHeader`, which every write passes, throws before the first
+   byte of such a message is written. `TickHistory.MoveNext` throws on reading one: a file stores each time as the step
+   from the one before, so a step below zero is out of order, whatever the message holds. Equal times are fine.
+2. **Every order message fits the book:** no level goes negative, no unknown action, no more far prices than the list
+   holds.
+3. **The book is never crossed while the market is open.** The exchange matches such orders at once, so a book that stays
+   crossed holds orders that were not there. It is judged only once exchange time has moved past both the last event and
+   the last trading status: an event is every message with its time, and an opening uncrosses the book in messages with
+   the opening's own time.
+
+`Data.RecordedMarket` holds rules 2 and 3 over one contract's full-depth book, its 64-tick book and its recorded status.
+The simulator plays every recorded order message through it (`InstrumentSimulator._recordedMarket`), and
+`TickHistoryCheck.ThrowIfBroken` plays a written file through it, so what passes in one passes in the other. A converter
+runs the check on each day it has written, before that day counts as done; a new data source's files go through it once.
+All three rules throw `InvalidDataException`, naming the contract or the file, the time and what to do.
+
+- **A broken file ends a backtest where it is broken.** The thread that reads a file runs ahead of the clock, so it hands
+  the exception to its file queue (`TickQueue.Fail`). The clock thread replays every event before it, then gets the
+  exception once, and the run ends as for any message that fails (Simulator/spec.txt): the alert, the exception on the
+  console (`Scenario.Start`, backtests only) and exit code 1. What the run did until then is kept. Before, an exception on
+  a reading thread killed the process at once.
+- **Each reader has its own decompressor** (`TickHistory.NewDecompressor`). It holds the place inside the block being read, so when
+  a `TickHistory` shared one among its readers, a reader opened after another was closed half-way, or beside another, failed
+  with "Data corruption detected" on a sound file. Opening a file takes about 0.53 ms, before 0.76.
+- **A day can be taken back.** `TickHistory.GetEnd`, called before the day's writer opens the file, keeps where the footer
+  stands and every byte from there on; `TickHistory.RestoreEnd` puts them back and cuts the file behind them. The file is
+  then byte for byte the one of before, and a file that was new is deleted. The footer is kept whole, not only its header,
+  because the writer goes over the old 3-byte end-of-frame marker too (see "TickHistoryWriter crash safety"). Tested on the
+  Databento converter: 269 files written on three days (a weekday, a Sunday and 2026-07-30), all taken back byte for byte,
+  and the same day run again gave the same files.
+- **What it found, and no false alarm.** Over 927 random futures and spreads from 2024-09 to 2026-07-29, 902 are sound, 23
+  hold an order from just before a midnight behind that midnight's book, and 2 were crossed on 2025-11-28 by orders that
+  were no longer there (the vendor restarted during CME's outage). On 2026-07-30 the vendor sent, at midnight, the book of
+  14:29:23 UTC of the day before, and restarted 2.3 ms later: 353,877 false orders in 3,950 contracts. In busy contracts they
+  went at the first trade; in quiet ones they stayed (45 of 1,206 contracts followed still held them on 2026-12-28). In a
+  backtest MNK and MNI went silent there: the server's book refused the message that went back in time but still passed on
+  its trade, so the strategy's book was off by those lots from then on. The converter's rules against all of this are in
+  the Databento project's spec.md; with them, no file of the days above breaks a rule.
+- **Not judged:** a source with no recorded trading status (rule 3 needs it: pass null to the check). Stocks are untested;
+  options were tested on one day (269 contracts, sound).
+- **Left as it is:** on 2026-07-30, from the vendor's restart to a contract's first trade, the book is a best guess, because
+  the vendor lost those orders.
+- **Cost.** The book step of a recorded order message takes 42.1 ns instead of 38.0, no allocation; a whole backtest takes
+  no longer (soybeans, four days: 10.7 to 11.7 s, before 12.1 to 12.3 s). Files in order come out of the writer with the
+  same bytes as before (243 files compared).
+- **When it goes live.** Files made before the converter had these rules break them: about a third of all contracts, nearly
+  all on 2026-07-30. PRODUCTION gets this library only once the rebuilt files are in place.
+
 ## Markouts (2026-11-20)
 
 A markout is the best bid and ask, and the strategy's fair value, at a moment measured from a fill: just before it, at
@@ -4929,10 +4982,10 @@ MarketByPriceFromOrders.cs`).
   The one-message snapshot is those three calls. The book is not valid while a snapshot loads; a part that cannot go in, or
   a `Reset` before the end, leaves it empty and not valid until the next snapshot.
 - **A feed it cannot apply.** A level going negative, an unknown action or a 65th far price empties the book and sets
-  `IsValid` false until the next snapshot, so nothing quotes off a wrong book. The simulator turns that into an exception
-  naming the message: a recorded file that does this is corrupt. `Reset` does the same for a fault the feed handler sees
+  `IsValid` false until the next snapshot, so nothing quotes off a wrong book. `RecordedMarket` turns that into an exception
+  naming the contract and the time: a recorded file that does this is broken (see "Broken tick data"). `Reset` does the same for a fault the feed handler sees
   itself: a packet gap, a channel reset, or the book disagreeing with the exchange's own 10-level book.
-- **The simulator.** `InstrumentSimulator` keeps the recorded market's own 64-tick book (without our orders) and passes every
+- **The simulator.** `InstrumentSimulator` keeps the recorded market's own 64-tick book (`RecordedMarket`, without our orders) and passes every
   level the converter writes, refills included, through a struct receiver (`IPriceLevelChanged`, no delegate) into the
   update it already runs through the MBP pipeline. A snapshot goes through as the converter's book. `GetMarketQuantity`
   reads full depth from it. `MarketByPriceByOrder` and `SideByPriceByOrder` are deleted.
