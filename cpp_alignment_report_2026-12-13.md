@@ -70,6 +70,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | C64 | A strategy workspace imports risk limits, and has no Requests tab | NOTHING TO PORT (C# GUI) | none |
 | C65 | One implied button on the ladder, and one to collapse the empty prices (replaces C60) | NOTHING TO PORT (C# GUI) | none |
 | C66 | Broken tick data is refused, not replayed (`RecordedMarket`, `TickHistoryCheck`, the tick file writer and reader) | NOTHING TO PORT (C# backtests and the converter) | none |
+| C67 | The simulator fills each contract by its own match rule (`MatchRules`, `MatchRuleQueueManager`) | NOTHING TO PORT (C# backtests) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

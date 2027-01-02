@@ -3246,6 +3246,8 @@ listed.
 - **C65. 2026-12-30, one implied button on the ladder, and one to collapse the empty prices** (C# GUI only): `LadderWidget`, `WidgetContainer`. Replaces C60's two buttons.
 - **C66. 2027-01-01, broken tick data is refused, not replayed** (C# backtests and the Databento converter only): `TickHistoryWriter`, `TickHistory`,
   `TickQueue`, the new `RecordedMarket` and `TickHistoryCheck`, and the simulator. No layout, wire or server change; tick files exist in C# only.
+- **C67. 2027-01-02, the simulator fills each contract by its own match rule** (C# backtests only; live, CME matches): `MatchRules`, `MatchAllocator`, `TopOrder`,
+  `MatchRuleState`, `MatchRuleQueueManager`, and `MarketByOrderBook.EnumerateOrders`, which only they use. No layout, wire or server change.
 
 ---
 

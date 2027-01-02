@@ -61,7 +61,19 @@ public class DataSimulator
 
     private void ClockStarted(Timestamp timestamp)
     {
+        try
+        {
+            OpenTickHistories();
+        }
+        catch
+        {
+            Environment.ExitCode = 1;   // a script that runs backtests sees that this one never began
+            throw;
+        }
+    }
 
+    private void OpenTickHistories()
+    {
         using HashMap<string, TickHistory> matched = new HashMap<string, TickHistory>();
         // Build buffers for all searches that match active subscriptions
         foreach (TickHistorySearch search in Searches)
@@ -94,6 +106,16 @@ public class DataSimulator
 
         // Why sorted: the hash map's order differs from process to process, and the order the files are opened in decides which of two files' records of one exchange time goes first (see spec.txt)
         openedHistories.Sort((left, right) => string.CompareOrdinal(left.FilePath, right.FilePath));
+
+        // Each contract's match rule, before its first recorded message: a trade fills its orders by it, whichever file the trade comes from
+        System.Collections.Generic.HashSet<string> startedSymbols = new System.Collections.Generic.HashSet<string>();
+        foreach (TickHistory history in openedHistories)
+        {
+            string symbol = history.Symbology.Symbol;
+            bool isMarket = history.TickType is TickType.MarketByOrder or TickType.MarketByPrice or TickType.Trade;
+            if (isMarket && startedSymbols.Add(symbol) && Subscriptions.TryGetValue(symbol, out int instrumentId))
+                _exchangeSimulator.GetInstrument(instrumentId).StartMatchRule(hasMarketByOrder: marketByOrderSymbols.Contains(symbol));
+        }
 
         // Wait while a folder with a file that may still be written is being updated, then hold it until the clock stops (see Spec.md "Tick history lock")
         _tickHistoryLock = TickHistoryLock.EnterBacktest(writableDirectoryPaths);

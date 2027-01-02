@@ -448,6 +448,95 @@ that taker, per instrument, set up by the scenario:
 - **Measured** on one day, quoting one tick inside a wide MNK book: +1,030 ticks x lots with the taker off, -972 with it
   on (2,653 of 3,180 lots picked off). Details in Simulator/spec.txt.
 
+## Pro rata matching (2027-01-02)
+
+Grains, SOFR and fed funds futures, the 2-year note and many calendar spreads do not fill a price first in, first out. The
+simulator fills each contract by its own rule, the catalog's `MatchRule` (see "Match rule"); before, it filled every contract
+FIFO. There is no switch (the user's): to see a contract filled FIFO, give its details a FIFO rule.
+
+**CME's steps** (CME Client Systems Wiki, "CME Globex Matching Algorithm Steps" and "Supported Matching Algorithms", read
+2026-12-31). An aggressor's lots at one price pass through the rule's steps in order; what a step does not give goes on.
+
+| Rule | Steps |
+|---|---|
+| Fifo F, FifoLmm T on a future | FIFO |
+| Allocation A (SR3) | top order, pro rata of 2 lots or more, FIFO |
+| ProRata C (6S calendars) | pro rata, FIFO |
+| Configurable K (ZC) | top order, FIFO percent, pro rata on the rest, leveling, FIFO |
+| ThresholdProRata O, with LMM Q on a future | top order, pro rata, FIFO |
+| FifoTopLmm S on a future | top order, FIFO |
+
+- **Whole price taken:** an aggressor of the price's whole quantity or more fills everybody, whatever the rule.
+- **Top order:** `TopPercent` of the lots, rounded down, to the order holding TOP, up to `TopMaximumLots` over its life.
+- **Split (K):** the FIFO percent of what is left is rounded up; pro rata gets the rest.
+- **Pro rata:** each order's working lots over the price's, times the lots to share, rounded down; below
+  `ProRataMinimumLots` it is 0. The working lots are those left after the steps before.
+- **Leveling (K):** the lots rounding left go one each to the orders pro rata gave nothing, the largest first, the older of
+  two alike. Then FIFO.
+- **Lead market makers:** CME says no future has one, so a future with an Lmm rule fills by its other steps.
+- **No settings:** A and C then fill by the standard ones, and the run says so: pro rata of 2 lots or more, and for A a top
+  order of 100%, which is SR3's row on CME's sheet, taken for the rest (0SR, TI3 and RP have none).
+
+**What it cannot fill by stops the run** before the contract's first recorded message: `NotImplementedException` with the
+contract, its `MatchType` and the reason, and exit code 1. Any contract the run has market data for counts, traded or only
+watched. `MatchRules.GetNotImplemented` decides it: V or an algorithm it does not know; an option with a lead market maker's
+step; K with no FIFO and no pro rata percent (GCT, HGT, SIT, 0ZQ and 6H among the futures); O, Q or S with every setting 0;
+settings without a `MatchType`; and any rule but FIFO on a history without a market-by-order file, as price totals do not tell
+order sizes. Unknown with no settings is a record written without a match rule: it fills FIFO, and the run says so.
+
+Any backtest that fails while it starts now ends with exit code 1 (`DataSimulator.ClockStarted`). Before, it ended with 0 and
+no fills, which a script takes for a result.
+
+**Worked example, ZC** (top 100%, FIFO 40%, pro rata 60%, leveling). Bids at one price, oldest first: 10 lots (made the
+price, so it holds TOP), 30, 100, 3, ours 20, 40. A seller hits 50.
+1. Top order: 10 to the first. 40 left.
+2. FIFO: 40% of 40 is 16, to the 30, which has 14 left. 24 left.
+3. Pro rata on 24. Working lots: 14 + 100 + 3 + 20 + 40 = 177. The 14 gets 14 x 24 / 177 = 1.9, so 1; the 100 gets 13;
+   the 3 gets 0.4, so 0; ours gets 20 x 24 / 177 = 2.7, so 2; the 40 gets 5. That is 21; 3 left.
+4. Leveling: 1 to the 3-lot order, the only one given nothing. 2 left.
+5. FIFO: 2 to the 30.
+Ours fills 2. FIFO alone gives it 0: 140 lots are ahead of it.
+
+**Our share from the recording.** A FIFO queue needs only the lots ahead, so it keeps the market as merged blobs. Shares go
+by order size, so a contract with such a rule keeps every recorded order (`MatchRuleState.Orders`), and
+`MatchRuleQueueManager`, which takes `QueueManager`'s place for it, holds each order at our price by itself, ours among them in
+time order. A recorded print is shared among all of them (`MatchAllocator`), so the lots we get are lots the others do not.
+- Each recorded order carries two numbers: the lots it has here and the lots the recording says it has.
+- **Ghost** is where it has more here: its fill went to us. It is the sum over the orders and fades with the side's activity as
+  on a FIFO contract, the youngest order's first. With `MaskMade` off there is none: the recording's removals apply, less what
+  the trade already took here.
+- Where it has fewer here, the trade took more from it than the recording did; its next removal is charged to that first.
+- A print's removals are skipped within its own exchange event only: what is left of a print larger than its removals belongs
+  to nobody.
+- Masks, own orders, crosses and the pick-off call the same `OnTrade` as before. A cross is shared by the rule too.
+- Queue position is still published in time order. On these contracts it is what the FIFO steps go by, not the whole share.
+
+**Top order.** `TopOrder` holds it, one a side: the order that last improved that side while the contract is Open, ours or a
+recorded one, of `TopMinimumLots` or more.
+- A recorded order is judged against the best price from before its exchange event, so an order replaced at its own price or an
+  iceberg's next lots take nothing; and against our own orders and Ghost, so with us at the better price it is not TOP.
+- Ours is judged against the market's best, our other orders and the price it leaves. A replace to a larger size or a price
+  that improves nothing loses TOP, a reduce keeps it.
+- An improving order too small for TOP leaves it to the next one at that price that is large enough.
+- Cancelled or filled, TOP passes to nobody. A close clears it. A run's first snapshot does not say who holds it.
+
+**Measured on recorded data** (scratch, 2026-10-15). Real orders of other people, one alive at a time, were taken out of the
+recording with "Own orders" and sent as ours at the same nanosecond; orders whose fill the recording leaves unclear were left out.
+
+| Contract | Orders | Lots really filled | Wrong lots, FIFO | Wrong lots, its own rule |
+|---|---|---|---|---|
+| ZC Dec 2026 | 2,631 | 3,359 | 11.8% | 0.2% |
+| ZS Nov 2026 | 5,131 | 4,308 | 5.3% | 0.1% |
+| ZW Dec 2026 | 3,294 | 2,316 | 3.8% | 0.3% |
+| ZT Dec 2026 | 12,076 | 22,465 | 11.5% | 0.4% |
+| SR3 Mar 2027 | 4,053 | 28,823 | 14.2% | 0.2% |
+
+- FIFO contracts are untouched: MNK and MNI (the Nikkei strategy), MES, GC and 6E give every book and fill as before, and GC
+  runs as fast.
+- 16 contracts and calendars with a rule of their own: 99% to 100% of their recorded trades are shared exactly as the exchange
+  shared them, order by order.
+- It proves the queue and the rule. It does not prove Ghost: how a maker whose fill went to us behaves is in no recording.
+
 ## Tick history lock (2026-11-27)
 
 Backtests read the Databento tick history all day, and the daily update must append to the same files. Windows refuses
@@ -4683,8 +4772,8 @@ trade was implied, and one aggressor's fill can be part outright and part implie
     the user's OK to record.
   - Our own live aggressive order filled through implied takes leg lots in other books; the filter works per instrument, so
     those leg prints still fill the simulated queues there.
-  - Not about implied: ZL matches by CME's Configurable algorithm (K), not first-in-first-out; the simulator's queues are
-    first-in-first-out. Measured and parked as its own design.
+  - Not about implied: ZL matches by CME's Configurable algorithm (K), not first-in-first-out. The simulator fills by it since
+    2027-01-02 (see "Pro rata matching").
 
 ## Implied volume: a ladder shows what the linked books make (2026-12-29)
 
@@ -5093,7 +5182,7 @@ simulator's walk over them (`ApplySchedules`). Each thing a schedule carried wen
   2026-12-13). Live, the C++ server takes CME's lead-month list (P47); the two can disagree in a contract's last days
   (accepted).
 - **Match rule and tick size rules:** fixed catalog fields (below), no generic tick. Nothing replays a change of either: the match
-  rule's settings come from one sheet (2026-12-07) and nothing reads them (the simulator allocates FIFO; live, CME matches),
+  rule's settings come from one sheet (2026-12-07), and a backtest fills every day by them (see "Pro rata matching"; live, CME matches),
   and tick size rules are options-only, which are not replayed. Tick size rules did change once (rules 17 and 18, 2026-06-28); the
   catalog holds the current tables.
 Old catalog files still load: the `Schedule` property is ignored on read.
@@ -5131,8 +5220,8 @@ CME's Globex Product Reference Sheet (S:\CME\Reference\globex-product-reference-
   down and the remainder passes to the next step; leveling gives at most 1 lot to each order that got 0 from pro-rata,
   then FIFO takes what is left.
 
-Catalog JSON only: live CME does the matching, so no header field and nothing for C++. The simulator still allocates FIFO;
-using these settings there is a later change the user takes up separately.
+Catalog JSON only: live CME does the matching, so no header field and nothing for C++. The simulator fills by these settings
+(see "Pro rata matching").
 
 **Periods and names.** A future or option is named by its own period, `ContractPeriod` (8 bytes: `PeriodType`, year,
 month, day, week), never by a date the exchange can move. `PeriodType` is Month, Day (a daily or weekly future named by

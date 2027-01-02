@@ -198,6 +198,42 @@ public sealed class MarketByOrderBook : IDisposable
         PriceLevelChanged?.Invoke(side, ticks, remaining);
     }
 
+    /// One price's resting orders, oldest first, each as the Add that would place it now; none when the price is empty. Allocates nothing. Do not
+    /// change the book while enumerating.
+    public PriceOrders EnumerateOrders(Side side, int ticks) =>
+        new PriceOrders(this, side, ticks, GetLevels(side).TryGetValue(ticks, out int priceLevelIndex) ? _priceLevels[priceLevelIndex].Head : -1);
+
+    /// Enumerates one price's orders (see EnumerateOrders).
+    public struct PriceOrders
+    {
+        private readonly MarketByOrderBook _marketByOrderBook;
+        private readonly Side _side;
+        private readonly int _ticks;
+        private int _nextOrderNodeIndex;   // -1 past the last
+
+        internal PriceOrders(MarketByOrderBook marketByOrderBook, Side side, int ticks, int firstOrderNodeIndex)
+        {
+            _marketByOrderBook = marketByOrderBook;
+            _side = side;
+            _ticks = ticks;
+            _nextOrderNodeIndex = firstOrderNodeIndex;
+            Current = default;
+        }
+
+        public Order Current { get; private set; }
+        public readonly PriceOrders GetEnumerator() => this;
+
+        public bool MoveNext()
+        {
+            if (_nextOrderNodeIndex < 0)
+                return false;
+            ref OrderNode orderNode = ref _marketByOrderBook._orderNodes[_nextOrderNodeIndex];
+            Current = new Order(orderNode.PriorityId, MarketByOrderAction.Add, _side, _ticks, orderNode.Quantity);
+            _nextOrderNodeIndex = orderNode.Next;
+            return true;
+        }
+    }
+
     public int SnapshotSizeOf() => MarketByOrder.SizeOf(BidsCount, AsksCount);
 
     /// <summary>Emit the resting book as a MarketByOrderSnapshot: bids best-to-worst, asks best-to-worst, head-to-tail within a level, original PriorityIds preserved.</summary>

@@ -55,6 +55,9 @@ public class InstrumentSimulator
     private readonly ArrayList<int> _tradedBidTicks = new ArrayList<int>(8);   // bid prices named by the trades published since the last book message: that message states each of them
     private readonly ArrayList<int> _tradedAskTicks = new ArrayList<int>(8);   // the same for asks
     public ref MarketByPrice64 MarketByPrice64 => ref _marketByPrice64;
+    internal MatchRuleState? MatchRuleState { get; private set; }   // set when this contract fills by its own CME match rule; null = FIFO (see Spec.md "Pro rata matching")
+    internal Timestamp ExchangeEventTimestamp => _exchangeEventTimestamp;
+    private int? _repricedFromTicks;   // the price a replaced order is leaving, while it is re-entered: TOP takes a better one than that
 
     public Quote GetQuote()
     {
@@ -86,6 +89,28 @@ public class InstrumentSimulator
         Sells = new OrderManager(this, Side.Sell);
     }
 
+    /// Settles, before this contract's first recorded message, how its trades are shared among the orders at a price: always by its catalog's match
+    /// rule (see Spec.md "Pro rata matching"). Throws when it cannot fill by it: FIFO instead would give wrong fills that nobody sees.
+    public void StartMatchRule(bool hasMarketByOrder)
+    {
+        // Step 1: a rule it cannot fill by stops the run
+        string symbol = InstrumentDetails.Symbol;
+        MatchRule catalogMatchRule = InstrumentDetails.MatchRule;
+        if (MatchRules.GetNotImplemented(in catalogMatchRule, InstrumentDetails.Definition.InstrumentType, hasMarketByOrder) is string reason)
+            throw new NotImplementedException($"InstrumentSimulator.StartMatchRule: {symbol}: MatchType {catalogMatchRule.MatchType}: {reason}; correct its instrument details or its tick history, or leave the contract out");
+
+        // Step 2: a FIFO contract needs no more than its queues
+        MatchRule matchRule = MatchRules.GetEffective(catalogMatchRule);
+        MatchRuleState = MatchRules.IsFifo(in matchRule) ? null : new MatchRuleState(matchRule);
+
+        // Step 3: the run says what is not plain FIFO, and what it had to assume
+        string assumed = MatchRules.HasStandardSettings(in catalogMatchRule) ? " (the standard settings: its instrument details have none)" : "";
+        if (MatchRuleState != null)
+            Console.WriteLine($"ExchangeSimulator: {symbol} fills by {MatchRules.Describe(in matchRule)}{assumed}");
+        else if (matchRule.MatchType == Data.MatchType.Unknown)
+            Console.WriteLine($"ExchangeSimulator: {symbol} fills FIFO: its instrument details have no match rule");
+    }
+
     // The exchange's own state changes at once; the server hears it after the exchange-to-NIC latency.
     private void OnTradingStatus(ref TradingStatusUpdate tradingStatusUpdate)
     {
@@ -100,6 +125,7 @@ public class InstrumentSimulator
             _askMask = 0;
             _minMaskBid = int.MaxValue;
             _maxMaskAsk = int.MinValue;
+            MatchRuleState?.ClearTopOrders();
         }
         ExchangeSimulator.ServerSimulator.FromExchangeToNicToClient_Tick(ref Unsafe.As<TradingStatusUpdate, Tick>(ref tradingStatusUpdate));
     }
@@ -193,6 +219,7 @@ public class InstrumentSimulator
             // the converter rebuilds the recorded book silently; its snapshot diffs through the MBP path instead
             NoPriceLevelChanged noPriceLevelChanged = default;
             _recordedMarket.Apply(src, ref noPriceLevelChanged);
+            MatchRuleState?.Orders.Apply(src);
 
             ref MarketByPrice64 recordedMarketByPrice64 = ref _recordedMarket.MarketByPrice64;
             int size = MarketByPrice.SizeOf(recordedMarketByPrice64.BidsCount, recordedMarketByPrice64.AsksCount);
@@ -309,6 +336,8 @@ public class InstrumentSimulator
                 continue;
             Buys.OnPriorityId(order.PriorityId);
             Sells.OnPriorityId(order.PriorityId);
+            if (MatchRuleState != null)
+                OnRecordedOrder(MatchRuleState, orderManager, in order);
 
             switch (order.OrderAction)
             {
@@ -321,6 +350,34 @@ public class InstrumentSimulator
                     break;
             }
         }
+    }
+
+    // An order event of a contract that fills by its own match rule: who holds TOP, judged against the best price from before the exchange event
+    // (so an order replaced at its own price, or an iceberg showing its next lots, improves nothing); then the recorded orders.
+    private void OnRecordedOrder(MatchRuleState matchRuleState, OrderManager orderManager, in Order order)
+    {
+        if (order.OrderAction == MarketByOrderAction.Add && TradingStatus == TradingStatus.Open)
+        {
+            long recordedBestSidedTicks = orderManager.Side == Side.Buy ? _exchangeEventBestBidTicks : -(long)_exchangeEventBestAskTicks;
+            long bestSidedTicks = Math.Max(recordedBestSidedTicks, orderManager.GetBestSidedTicks());
+            matchRuleState.GetTopOrder(orderManager.Side).OnOrder(in matchRuleState.MatchRule, orderManager.Side, orderId: 0, order.PriorityId, order.Level.Ticks, order.Level.Quantity, bestSidedTicks);
+        }
+        matchRuleState.Orders.Apply(orderManager.Side, in order);
+    }
+
+    // An order of ours is about to rest: it takes TOP if it improves on the market's best, our other orders there and the price it leaves.
+    internal void OnUserOrderResting(OrderManager orderManager, ulong orderId, int ticks, int quantity)
+    {
+        if (MatchRuleState == null)
+            return;
+        long bestSidedTicks = orderManager.GetBestSidedTicks();
+        if (orderManager.SideByPrice64.Count > 0)
+            bestSidedTicks = Math.Max(bestSidedTicks, (long)orderManager.Sign * orderManager.SideByPrice64.BestTicks);
+        if (_repricedFromTicks is int repricedFromTicks)
+            bestSidedTicks = Math.Max(bestSidedTicks, (long)orderManager.Sign * repricedFromTicks);
+        if (TradingStatus != TradingStatus.Open)
+            bestSidedTicks = long.MaxValue;   // Why: no order improves a market that is not trading, and one of ours re-entered there still loses TOP
+        MatchRuleState.GetTopOrder(orderManager.Side).OnOrder(in MatchRuleState.MatchRule, orderManager.Side, orderId, priorityId: 0, ticks, quantity, bestSidedTicks);
     }
 
     // Sets a level in the update being built. The list is in feed order, not price order (an MBO update lists levels in event order), so the price is looked for everywhere: one entry per price, never two.
@@ -970,8 +1027,10 @@ public class InstrumentSimulator
             Console.WriteLine($"    ExecutionSimulator.Reprice(ClientOrderId: {orderState.OrderHeader.OrderId}, StateTicks: {orderState.OrderProfile.Ticks},  TargetTicks: {orderProfile.Ticks})");
         }
 
+        _repricedFromTicks = orderState.OrderProfile.Ticks;
         orderManager.Delete(orderState.OrderHeader.OrderId, orderState.OrderProfile.Ticks);
         Enqueue(ref orderState, orderManager, orderProfile);
+        _repricedFromTicks = null;
     }
 
     // orderStateReason is the TERMINAL reason this event implies — Canceled for a cancel, Filled for

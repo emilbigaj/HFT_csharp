@@ -19,6 +19,8 @@ public struct SimOrder(ulong orderId, ulong priorityId, int quantity) : IEquatab
     public ulong PriorityId = priorityId;
 
     public int Quantity { get; private set; } = quantity;
+    public int RecordedQuantity;   // the lots the recording says a market order has; only a MatchRuleQueueManager keeps it
+    public readonly int GhostQuantity => OrderId > 0 ? 0 : Math.Max(Quantity - RecordedQuantity, 0);   // of a market order there: lots it kept because its fill went to us
 
     public void AmendTo(int quantity)
     {
@@ -52,15 +54,18 @@ public class QueueManager
 
     // this is the current total quantity of user orders
     public bool IsMarkedForRemoval { get; set; } = false;
-    public int UserQuantity { get; private set; }
-    public int MarketQuantity { get; private set; }
+    public int UserQuantity { get; protected set; }
+    public int MarketQuantity { get; protected set; }
     public int Ticks { get; internal set; }
     protected internal NodeList<SimOrder> Orders { get; } = new NodeList<SimOrder>();
     
     // when a user order is infront of market order it prevents the market order from getting filled.
     // this means that the market quantity is now Ghost quantity larger than what the historical data shows
     // we keep this here until the orderbook turns over 100%
-    public int Ghost { get; private set; }
+    public int Ghost { get; protected set; }
+
+    // True when nothing of ours and no Ghost is left here, so the queue can go
+    public virtual bool IsSpent => UserQuantity == 0 && Ghost == 0;
 
     private ref readonly SideByPrice64 SideByPrice => ref _orderManager.SideByPrice64;
     public int Sign;
@@ -71,6 +76,7 @@ public class QueueManager
     private OrderManager _orderManager;
     private ulong PriorityId => _orderManager.PriorityId;
     public InstrumentSimulator InstrumentSimulator => _orderManager.InstrumentSimulator;
+    protected Side Side => _orderManager.Side;
     public QueueManager(int ticks, OrderManager orderManager)
     {
         Ticks = ticks;
@@ -132,8 +138,11 @@ public class QueueManager
         return quantityAhead;
     }
 
+    // The market already at the price when the queue starts: quantity lots, resting at seedTicks (this price, or the worst known one when this is behind it).
+    public virtual void SeedMarket(int seedTicks, int quantity) => OnMarketByPriceDelta(quantity);
+
     // ownFillQuantity: how many of a recorded print's lots filled our own live orders, which the recording took out (see Spec.md "Own orders").
-    public void OnTrade(bool isHistoricalTrade, in TickHeader tickHeader, Level level, ref int marketQuantityFilled, ref int userQuantityFilled, int ownFillQuantity = 0)
+    public virtual void OnTrade(bool isHistoricalTrade, in TickHeader tickHeader, Level level, ref int marketQuantityFilled, ref int userQuantityFilled, int ownFillQuantity = 0)
     {
         bool isAddGhost = level.Ticks == Ticks && isHistoricalTrade;
         int marketQuantityFilledBefore = marketQuantityFilled;
@@ -224,8 +233,11 @@ public class QueueManager
         Ghost = Math.Max(Ghost - ghostReduce, 0);
         if (Ghost == 0)
             _accumulatedGhostDecay = 0; // a spent Ghost carries no remainder into the next one
-        ReduceMarketBy(ghostReduce);
+        RemoveGhost(ghostReduce);
     }
+
+    // Takes Ghost lots that decayed out of the queue
+    protected virtual void RemoveGhost(int quantity) => ReduceMarketBy(quantity);
 
     // MBP entries
     public void OnMarketByPriceDelta(int delta)
@@ -311,7 +323,7 @@ public class QueueManager
 
 
     // MBO entries
-    public void OnMarketByPriceByOrderDelta(ulong priorityId, int delta)
+    public virtual void OnMarketByPriceByOrderDelta(ulong priorityId, int delta)
     {
         if (delta > 0)
         {
@@ -383,7 +395,7 @@ public class QueueManager
 
     // Reports every user order's ahead and behind: any change to the level moves one of the two for each of them.
     // InstrumentSimulator.OnQueuePosition drops the unchanged ones, so only real moves reach the client.
-    private void PublishQuantityAhead()
+    protected void PublishQuantityAhead()
     {
         int quantityTotal = 0;
         foreach (ref NodeList<SimOrder>.Node node in Orders.Nodes)
@@ -439,8 +451,8 @@ public class OrderManager
         }
         else
         {
-            QueueManager queueManager = new QueueManager(ticks, this);
-            return queueManager;
+            // Why one kind for the whole run: the rule is settled before the first recorded message, so the pool never mixes the two
+            return InstrumentSimulator.MatchRuleState is MatchRuleState matchRuleState ? new MatchRuleQueueManager(ticks, this, matchRuleState) : new QueueManager(ticks, this);
         }
     }
     private void ReturnQueueManager(QueueManager queueManager)
@@ -489,6 +501,14 @@ public class OrderManager
 
         return isQuantityUnfilled && isHitOrTake;
     }
+    // The best price holding an order of ours or a Ghost, times the side's sign; long.MinValue when there is none
+    internal long GetBestSidedTicks()
+    {
+        foreach (ref NodeList<QueueManager>.Node node in QueueManagers.Nodes)
+            if (node.Item.UserQuantity > 0 || node.Item.Ghost > 0)
+                return (long)Sign * node.Item.Ticks;
+        return long.MinValue;
+    }
     private int GetMarketQuantity(int ticks)
     {
         return InstrumentSimulator.GetMarketQuantity(Side, ticks);
@@ -516,7 +536,7 @@ public class OrderManager
     protected void RemoveQueueManager(in NodeList<QueueManager>.Node node, bool forceRemove)
     {
         QueueManager queueManager = node.Item;
-        bool remove = forceRemove || (queueManager.UserQuantity == 0 && queueManager.Ghost == 0);
+        bool remove = forceRemove || queueManager.IsSpent;
 
         if ((forceRemove || queueManager.UserQuantity == 0) && !queueManager.IsMarkedForRemoval)
         {
@@ -556,14 +576,18 @@ public class OrderManager
         }
 
         QueueManager queueManager = RentQueueManager(ticks);
+        int seedTicks = ticks;
         int quantity = GetMarketQuantity(ticks);
-        if (quantity == 0 && TryGetWorstTicks(out int worstTicks)) // pretend the 
+        if (quantity == 0 && TryGetWorstTicks(out int worstTicks)) // pretend the
         {
             if ((worstTicks - ticks) * Sign > 0)
-              quantity = GetMarketQuantity(worstTicks);
+            {
+                seedTicks = worstTicks;
+                quantity = GetMarketQuantity(worstTicks);
+            }
         }
-        
-        queueManager.OnMarketByPriceDelta(quantity);
+
+        queueManager.SeedMarket(seedTicks, quantity);
 
         if (Unsafe.IsNullRef(in insertBefore)) // No more-aggressive position found: append at end
             QueueManagers.AddLast(queueManager);
@@ -600,6 +624,7 @@ public class OrderManager
     public int Enqeue(ulong orderId, int ticks, int quantity)
     {
         quantity = Math.Abs(quantity);
+        InstrumentSimulator.OnUserOrderResting(this, orderId, ticks, quantity);
         QueueManager queueManager = GetOrAddQueueManager(ticks);
         int quantityAhead = queueManager.EnqueueUserOrder(orderId, quantity);
         return quantityAhead;
@@ -666,6 +691,8 @@ public class OrderManager
             ref NodeList<QueueManager>.Node node = ref TryGetQueueManager(level.Ticks, out bool found);
             if (found)
                 OnTrade(node, isHistoricalTrade, in tickHeader, level, ref marketQuantityFilled, ref userQuantityFilled, ownFillQuantity);
+            else if (isHistoricalTrade && InstrumentSimulator.MatchRuleState is MatchRuleState matchRuleState)
+                matchRuleState.GetTopOrder(Side).OnRecordedPrint(in matchRuleState.MatchRule, level);
         }
         int quantityUnfilled = level.Quantity - marketQuantityFilled - userQuantityFilled;
         if (isHistoricalTrade && quantityUnfilled > 0)

@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2027-01-02 — The simulator fills each contract by its own match rule
+
+- A contract CME does not match first in, first out (grains, SOFR, fed funds, ZT, many calendars) fills in a backtest by its catalog's `MatchRule`: top order, FIFO percent, pro rata, leveling, FIFO (Spec.md "Pro rata matching"). Before, every contract filled FIFO. No switch (the user's).
+- The run prints the rule of every contract that is not plain FIFO.
+- New in Simulator: `MatchRules`, `MatchAllocator`, `TopOrder`, `MatchRuleState`, `MatchRuleQueueManager`; `MarketByOrderBook.EnumerateOrders` in Data. From the simulator handoff of 2026-12-31, cut down to this one change: its ghosts that follow an order, its new pick-off, the rival maker and the renamed switches are not in.
+- Breaks: backtests of those contracts give other fills. A contract the simulator cannot fill by its rule stops the run before the first message, as does such a contract with price files only.
+- A backtest that fails while it starts ends with exit code 1, for whatever reason. It ended with 0 and no fills.
+- C++: nothing to port (C67).
+- Tested in scratch on recorded data: 27,185 real orders replayed as ours, lots at the wrong order from 3.8-14.2% down to 0.1-0.4% on ZC, ZS, ZW, ZT and SR3; MNK, MNI, MES, GC and 6E as before, every book and fill; six contracts with a rule the same as the handoff's code with its other parts off, every book; 8,448 combinations of rule, settings, type and file kind decided as the handoff does; a refused contract and a file broken at the start end with exit code 1; NativeAOT builds.
+
 ## 2027-01-01 — Desks and phones update from HFT_releases
 
 - `AppBuild.ReleasesUrl` points to the new public repo `HFT_releases`, which holds builds only, so the source repo `HFT_csharp` can be made private (the user's). `Publish.ps1 -Release` makes the release in both, because builds up to 29977349 still ask `HFT_csharp`; a repo that already has it is passed over, so a run that failed halfway can be repeated.
