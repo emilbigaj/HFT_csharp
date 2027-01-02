@@ -3836,6 +3836,27 @@ id 0. `SetHeaders` restores `_nextPriorityId` from the footer, so the resume rol
 and snapshot from the same base: byte identity holds only while that restore sits directly after the
 footer `Navigate`.
 
+## Finding a tick file's end (2027-01-02)
+
+A tick file is a chain of days: each day's header names the next one's place. Finding the footer, the last header, meant reading
+every day's header from the start. On a hard disk that was most of Databento's daily update for ZC and CL, and it made a full
+rebuild crawl.
+
+`TickHistory.Navigate` to the end now looks for the footer from the file's end (`TryFindFooter`): the last 64 KB, then 512 KB,
+4 MB and 32 MB. The footer is the last header there, one that holds its own position and no next day's.
+
+- **When it is trusted:** only when the file's creation time is the footer's time. The writer's close sets that as its last
+  step, so a file killed while writing, a take-back cut short and a file copied without its times do not match; those are walked
+  from the start, as before. A copy should keep the creation time, or its end is only found the slow way.
+- **`RestoreEnd` sets the creation time first**, then writes the old footer, then cuts. Killed between any two, the time does not
+  match the last header, and the walk ends at the right footer. A library from before this change must not take back a file that
+  this one then opens: killed between its steps, it leaves an end this search would trust.
+- **Measured** on a hard disk, every file of a product one after the other: ZC 203 files 219.7 s before and 9.5 s now, CL 1,150
+  files 546.2 and 32.3, LE 171 files 182.3 and 10.3. 3,859 ends compared with the walk's, all the same.
+- **Tested:** three products' full history built again by the converter, 247 files byte-identical; 15 real files of 37 to 586 days,
+  a day added and taken back, the last three days added one a session and the expired ones closed, the same bytes as before the
+  change at every step; a take-back of one and of two days killed after each of its steps, then a day written and read back.
+
 ## Broken tick data (2027-01-01)
 
 A tick file that is wrong is fixed where it is made and refused where it is read; nothing steps around it quietly (the

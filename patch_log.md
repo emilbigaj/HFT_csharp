@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## 2027-01-02 — A tick file's end is found from its end
+
+- `TickHistory.Navigate` to the footer no longer reads every day's header: it looks in the file's last 64 KB (up to 32 MB) and trusts what it finds only when the creation time is the footer's time, which every close sets last (Spec.md "Finding a tick file's end"). Any other file is walked as before.
+- `RestoreEnd` sets the creation time before it writes the old footer and cuts, so a take-back killed half-way is never mistaken for a closed file.
+- For the first step of Databento's daily update, every file's end on a hard disk: ZC 219.7 s to 9.5, CL 546.2 to 32.3.
+- Copies of tick files should keep their creation time; without it the file still works and is walked.
+- C++: nothing to port (C68).
+- Tested in scratch, and by the Databento session: 3,859 ends the same as the walk's; 247 files of three products built again byte-identical; 15 real files with days added, taken back and closed the same as before the change; a take-back killed after each step.
+
 ## 2027-01-02 — The simulator fills each contract by its own match rule
 
 - A contract CME does not match first in, first out (grains, SOFR, fed funds, ZT, many calendars) fills in a backtest by its catalog's `MatchRule`: top order, FIFO percent, pro rata, leveling, FIFO (Spec.md "Pro rata matching"). Before, every contract filled FIFO. No switch (the user's).

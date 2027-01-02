@@ -795,8 +795,47 @@ public class TickHistory
         }
     }
 
+    private const int s_firstFooterSearchLength = 1 << 16;   // 64 KB holds most footers with the book they close on
+    private const int s_lastFooterSearchLength = 1 << 25;    // 32 MB: the largest books close on over a megabyte; a file with no footer in it is broken
+
+    /// Finds the footer from the file's end, without walking every day's header. False for a file its writer did not close, or one copied without
+    /// its times: those are walked (see Spec.md "Finding a tick file's end"). Cold path.
+    private static bool TryFindFooter(FileStream fileStream, out TickHistoryHeader footer)
+    {
+        footer = default;
+        for (long searchLength = s_firstFooterSearchLength; searchLength <= s_lastFooterSearchLength; searchLength *= 8)
+        {
+            // Step 1: the file's last bytes
+            long searchPosition = Math.Max(0, fileStream.Length - searchLength);
+            byte[] lastBytes = new byte[fileStream.Length - searchPosition];
+            fileStream.Position = searchPosition;
+            fileStream.ReadExactly(lastBytes);
+
+            // Step 2: the last header in them: it holds its own position and no next day
+            for (int headerIndex = lastBytes.Length - SizeOfHeader; headerIndex >= 0; headerIndex--)
+            {
+                footer = MemoryMarshal.Read<TickHistoryHeader>(lastBytes.AsSpan(headerIndex));
+                bool isFooter = footer.Position == searchPosition + headerIndex && footer.PositionOfTomorrow < 0;
+                if (!isFooter)
+                    continue;
+
+                // Step 3: trusted only when the close that wrote it was finished: its last step sets the creation time to the footer's
+                fileStream.Position = footer.Position + SizeOfHeader;
+                return footer.ExchangeTimestamp.ToDateTime == File.GetCreationTimeUtc(fileStream.SafeFileHandle);
+            }
+            if (searchPosition == 0)
+                break;
+        }
+        return false;
+    }
+
     internal void Navigate(FileStream fileStream, ref TickHistoryHeader dayHeader, Timestamp begin)
     {
+        if (begin == Timestamp.MaxValue && TryFindFooter(fileStream, out TickHistoryHeader footer))
+        {
+            dayHeader = footer;
+            return;
+        }
         do
         {
             fileStream.Position = dayHeader.PositionOfTomorrow;
@@ -975,16 +1014,14 @@ public class TickHistory
             return;
         }
 
-        // Step 2: the footer over what was written on it, then the cut. Why in this order: killed between the two, the file already ends there
+        // Step 2: the closing time, then the footer over what was written on it, then the cut. Why in this order: killed in between, the file is walked
+        File.SetCreationTimeUtc(FilePath, MemoryMarshal.Read<TickHistoryHeader>(tickHistoryEnd.FooterBytes).ExchangeTimestamp.ToDateTime);
         using (FileStream fileStream = new FileStream(FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             fileStream.Position = tickHistoryEnd.FooterPosition;
             fileStream.Write(tickHistoryEnd.FooterBytes);
             fileStream.SetLength(fileStream.Position);
         }
-
-        // Step 3: the creation time says the last message's time, as the writer's close leaves it
-        File.SetCreationTimeUtc(FilePath, Footer.ExchangeTimestamp.ToDateTime);
     }
 
     public static byte[] ToDict(System.Collections.Generic.IEnumerable<byte[]> samples)

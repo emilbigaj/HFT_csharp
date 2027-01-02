@@ -71,6 +71,7 @@ where the two reports differ, the 2026-10-12 item wins.
 | C65 | One implied button on the ladder, and one to collapse the empty prices (replaces C60) | NOTHING TO PORT (C# GUI) | none |
 | C66 | Broken tick data is refused, not replayed (`RecordedMarket`, `TickHistoryCheck`, the tick file writer and reader) | NOTHING TO PORT (C# backtests and the converter) | none |
 | C67 | The simulator fills each contract by its own match rule (`MatchRules`, `MatchRuleQueueManager`) | NOTHING TO PORT (C# backtests) | none |
+| C68 | A tick file's end is found from its end (`TickHistory.Navigate`, `RestoreEnd`) | NOTHING TO PORT (tick files exist in C# only; the format is unchanged) | none |
 
 P73 comes first: P79 and P80 are values inside its records. P75, P74, P76 and P77 are independent of it.
 

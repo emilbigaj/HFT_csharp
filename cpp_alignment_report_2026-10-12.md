@@ -3248,6 +3248,7 @@ listed.
   `TickQueue`, the new `RecordedMarket` and `TickHistoryCheck`, and the simulator. No layout, wire or server change; tick files exist in C# only.
 - **C67. 2027-01-02, the simulator fills each contract by its own match rule** (C# backtests only; live, CME matches): `MatchRules`, `MatchAllocator`, `TopOrder`,
   `MatchRuleState`, `MatchRuleQueueManager`, and `MarketByOrderBook.EnumerateOrders`, which only they use. No layout, wire or server change.
+- **C68. 2027-01-02, a tick file's end is found from its end** (C# only, as tick files are): `TickHistory.Navigate` and `RestoreEnd`. The file format is unchanged.
 
 ---
 
